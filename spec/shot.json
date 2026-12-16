@@ -4,6 +4,30 @@
   "frames": 288,
   "preview_step": 2,
   "seed": 1729,
+  "continuity": {
+    "exposure_ev": -1.05,
+    "street": {
+      "car_x_frame1": -15.5,
+      "speed_kmh": 20.0,
+      "direction": 1,
+      "lane_y": -24.25,
+      "road_z": -0.45,
+      "curb": 0.15,
+      "street_end_y": -55.0,
+      "first_front_y": -58.0
+    },
+    "glass_y": [-0.012, 0.012],
+    "island": {"x": [-3.5, -0.9], "y": [3.0, 4.3], "top_z": 0.92},
+    "sofa": {"x": [-0.58, 2.38], "y": [3.02, 4.40], "seat_z": 0.37, "back_z": 0.70},
+    "table": {"center_xy": [1.2, 2.0], "size_xy": [1.16, 0.68], "top_z": 0.40, "corner_radius": 0.24},
+    "soffit_z": 2.80,
+    "cove_start_y": 5.20,
+    "cove_yz": [5.40, 2.94],
+    "stone_x": [-6.0, -0.72],
+    "veneer_target": [1.50, 5.6, 1.00],
+    "tree": {"center": [3.65, 2.75, 0], "height": 2.36, "radius": 0.82},
+    "hero": {"center": [3.40, 2.38, 1.34], "radius": 0.085}
+  },
   "room": {
     "x": [
       -6,

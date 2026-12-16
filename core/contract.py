@@ -31,6 +31,25 @@ def spans(frame):
     return {s:(a,b) for s,a,b in zip(SPEC["panes"]["states"], cuts, cuts[1:]) if b > a}
 
 
+def car_origin(frame, spec=SPEC):
+    """Single world-space trajectory for the car body and audio source."""
+    p = spec["continuity"]["street"]
+    dt = (frame - 1) / spec["fps"]
+    return (p["car_x_frame1"] + p["direction"] * p["speed_kmh"] * dt / 3.6,
+            p["lane_y"], p["road_z"])
+
+
+def project(frame, point, mirror=False, aspect=16/9):
+    """Normalized image UV from top left. Mirror reflects a point in the y=0 pane."""
+    x, y, z, shift = pose(frame)
+    px, py, pz = point
+    depth = (-py if mirror else py) - y
+    if depth <= 0:
+        raise ValueError("Point is behind the camera")
+    scale = SPEC["camera"]["lens"] / (depth * SPEC["camera"]["sensor"])
+    return 0.5 - shift + (px - x) * scale, 0.5 - (pz - z) * scale * aspect
+
+
 def load_unit(number, filename="build.py"):
     folder = ROOT / "units" / UNITS[number - 1]
     path = folder / filename
@@ -61,10 +80,10 @@ def build_units(bpy, scene, stage, materials, only=None):
         module = load_unit(i)
         if not module:
             continue
-        coll = bpy.data.collections.new(UNITS[i])
+        coll = bpy.data.collections.new(UNITS[i - 1])
         scene.collection.children.link(coll)
         ctx = dict(bpy=bpy, scene=scene, stage=stage, spec=SPEC, materials=materials,
-                   collection=coll, lots=lots, root=ROOT)
+                   collection=coll, lots=lots, root=ROOT, exposure=scene.view_settings.exposure)
         module.build(ctx)
         loaded.append(i)
     return loaded

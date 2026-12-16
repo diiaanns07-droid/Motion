@@ -70,7 +70,9 @@ def studio(stage):
     scene.frame_end=SPEC['frames']
     scene.view_settings.view_transform='AgX'
     scene.view_settings.look='AgX - Medium High Contrast'
-    scene.view_settings.exposure={'shell':-1.65,'drawing':-2.45,'finish':-1.05,'home':-.85}[stage]
+    # Preserve the old pilot, but keep reflections at a single exposure across unit passes.
+    scene.view_settings.exposure=(SPEC['continuity']['exposure_ev'] if opt.units else
+                                  {'shell':-1.65,'drawing':-2.45,'finish':-1.05,'home':-.85}[stage])
     cam=bpy.data.cameras.new("Slider 32mm")
     cam.sensor_fit='HORIZONTAL'
     cam.sensor_width=SPEC['camera']['sensor']
