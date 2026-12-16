@@ -1,12 +1,13 @@
-"""Unit 05 · reproducible calculations for round 2 (no Blender, standard library only).
+"""Unit 05 · reproducible calculations for rounds 2 and 3 (no Blender, standard library only).
 
 Run from the repository root:
 
     python units/05-shell/measure.py
-    python units/05-shell/measure.py --before build/r1_build.py   # side by side
+    python units/05-shell/measure.py --before build/r2_build.py   # side by side
+    python units/05-shell/measure.py --before build/r2_build.py --only phone dims traces
 
-`--before` takes an older build.py, for example the round 1 version:
-git show 94eed62:units/05-shell/build.py > build/r1_build.py
+`--before` takes an older build.py, for example the round 2 version:
+git show d14a24d:units/05-shell/build.py > build/r2_build.py
 
 Every number printed here is a calculation on the module geometry and on the
 contract camera. It is not a render: materials 07 and lights 08 are replaced by
@@ -866,7 +867,511 @@ def protrusion(parts, zone, y1):
     return worst
 
 
-SECTIONS = ("project", "coverage", "ribs", "gap", "ties", "leaks", "hashes", "floor")
+# --------------------------------------------------------------------------- 9  round 3
+POST = 0.085          # posts of unit 02 on the mullion axes, modelled as opaque boxes
+RAIL = ((-2.460, 4.60, 0.0), (-2.415, 5.40, 0.020))   # variant B: a 45x20 batten by the floor joint
+BAND = (0.92, 1.25)   # assumed band of the main dimension of 10 on the island front plane
+
+
+def crop_portrait(position=0.43, size=(390, 844)):
+    """Visible u range and CSS px per 960 px: object-fit cover, object-position-x."""
+    w, h = size
+    shown = h * ASPECT
+    left = (shown - w) * position / shown
+    return (left, left + w / shown), shown / 960, (shown - w) * position
+
+
+def crop_landscape(size=(844, 390)):
+    w, h = size
+    shown = w / ASPECT
+    top = (shown - h) / 2 / shown
+    return (top, 1 - top), w / 960
+
+
+def box_faces(name, lo, hi):
+    out = []
+    for a in range(3):
+        b, d = (a + 1) % 3, (a + 2) % 3
+        for s in (0, 1):
+            pts = []
+            for pb, pd in ((0, 0), (1, 0), (1, 1), (0, 1)):
+                p = [0.0, 0.0, 0.0]
+                p[a], p[b], p[d] = (lo, hi)[s][a], (lo, hi)[pb][b], (lo, hi)[pd][d]
+                pts.append(tuple(p))
+            want = [0.0, 0.0, 0.0]
+            want[a] = 1.0 if s else -1.0
+            if sum(c * w for c, w in zip(_newell(pts), want)) < 0:
+                pts = pts[::-1]
+            out.append((name, pts))
+    return out
+
+
+def posts():
+    return [f for e in SPEC["panes"]["edges"]
+            for f in box_faces("02 posts (model)", (e - POST / 2, -POST / 2, 0.0), (e + POST / 2, POST / 2, 2.8))]
+
+
+def polys_of(parts):
+    return [(name, [b.verts[i] for i in ids]) for name, _, b in parts for ids in b.faces]
+
+
+class Raster:
+    """Z-buffer of pixel subsamples in a screen window, contract camera, back faces culled."""
+
+    def __init__(self, frame, window, width=960, ss=2):
+        x, y, z, self.shift = pose(frame)
+        self.o, self.ss = (x, y, z), ss
+        self.W, self.H = width * ss, round(width / ASPECT) * ss
+        u0, v0, u1, v1 = window
+        self.i0, self.i1 = max(0, math.floor(u0 * self.W)), min(self.W, math.ceil(u1 * self.W))
+        self.j0, self.j1 = max(0, math.floor(v0 * self.H)), min(self.H, math.ceil(v1 * self.H))
+        self.depth, self.name = {}, {}
+
+    def uv(self, p):
+        k = K / (p[1] - self.o[1])
+        return 0.5 - self.shift + (p[0] - self.o[0]) * k, 0.5 - (p[2] - self.o[2]) * k * ASPECT
+
+    def add(self, polys):
+        o, W, H = self.o, self.W, self.H
+        for name, pts in polys:
+            if min(p[1] for p in pts) - o[1] < 0.05:
+                continue
+            n = _newell(pts)
+            if sum(c * (p - q) for c, p, q in zip(n, pts[0], o)) >= 0:
+                continue                      # faces away from the camera
+            q = [self.uv(p) for p in pts]
+            xs, ys = [a * W for a, _ in q], [b * H for _, b in q]
+            ia, ib = max(self.i0, math.floor(min(xs))), min(self.i1, math.ceil(max(xs)))
+            ja, jb = max(self.j0, math.floor(min(ys))), min(self.j1, math.ceil(max(ys)))
+            if ia >= ib or ja >= jb:
+                continue
+            dist = sum(c * p for c, p in zip(n, pts[0]))
+            no = sum(c * p for c, p in zip(n, o))
+            poly = list(zip(xs, ys))
+            for i in range(ia, ib):
+                u = (i + 0.5) / W
+                du = (u - 0.5 + self.shift) / K
+                for j in range(ja, jb):
+                    if not _inside2(poly, i + 0.5, j + 0.5):
+                        continue
+                    dv = (0.5 - (j + 0.5) / H) / (K * ASPECT)
+                    den = n[0] * du + n[1] + n[2] * dv
+                    if abs(den) < 1e-15:
+                        continue
+                    t = (dist - no) / den
+                    if 0 < t < self.depth.get((i, j), 1e9):
+                        self.depth[(i, j)], self.name[(i, j)] = t, name
+
+    def samples(self, name):
+        return [((i + 0.5) / self.W, (j + 0.5) / self.H) for (i, j), n in self.name.items() if n == name]
+
+
+def window_of(frame, verts, margin=3 / 960):
+    uv = [project(frame, v) for v in verts]
+    us, vs = [a for a, _ in uv], [b for _, b in uv]
+    return (max(0.0, min(us) - margin), max(0.0, min(vs) - margin * ASPECT),
+            min(1.0, max(us) + margin), min(1.0, max(vs) + margin * ASPECT))
+
+
+def visible(parts, extra, frame, target, ss=2):
+    """Visible subsamples (u, v) of one object, occluded by the unit and the modelled posts."""
+    verts = [p for name, pts in polys_of(parts) + extra if name == target for p in pts]
+    if not verts:
+        return [], ss
+    r = Raster(frame, window_of(frame, verts), ss=ss)
+    r.add(polys_of(parts) + extra)
+    return r.samples(target), ss
+
+
+def css_box(samples, frame_px, crop, ss):
+    (a, b), scale, offset = crop
+    inside = [(u, v) for u, v in samples if a <= u <= b]
+    if not inside:
+        return 0.0, "—"
+    us, vs = [u for u, _ in inside], [v for _, v in inside]
+    area = len(inside) / ss ** 2 * scale ** 2
+    x0, x1 = min(us) * 960 * scale - offset, max(us) * 960 * scale - offset
+    y0, y1 = min(vs) * 540 * scale, max(vs) * 540 * scale
+    return area, "x %d–%d, y %d–%d" % (x0, x1, y0, y1)
+
+
+def section_phone(mods):
+    print("## 9. First frames on a phone: visible area of the site objects\n")
+    p43, land = crop_portrait(0.43), crop_landscape()
+    rows, shown = [], {}
+    variants = []
+    for label, m in mods:
+        variants.append((label, m, [], ("05_stack", "05_sample")))
+    if len(mods) > 1:
+        variants.insert(1, ("before + rail (variant B)", mods[0][1], box_faces("rail B", *RAIL),
+                            ("rail B",)))
+    for label, m, extra, targets in variants:
+        parts = m.geometry(SPEC, "shell")
+        for target in targets:
+            for frame in (1, 81):
+                smp, ss = visible(parts, extra + posts(), frame, target)
+                full = len(smp) / ss ** 2
+                pa, pbox = css_box(smp, 960, p43, ss)
+                (la, lb), lscale = land
+                lan = len([1 for u, v in smp if la <= v <= lb]) / ss ** 2 * lscale ** 2
+                us = [u for u, _ in smp]
+                rows.append((label, target, frame, "%.0f" % full, "%.0f" % pa, pbox, "%.0f" % lan,
+                             ("%.3f–%.3f" % (min(us), max(us))) if us else "—"))
+                shown[(label, target, frame)] = (full, pa, smp)
+    table(rows, ("version", "object", "frame", "px² 960×540", "CSS px² 390×844", "box in 390×844",
+                 "CSS px² 844×390", "u range"))
+    (a, b), _, _ = p43
+    print("Portrait 390×844 with object-fit: cover and object-position-x 43 %% shows u %.4f…%.4f "
+          "of the frame (1 CSS px = %.3f px of 960). Landscape 844×390 with cover shows the full "
+          "width. Visible means the nearest surface of a subsample (2×2 per pixel) belongs to "
+          "the object: the unit itself and the posts of 02 (85 mm boxes) occlude, other units "
+          "are not in this build.\n" % (a, b, 960 / (844 * ASPECT)))
+    label, m = mods[-1]
+    L = m.layout(SPEC)
+    sm = L["site"].get("sample")
+    if isinstance(sm, dict):
+        x0_, x1_ = sm["x"]
+        rows = []
+        for pos in (0.43, 0.44, 0.46, 0.474):
+            (a, b), _, _ = crop_portrait(pos)
+            cut = []
+            for frame in (1, 81):
+                us = [project(frame, (x, L["room"]["y"][1] - 0.06, 0.2))[0] for x in (x0_, x1_)]
+                part = max(0.0, min(max(us), b) - max(min(us), a)) / (max(us) - min(us))
+                cut.append("%.2f" % part)
+            rows.append(("%.1f %%" % (pos * 100), "%.4f…%.4f" % (a, b), *cut))
+        table(rows, ("object-position-x", "u shown", "share of the sample width, 1", "81"))
+        print("43 % is the start position given by the brief. Unit 11 moves the crop to 58.8 % "
+              "near 288; 47.4 % would be a linear move already at 81, 46 % a smoothstep.\n")
+    main = L["formwork"]["main_axis"]
+    y1 = L["room"]["y"][1]
+    for frame in (1, 81):
+        u = project(frame, (main, y1, 1.0))[0]
+        (a, b), scale, offset = p43
+        print("frame %d: main joint on the back wall at u=%.3f, %s" % (
+            frame, u, ("x=%.0f CSS px of 390" % (u * 960 * scale - offset)) if a <= u <= b else "outside the portrait crop"))
+    print()
+
+
+def _segments_px(frame, edges):
+    out = []
+    for p, q in edges:
+        (a, b), (c, d) = project(frame, p), project(frame, q)
+        out.append((a * 960, b * 540, c * 960, d * 540))
+    return out
+
+
+def _dist_seg(x, y, s):
+    ax, ay, bx, by = s
+    dx, dy = bx - ax, by - ay
+    t = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy or 1.0)))
+    return math.hypot(x - ax - t * dx, y - ay - t * dy)
+
+
+def island_edges():
+    isl = cont("island")
+    (x0, x1), (y0, y1), z1 = isl["x"], isl["y"], isl["top_z"]
+    c = [(x, y, z) for z in (0.0, z1) for y in (y0, y1) for x in (x0, x1)]
+    pairs = [(0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3), (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7)]
+    return [(c[a], c[b]) for a, b in pairs]
+
+
+def section_dims(mods):
+    print("## 10. Sample against the drawing of 10 on 110, 115 and 122\n")
+    isl = cont("island")
+    rows = []
+    for label, m in mods:
+        parts = m.geometry(SPEC, "drawing")
+        for frame in (110, 115, 122):
+            smp, ss = visible(parts, posts(), frame, "05_sample")
+            segs = _segments_px(frame, island_edges())
+            band = [project(frame, p) for p in ((isl["x"][0], isl["y"][0], BAND[0]), (isl["x"][1], isl["y"][0], BAND[0]),
+                                                 (isl["x"][1], isl["y"][0], BAND[1]), (isl["x"][0], isl["y"][0], BAND[1]))]
+            band = [(a * 960, b * 540) for a, b in band]
+            near = min((_dist_seg(u * 960, v * 540, sg) for u, v in smp for sg in segs), default=None)
+            inband = sum(_inside2(band, u * 960, v * 540) for u, v in smp)
+            gap_band = min((v * 540 - max(y for _, y in band) for u, v in smp), default=None)
+            on_lines = sum(1 for u, v in smp if any(_dist_seg(u * 960, v * 540, sg) < 3.0 for sg in segs))
+            rows.append((label, frame, "%.0f" % (len(smp) / ss ** 2), f1(near), on_lines, inband, f1(gap_band)))
+    table(rows, ("version", "frame", "sample px²", "min px to island edges", "subsamples within 3 px",
+                 "in dimension band", "px below the band"))
+    print("Island edges: the 12 edges of continuity.island as 10 draws them; dimension band: the "
+          "front plane y=%.2f between z=%.2f and %.2f over the island length (assumed place of the "
+          "main chain and its digits, above the front top edge). The sample is the same object in "
+          "shell and drawing.\n" % (isl["y"][0], BAND[0], BAND[1]))
+
+
+def _slot_share(m, frame, z=1.0, n=400):
+    """Rays across the main joint at height z: share that ends deeper than the chamfers."""
+    L = m.layout(SPEC)
+    y1, main = L["room"]["y"][1], L["formwork"]["main_axis"]
+    parts = [p for p in m.geometry(SPEC, "shell") if p[0] in ("05_formwork", "05_walls")]
+    items = Faces(parts).near((main - 0.05, y1 - 0.01, z - 0.05), (main + 0.05, y1 + 0.5, z + 0.05))
+    o = pose(frame)[:3]
+    bevel = getattr(m, "MAIN_BEVEL", 0.0)
+    deep = 0
+    for k in range(n):
+        x = main - 0.015 + 0.03 * (k + 0.5) / n
+        d = (x - o[0], y1 - o[1], z - o[2])
+        t, _ = first_hit(items, o, d, 2.0)
+        deep += o[1] + t * d[1] > y1 + bevel + 0.0005
+    return deep / n, px(frame, (main - 0.015, y1, z), (main + 0.015, y1, z), 960)
+
+
+def section_traces(mods):
+    print("## 11. Construction traces: main joint, chip and removed tie\n")
+    rows = []
+    for label, m in mods:
+        L = m.layout(SPEC)
+        fw, y1 = L["formwork"], L["room"]["y"][1]
+        main = fw["main_axis"]
+        gap = fw["main_joint"] - 2 * getattr(m, "MAIN_BEVEL", 0.0)
+        for frame in (1, 81):
+            share, span = _slot_share(m, frame)
+            rows.append((label, frame, "%.1f / %.1f" % (px(frame, (main, y1, 1.0), (main + fw["main_joint"], y1, 1.0), 960),
+                                                        px(frame, (main, y1, 1.0), (main + fw["main_joint"], y1, 1.0), 1920)),
+                         "%.4f" % gap, f3(px(frame, (main, y1, 1.0), (main + gap, y1, 1.0), 960)),
+                         "%.3f" % (share * span)))
+    table(rows, ("version", "frame", "V width px 960 / 1920", "slot m", "slot px 960", "rays deeper than the chamfers, px 960"))
+    label, m = mods[-1]
+    L = m.layout(SPEC)
+    fw, y1, ly, lz = L["formwork"], L["room"]["y"][1], L["light_line"]["y"], L["light_line"]["z"]
+    chip, tr = fw.get("chip"), fw.get("trace")
+    if chip and tr:
+        rows = []
+        cz = sum(chip["z"]) / 2
+        tz = tr["z"]
+        for frame in (1, 81, 115):
+            cu, cv = project(frame, (chip["x"], y1, cz))
+            tu, tv = project(frame, (tr["x"], y1, tz))
+            rows.append((frame, "(%.3f, %.3f)" % (cu, cv),
+                         "%.1f / %.1f" % (px(frame, (chip["x"], y1, cz), (chip["x"] + chip["width"] - getattr(m, "MAIN_BEVEL", 0.0), y1, cz), 960),
+                                          px(frame, (chip["x"], y1, chip["z"][0]), (chip["x"], y1, chip["z"][1]), 960)),
+                         "(%.3f, %.3f)" % (tu, tv),
+                         f1(px(frame, (tr["x"] - tr["open"] / 2, y1, tz), (tr["x"] + tr["open"] / 2, y1, tz), 960))))
+        table(rows, ("frame", "chip centre (u, v)", "chip extra width / length px 960", "trace (u, v)", "trace px 960"))
+        alpha = math.degrees(math.atan2(y1 - ly, lz - tz))
+        rows = []
+        for name, shape in (("open cone", ("octagon", fw["tie_open"] / 2, fw["tie_bottom"] / 2, fw["tie_depth"])),
+                            ("plug", ("octagon", fw["tie_open"] / 2, fw["plug"] / 2, fw["plug_depth"][1])),
+                            ("removed tie", ("octagon", tr["open"] / 2, tr["bottom"] / 2, tr["depth"]))):
+            rows.append((name, *["%.2f / %.2f" % pocket_dark(shape, a) for a in (alpha, 15, 30)]))
+        table(rows, ("pocket", "niche light %.1f°: dark / lum" % alpha, "15°", "30°"))
+        print("The niche line at y=%.2f, z=%.2f grazes the trace at %.1f° from the wall plane. "
+              "Chip: chamfer widened from %.0f to %.0f mm over z=%.2f…%.2f on the right arris of "
+              "the joint; trace: %.0f mm dish, %.1f mm deep, flat floor %.0f mm.\n"
+              % (ly, lz, alpha, getattr(m, "MAIN_BEVEL", 0.0) * 1000, chip["width"] * 1000,
+                 chip["z"][0], chip["z"][1], tr["open"] * 1000, tr["depth"] * 1000, tr["bottom"] * 1000))
+
+
+def axis_frame(x):
+    lo, hi = 1.0, float(SPEC["frames"])
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if pose(mid)[0] < x else (lo, mid)
+    return (lo + hi) / 2
+
+
+def section_handoff(mods):
+    print("## 12. Hand-off to drawing 10: the joint plane meets the island\n")
+    label, m = mods[-1]
+    L = m.layout(SPEC)
+    h, y1 = L.get("handoff"), L["room"]["y"][1]
+    if not h:
+        print("no hand-off in this version\n")
+        return
+    fa = axis_frame(h["axis_x"])
+    isl = cont("island")
+    rows = []
+    for frame in (66, 81, fa, 92, 110, 115, 122):
+        tu, tv = project(frame, h["island_top"])
+        fu, fv = project(frame, h["island_floor"])
+        su = project(frame, (h["axis_x"], y1, 1.0))[0]
+        x, y, z, shift = pose(frame)
+        xe = x + (su - 0.5 + shift) * (isl["y"][0] - y) / K
+        ze = z + (isl["top_z"] - z) * (y1 - y) / (isl["y"][0] - y)
+        rows.append(("%.2f" % frame, "(%.3f, %.3f)" % (tu, tv), "(%.3f, %.3f)" % (fu, fv), "%.3f" % su,
+                     "%.1f" % ((su - tu) * 960), "%.3f" % xe, "%.3f" % ze))
+    table(rows, ("frame", "island top at joint (u, v)", "island foot at joint (u, v)", "joint u",
+                 "joint − point px 960", "edge x under the joint", "joint z behind the edge"))
+    print("At frame %.2f the camera is on the joint axis: the joint of the back wall drops "
+          "vertically onto the island front top edge at %s. The floor saw cut meets the island "
+          "foot at %s in every frame (both lie on z=0). 'edge x under the joint' is the point of "
+          "the front top edge that the joint crosses on screen; 'joint z behind the edge' is where "
+          "the edge hides the joint; the chip spans z=%.2f…%.2f.\n"
+          % (fa, h["island_top"], h["island_floor"], *h["chip_z"]))
+
+
+def section_ribs173(mods):
+    print("## 13. Frame 173: side profile of the ribs, the foot of the wall and the backing\n")
+    rows = []
+    for label, m in mods:
+        L = m.layout(SPEC)
+        rel, y1 = L["relief"], L["room"]["y"][1]
+        faces = Faces(m.geometry(SPEC, "finish"))
+        items = faces.near((rel["x"][0] - 0.1, y1 - 0.1, -0.1), (rel["block"][1] + 0.1, y1 + 0.2, 3.2))
+        o = pose(173)[:3]
+        c = rel["chamfer"]
+        for k, (a, b) in enumerate(rel["ribs"]):
+            seen = 0
+            n = 60
+            for i in range(n):
+                y = rel["face_y"] + c + (rel["backing_y"] - rel["face_y"] - c) * (i + 0.5) / n
+                p = (b, y, 1.5)
+                d = tuple(pp - oo for pp, oo in zip(p, o))
+                t, _ = first_hit(items, o, d, 1.0 + 1e-6)
+                seen += t > 1.0 - 1e-5
+            w9 = px(173, (b, rel["face_y"] + c, 1.5), (b, rel["backing_y"], 1.5), 960)
+            rows.append((label, k + 1, "%.3f" % b, "%.2f" % (seen / n), "%.2f / %.2f" % (w9 * seen / n, 2 * w9 * seen / n)))
+    table(rows, ("version", "rib", "right side x", "side seen", "visible side px 960 / 1920"))
+    label, m = mods[-1]
+    L = m.layout(SPEC)
+    rel, y1 = L["relief"], L["room"]["y"][1]
+    faces = Faces(m.geometry(SPEC, "finish"))
+    items = faces.near((rel["x"][0] - 0.1, y1 - 0.1, -0.1), (rel["block"][1] + 0.1, y1 + 0.2, 3.2))
+    o = pose(173)[:3]
+    behind = stone = total = 0
+    for i in range(120):
+        x = rel["x"][0] + 0.002 + (rel["block"][0] - rel["x"][0] - 0.004) * (i + 0.5) / 120
+        for j in range(40):
+            z = 0.05 + 2.95 * (j + 0.5) / 40
+            d = (x - o[0], y1 - o[1], z - o[2])
+            t, _ = first_hit(items, o, d, 2.0)
+            total += 1
+            if o[1] + t * d[1] > rel["backing_y"] + 1e-4:
+                if o[0] + t * d[0] < rel["x"][0]:
+                    stone += 1        # through a joint of the deep stone column, left of the backing
+                else:
+                    behind += 1
+    ly, lz = L["light_line"]["y"], L["light_line"]["z"]
+    lit = rays = 0
+    for i in range(40):
+        lx = rel["x"][0] - 0.4 + (rel["block"][1] - rel["x"][0] + 0.8) * (i + 0.5) / 40
+        for j in range(30):
+            px_ = rel["x"][0] + (rel["block"][0] - rel["x"][0]) * (j + 0.5) / 30
+            for z in (0.3, 1.5, 2.7):
+                q = (px_, rel["backing_y"] + 0.012, z)
+                d = tuple(a - b for a, b in zip(q, (lx, ly, lz)))
+                t, _ = first_hit(items, (lx, ly, lz), d, 1.0 - 1e-6)
+                rays += 1
+                lit += t >= 1.0 - 1e-6
+    print("Camera rays of 173 over the relief (x=%.2f…%.2f, z=0.05…3.00): %d of %d end behind the "
+          "backing; %d pass a 6 mm joint of the deep stone column and end on the pocket wall. "
+          "Rays from the niche line to points inside the backing (12 mm behind its face): %d of "
+          "%d arrive.\n" % (rel["x"][0], rel["block"][0], behind, total, stone, lit, rays))
+
+
+def camera_closeup(frame):
+    """Camera of the continuation, the formula of the brief (core/extension.py on main)."""
+    try:
+        import extension            # noqa: PLC0415  main only
+        eye, fwd, shift, lens, _ = extension.camera_at(frame)
+        return eye, fwd, shift, lens
+    except Exception:
+        pass
+    c = SPEC.get("continuity", {})
+    A = pose(288)[:3]
+    B = tuple(c.get("closeup", {}).get("end_xyz", (3.465, 1.842, 1.36)))
+    H = tuple(c.get("hero", {}).get("center", (3.40, 2.38, 1.34)))
+    t = (frame - 288) / 144
+    u = t ** 3 * (10 - 15 * t + 6 * t * t)
+    d0, d1 = math.dist(A, H), math.dist(B, H)
+    p = (d0 - d0 * (d1 / d0) ** u) / (d0 - d1)
+    bend = math.sin(math.pi * p) ** 2
+    E = tuple(a + (b - a) * p for a, b in zip(A, B))
+    E = (E[0] - 0.30 * bend, E[1], E[2] + 0.09 * bend)
+    k = 1 - (1 - u) ** 4
+    to = [h - e for h, e in zip(H, E)]
+    ln = math.sqrt(sum(v * v for v in to))
+    f = [(0, 1, 0)[i] + (to[i] / ln - (0, 1, 0)[i]) * k for i in range(3)]
+    ln = math.sqrt(sum(v * v for v in f))
+    return E, tuple(v / ln for v in f), pose(288)[3] * (1 - k), 32 + 19 * u
+
+
+def section_reflection(mods, frame=432, n=480):
+    print("## 14. Frame 432: the floor at the window in the reflection of the sphere\n")
+    eye, fwd, shift, lens = camera_closeup(frame)
+    c = SPEC.get("continuity", {})
+    H = tuple(c.get("hero", {}).get("center", (3.40, 2.38, 1.34)))
+    R = c.get("hero", {}).get("radius", 0.085)
+    right = (fwd[1], -fwd[0], 0.0)
+    ln = math.hypot(right[0], right[1])
+    right = (right[0] / ln, right[1] / ln, 0.0)
+    up = (right[1] * fwd[2] - right[2] * fwd[1], right[2] * fwd[0] - right[0] * fwd[2],
+          right[0] * fwd[1] - right[1] * fwd[0])
+    s = SPEC["camera"]["sensor"] / lens
+
+    def reflect(u, v):
+        d = [f + s * ((u - 0.5 + shift) * r + (0.5 - v) * w / ASPECT) for f, r, w in zip(fwd, right, up)]
+        ln_ = math.sqrt(sum(x * x for x in d))
+        d = [x / ln_ for x in d]
+        off = [e - h for e, h in zip(eye, H)]
+        b = sum(x * y for x, y in zip(d, off))
+        disc = b * b - sum(x * x for x in off) + R * R
+        if disc < 0 or b >= 0:
+            return None
+        t = -b - math.sqrt(disc)
+        p = [e + t * x for e, x in zip(eye, d)]
+        nn = [(a - h) / R for a, h in zip(p, H)]
+        k = 2 * sum(x * y for x, y in zip(d, nn))
+        return p, [x - k * y for x, y in zip(d, nn)]
+
+    rows = []
+    for label, m in mods:
+        L = m.layout(SPEC)
+        th = L.get("threshold")
+        gy = (th["glass_y"] if th else c.get("glass_y", (-0.012, 0.012)))
+        g_in = max(gy)
+        floor_from = th["floor_from"] if th else L["parquet"]["y"][0]
+        sill_to = th["y"][1] if th else -L["saw_cuts"]["width"] / 2
+        j0, j1 = L["reveals"]["jambs"]
+        count = {"floor in front": 0, "floor behind the pane": 0, "open gap": 0, "sill": 0}
+        for i in range(n):
+            for j in range(n):
+                u, v = 0.27 + 0.46 * (i + 0.5) / n, 0.1 + 0.8 * (j + 0.5) / n
+                r = reflect(u, v)
+                if not r:
+                    continue
+                p, d = r
+                if d[1] >= 0 or d[2] >= 0:
+                    continue
+                tf = -p[2] / d[2]
+                xf, yf = p[0] + tf * d[0], p[1] + tf * d[1]
+                if not (j0 < xf < j1 and -0.10 <= yf <= 0.10):
+                    continue          # only the 20 cm band of floor and sill at the glass line
+                if yf >= floor_from:
+                    count["floor in front" if yf >= g_in else "floor behind the pane"] += 1
+                elif yf > sill_to:
+                    count["open gap"] += 1
+                else:
+                    count["sill"] += 1
+        area = (0.46 * 960 / n) * (0.8 * 540 / n)
+        rows.append((label, "%.4f" % (floor_from - g_in), "%.4f" % (floor_from - sill_to),
+                     *["%.2f" % (count[k] * area) for k in count]))
+    table(rows, ("version", "floor edge − inner pane m", "open gap m", "floor in front px²",
+                 "floor under the pane px²", "open gap px²", "sill px²"))
+    r = reflect(0.47, 0.47)
+    p, d = r
+    t = -p[1] / d[1] if d[1] < 0 else None
+    where = "goes into the room" if t is None else "meets y=0 at x=%.2f, z=%.2f" % (p[0] + t * d[0], p[2] + t * d[2])
+    print("Rays over the sphere image at 432 (%dx%d samples, frame 960×540, %s camera), reflected "
+          "by a perfect mirror and followed to z=0 inside the opening, within 10 cm of y=0. "
+          "'floor under the pane' is floor that runs past the inner pane; 'open gap' is the slot "
+          "between the floor edge and the sill, down to the slab. The reflection around "
+          "(0.47, 0.47) %s, through the opening x=%.2f…%.2f: no surface of 05 there.\n"
+          % (n, n, "core/extension.py" if _has_extension() else "brief formula", where, *mods[-1][1].layout(SPEC)["reveals"]["jambs"]))
+
+
+def _has_extension():
+    try:
+        import extension  # noqa: F401, PLC0415
+        return True
+    except Exception:
+        return False
+
+
+SECTIONS = ("project", "coverage", "ribs", "gap", "ties", "leaks", "hashes", "floor",
+            "phone", "dims", "traces", "handoff", "ribs173", "reflection")
 
 
 def main():
@@ -898,6 +1403,18 @@ def main():
         section_hashes(mods)
     if "floor" in want:
         section_floor(mods)
+    if "phone" in want:
+        section_phone(mods)
+    if "dims" in want:
+        section_dims(mods)
+    if "traces" in want:
+        section_traces(mods)
+    if "handoff" in want:
+        section_handoff(mods)
+    if "ribs173" in want:
+        section_ribs173(mods)
+    if "reflection" in want:
+        section_reflection(mods)
 
 
 if __name__ == "__main__":

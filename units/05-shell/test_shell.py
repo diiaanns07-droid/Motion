@@ -220,9 +220,10 @@ def allowances():
     """Parts that stand in the room by design: site traces in shell, ribs in finish."""
     site, rel, (zc0, zc1) = L["site"], L["relief"], L["cladding"]["z"]
     (_, sy0), (sx1, sy1) = site["stack"]
+    (sa, sb), (_, sh, _) = site["sample"]["x"], site["sample"]["size"]
     return {
         "05_stack": ((X0, sy0 - 0.05, Z0), (sx1 + 0.05, sy1 + 0.05, 0.10)),
-        "05_sample": ((X0, site["sample_y"][0], Z0), (X0 + 0.15, site["sample_y"][1], site["sample"][0])),
+        "05_sample": ((sa, Y1 - 0.10, Z0), (sb, Y1, sh)),
         "05_relief": ((rel["ribs"][0][0], rel["face_y"], zc0), (rel["ribs"][-1][1], Y1, zc1)),
     }
 
@@ -581,6 +582,12 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(sorted({round(c[2], 6) for c in back}), [0.395, 1.065, 1.75, 2.45])
         sides = [c for c in bottoms if X1 < abs(c[0]) <= X1 + B.TIE_DEPTH + EPS]
         self.assertEqual(len(sides), 64)
+        # round 3: one tie of the back wall is a removed one, a shallow dish instead of a cone
+        trace = [c for c in back if abs(c[1] - Y1 - fw["trace"]["depth"]) < EPS]
+        self.assertEqual([(round(c[0], 6), round(c[2], 6)) for c in trace],
+                         [(fw["trace"]["x"], fw["trace"]["z"])])
+        self.assertEqual(fw["tie_counts"]["trace"], 1)
+        back = [c for c in back if c not in trace]
         depth = [round(c[1] - Y1, 6) for c in back] + [round(abs(c[0]) - X1, 6) for c in sides]
         opened = [d for d in depth if abs(d - B.TIE_DEPTH) < EPS]
         self.assertEqual(len(opened), fw["tie_counts"]["open"])
@@ -741,27 +748,128 @@ class BaseTests(unittest.TestCase):
 
 
 class SiteTests(unittest.TestCase):
-    def test_site_traces_stay_by_the_left_wall(self):
+    def test_sheets_stay_by_the_left_wall(self):
         isl = M.cont("island")
-        for name in ("05_stack", "05_sample"):
-            verts = GEOM["shell"][name][1].verts
-            lo = [min(v[k] for v in verts) for k in range(3)]
-            hi = [max(v[k] for v in verts) for k in range(3)]
-            self.assertGreaterEqual(lo[0], X0 - 0.001, name)
-            self.assertLess(hi[0], X0 + 0.80, name)
-            self.assertGreaterEqual(lo[1], isl["y"][1] - EPS, name)       # behind the island line
-            self.assertLess(hi[1], Y1 - 0.10, name)
-            self.assertGreaterEqual(isl["x"][0] - hi[0], 1.20, name)      # the passage stays open
-        sample = GEOM["shell"]["05_sample"][1].verts
-        self.assertAlmostEqual(min(v[2] for v in sample), Z0 - 0.0005)   # stands on the floor
-        self.assertAlmostEqual(min(v[0] for v in sample), X0 - 0.0005)   # leans on the formwork
-        foot = max(v[0] for v in sample if v[2] < 0.01) - X0
-        head = max(v[2] for v in sample)
-        self.assertTrue(4 < math.degrees(math.atan2(foot, head)) < 10)
+        verts = GEOM["shell"]["05_stack"][1].verts
+        lo = [min(v[k] for v in verts) for k in range(3)]
+        hi = [max(v[k] for v in verts) for k in range(3)]
+        self.assertGreaterEqual(lo[0], X0 - 0.001)
+        self.assertLess(hi[0], X0 + 0.80)
+        self.assertGreaterEqual(lo[1], isl["y"][1] - EPS)       # behind the island line
+        self.assertLess(hi[1], Y1 - 0.10)
+        self.assertGreaterEqual(isl["x"][0] - hi[0], 1.20)      # the passage stays open
         stack = GEOM["shell"]["05_stack"]
-        self.assertEqual(len(set(stack[1].element)), 4)                  # two bearers, two sheets
+        self.assertEqual(len(set(stack[1].element)), 4)          # two bearers, two sheets
         tops = sorted({round(c[2], 6) for _, n, _, c in stack[2] if n[2] > 0.999})
         self.assertLess(tops[-1], 0.10)
+
+    def test_sample_leans_on_the_back_wall_by_the_joint(self):
+        """Round 3 moved the sample from the left wall to the joint (the requirement changed)."""
+        isl, sm, main = M.cont("island"), L["site"]["sample"], L["formwork"]["main_axis"]
+        verts = GEOM["shell"]["05_sample"][1].verts
+        lo = [min(v[k] for v in verts) for k in range(3)]
+        hi = [max(v[k] for v in verts) for k in range(3)]
+        self.assertEqual((round(lo[0], 6), round(hi[0], 6)), sm["x"])
+        self.assertAlmostEqual(lo[2], Z0 - sm["embed"])           # stands on the floor bay
+        self.assertAlmostEqual(hi[1], Y1 + sm["embed"])           # its head bites into the formwork
+        bays = GEOM["shell"]["05_floor_concrete"][1].verts
+        self.assertLess(hi[1] - sm["size"][1] * math.sin(math.radians(sm["lean"])), max(v[1] for v in bays))
+        foot = hi[1] - max(v[1] for v in verts if v[2] < Z0 + 0.001)
+        self.assertTrue(4 < math.degrees(math.atan2(foot, hi[2])) < 10)
+        self.assertGreaterEqual(main - B.MAIN_BEVEL - hi[0], 0.05)   # the joint and its chamfer stay clear
+        self.assertGreaterEqual(lo[1] - isl["y"][1], 1.20)            # clear of the island assembly
+        self.assertTrue(isl["x"][0] < lo[0] and hi[0] < isl["x"][1])  # behind the island, off the passage
+        self.assertLess(Y1 - lo[1], 0.10)                             # 1.22 m of passage stay free
+
+    def test_sample_is_inside_the_portrait_crop(self):
+        """390x844 cover, object-position-x 43 %: the sample is whole on frames 1 and 81."""
+        sm, sh = L["site"]["sample"], L["site"]["sample"]["size"]
+        scale = 844 * 16 / 9
+        left = (scale - 390) * 0.43 / scale
+        right = left + 390 / scale
+        for frame in (1, 81):
+            us = [M.project(frame, (x, Y1 - 0.06, z))[0] for x in sm["x"] for z in (Z0, sh[1])]
+            self.assertTrue(left < min(us) and max(us) < right, (frame, min(us), max(us), left, right))
+
+    def test_sample_stays_below_the_island_line_on_115(self):
+        """In drawing the island is only lines: the sample keeps below its front top edge."""
+        isl, sm = M.cont("island"), L["site"]["sample"]
+        verts = GEOM["shell"]["05_sample"][1].verts
+        for frame in (110, 115, 122):
+            edge = M.project(frame, (sum(sm["x"]) / 2, isl["y"][0], isl["top_z"]))[1]
+            top = min(M.project(frame, v)[1] for v in verts)
+            self.assertGreater(top - edge, 10 / 540, frame)   # at least 10 px at 960x540
+
+
+class TraceTests(unittest.TestCase):
+    def test_joint_chip_and_trace_are_identical_in_shell_and_drawing(self):
+        for name in ("05_formwork", "05_sample"):
+            self.assertEqual(digest(GEOM["shell"][name][1]), digest(GEOM["drawing"][name][1]))
+
+    def test_main_joint_is_a_closed_v(self):
+        """The main joint reads by its 10 mm chamfers; the slot under them is 0.5 mm."""
+        fw = L["formwork"]
+        self.assertAlmostEqual(fw["main_joint"], 2 * B.MAIN_BEVEL + B.MAIN_GAP)
+        self.assertLessEqual(B.MAIN_GAP, 0.0005)
+        self.assertLessEqual(B.MAIN_GAP / B.MAIN_BEVEL, 0.05)
+
+    def test_chip_widens_the_right_arris_only(self):
+        fw, main = L["formwork"], L["formwork"]["main_axis"]
+        chip = fw["chip"]
+        faces = M.Faces([p for p in B.geometry(SPEC, "shell") if p[0] == "05_formwork"])
+        items = faces.near((main - 0.05, Y1 - 0.01, chip["z"][0] - 0.1), (main + 0.05, Y1 + 0.03, chip["z"][1] + 0.1))
+
+        def depth(x, z):
+            t, _ = M.first_hit(items, (x, Y1 - 0.5, z), (0.0, 1.0, 0.0), 1.0)
+            return t - 0.5
+
+        for z, width in chip["knots"]:
+            g = B.MAIN_GAP / 2
+            self.assertAlmostEqual(depth(main + g + 0.0002, z), width - 0.0002, places=6)
+            self.assertAlmostEqual(depth(main + g + width + 0.0005, z), 0.0, places=6)
+            self.assertAlmostEqual(depth(main - g - 0.0002, z), B.MAIN_BEVEL - 0.0002, places=6)
+        self.assertLess(chip["width"], B.SKIN - 0.002)             # the panel side keeps a body
+
+    def test_trace_is_shallow_and_wide(self):
+        tr = L["formwork"]["trace"]
+        self.assertGreater(tr["open"], 2 * B.TIE_OPEN)
+        slope = math.degrees(math.atan(tr["depth"] / ((tr["open"] - tr["bottom"]) / 2 * math.cos(math.pi / 8))))
+        self.assertLess(slope, 12.0)
+        self.assertLess(tr["depth"], B.TIE_DEPTH / 2)
+        dark, _ = M.pocket_dark(("octagon", tr["open"] / 2, tr["bottom"] / 2, tr["depth"]), 15)
+        self.assertEqual(dark, 0.0)                               # no dark core at 15° light
+
+    def test_handoff_point_for_drawing_10(self):
+        h, isl, fw = L["handoff"], M.cont("island"), L["formwork"]
+        self.assertEqual(h["axis_x"], fw["main_axis"])
+        self.assertEqual(h["island_top"], (fw["main_axis"], isl["y"][0], isl["top_z"]))
+        self.assertEqual(h["island_floor"][:2], h["island_top"][:2])
+        self.assertTrue(isl["x"][0] < h["axis_x"] < isl["x"][1])
+        # the floor saw cut of the joint runs under the island foot at the same x
+        self.assertEqual(L["saw_cuts"]["main"], h["axis_x"])
+
+
+class GlassTests(unittest.TestCase):
+    def test_floors_meet_the_inner_pane(self):
+        th, gy = L["threshold"], L["threshold"]["glass_y"]
+        self.assertEqual(tuple(gy), tuple(MAIN_CONTINUITY["glass_y"]))
+        self.assertAlmostEqual(th["y"][1], max(gy) - B.AIR)
+        self.assertAlmostEqual(th["floor_from"], max(gy) + B.AIR)
+        for stage, name in (("shell", "05_floor_concrete"), ("finish", "05_floor_parquet")):
+            ys = [v[1] for v in GEOM[stage][name][1].verts]
+            self.assertAlmostEqual(min(ys), max(gy) + B.AIR, msg=stage)
+        sill = [v for v in GEOM["home"]["05_slab_floor"][1].verts if v[2] > -B.FLOOR_SKIN + EPS]
+        self.assertAlmostEqual(max(v[1] for v in sill), max(gy) - B.AIR)
+        self.assertLessEqual(min(v[1] for v in sill), min(gy) - 0.05)   # under both panes
+        for stage in B.STATES:          # nothing crosses either glass plane inside the opening
+            j0, j1 = L["reveals"]["jambs"]
+            for name, (_, b, faces) in GEOM[stage].items():
+                for pts, _, _, _ in faces:
+                    xs, ys, zs = zip(*pts)
+                    for g in gy:
+                        if min(ys) < g - EPS < g + EPS < max(ys) and max(xs) > j0 and min(xs) < j1 \
+                                and max(zs) > Z0 + EPS and min(zs) < CEIL:
+                            self.fail(f"{stage} {name} crosses the pane y={g}")
 
 
 if __name__ == "__main__":
@@ -775,7 +883,7 @@ if __name__ == "__main__":
         print("fixture zone corners: rays meet the soffit >= %.3f m before the lip" % NicheTests.corner)
         print("soffit z=%.2f covers >= %.4f of the plan up to the niche" % (CEIL, NicheTests.level))
         print("parquet boards %d, rows %d, length %.3f..%.3f m, min stagger %.3f m" % LayoutTests.summary)
-        print("tie cones open %d, plugged %d" % LayoutTests.ties)
+        print("tie cones open %d, plugged %d (and one removed tie)" % LayoutTests.ties)
         for stage, (share, a, b) in RoomTests.floor.items():
             print("floor %s: flat top %.4f, under the island %d/%d" % (stage, share, a, b))
         low = min(RoomTests.coverage.values())

@@ -3,10 +3,12 @@
 Concrete envelope with window reveals, a glazing pocket in the head and a cast
 ceiling niche for the hidden back-wall light. Shell and drawing show formwork
 with one construction joint on the mullion axis x=-2.4, plugged and open tie
-cones, the slab edge (kicker) at the foot of the walls, two stacked sheets and a
-leaning stone sample by the left wall. Finish and home show parquet, stone with
-a deep rounded reveal at x=-0.72, five oak ribs on a recessed backing, oak
-veneer and a light trap at the foot of every wall.
+cones, the slab edge (kicker) at the foot of the walls and two stacked sheets by
+the left wall. Next to the joint a stone sample leans on the back wall, the
+right arris of the joint is chipped and one removed tie left a shallow, wide
+trace. Finish and home show parquet, stone with a deep rounded reveal at
+x=-0.72, five oak ribs on a recessed backing, oak veneer and a light trap at the
+foot of every wall. The floor of every state runs up to the inner pane.
 
 Only bpy.data is used: no operators, files, network or clock. Every random
 value comes from a hash of spec.seed, so a surface is identical in every state
@@ -36,6 +38,7 @@ OVERRUN = 0.05       # slabs pass the walls, so end faces stay outside the room
 POST_EMBED = 0.010   # mullion sits this far inside the jamb, no coplanar faces
 NOSING = 0.05        # unjointed edge of the niche, closes every soffit joint
 HEAD_POCKET = (0.065, 0.080)  # half width and height of the glazing pocket in the head
+GLASS_HALF = 0.012   # fallback for continuity.glass_y: the two panes sit 12 mm either side of y=0
 
 KICKER, KICKER_SET, ISOLATION = 0.060, 0.006, 0.008  # slab edge at the wall foot
 TRAP = 0.060         # cut into the wall foot behind the skin: a light trap when clad
@@ -43,15 +46,18 @@ POCKET = 0.060       # back wall recess behind the deep stone, the ribs and the 
 PARQUET_GAP = 0.004  # parquet stops short of the wall planes, over the trap
 
 FORM_BEVEL, FORM_GAP = 0.0015, 0.001     # ordinary formwork joint, 4 mm wide
-MAIN_BEVEL, MAIN_GAP = 0.010, 0.002      # the one construction joint, 22 mm wide
+MAIN_BEVEL, MAIN_GAP = 0.010, 0.0005     # the one construction joint: a 20.5 mm V, closed
 MAIN_AXIS = -2.4                         # wanted axis, snapped to a mullion axis
 TIE_PITCH = 0.6
 TIE_OPEN, TIE_BOTTOM, TIE_DEPTH = 0.032, 0.020, 0.008     # open tie cone
 PLUG, PLUG_DEPTH, OPEN_SHARE = 0.027, (0.0015, 0.003), 0.30
+# one removed tie: a shallow 11° dish, 77 mm across; its ring shares grid lines with the cones
+TRACE = (TIE_OPEN / 2 / math.tan(math.pi / 8), 0.019, 0.0035)   # open radius, bottom radius, depth
+# chip on the right arris of the joint: (z, chamfer width) knots, 10 mm chamfer at both ends
+CHIP = ((0.47, 0.010), (0.50, 0.017), (0.55, 0.022), (0.61, 0.018), (0.66, 0.021), (0.72, 0.010))
 SAW, MAIN_SAW = 0.003, 0.008             # saw cuts in the raw floor
 BOARD, BOARD_GAP, BOARD_BEVEL = 0.18, 0.0003, 0.0015
 BOARD_MIN, BOARD_LO, BOARD_HI, STAGGER = 0.40, 1.20, 2.40, 0.30
-EXPANSION = 0.010    # parquet gap at the glass line
 VENEER_PITCH, VENEER_JOINT = 0.56, 0.008
 STONE_W, STONE_H, STONE_JOINT = 1.30, 1.00, 0.006  # targets, fitted to walls
 CLAD_BEVEL = 0.0015
@@ -60,6 +66,11 @@ SPLIT_TARGET = -0.75  # fallback for continuity.stone_x: stone behind the island
 RIBS, RIB_W, RIB_ZONE = 5, 0.050, (0.10, 0.75)  # zone measured from the stone end
 RIB_FACE, BACKING_SET = 0.030, 0.060    # rib face before, backing behind the wall plane
 RIB_CHAMFER, GROOVE, STONE_ROUND = 0.003, (0.012, 0.008), 0.016
+
+SAMPLE = (0.60, 0.45, 0.020)  # stone sample: width along the wall, height of the face, thickness
+SAMPLE_LEAN, SAMPLE_SET = 7.0, 0.07   # degrees from vertical; right edge clear of the joint axis
+EMBED = 0.0005       # a leaning part bites into floor and wall: contact without a gap
+ISLAND = {"x": (-3.5, -0.9), "y": (3.0, 4.3), "top_z": 0.92}   # fallback for continuity.island
 
 
 def rand01(seed, *keys):
@@ -126,7 +137,10 @@ def _layout(spec):
     split = c.get("stone_x", (x0, None))[1]
     if split is None:
         split = x1 - VENEER_PITCH * round((x1 - SPLIT_TARGET) / VENEER_PITCH)
-    glass = sum(c.get("glass_y", (y0, y0))) / 2
+    glass_y = tuple(c.get("glass_y", (y0 - GLASS_HALF, y0 + GLASS_HALF)))
+    glass, glass_in = sum(glass_y) / 2, max(glass_y)
+    front = glass_in + AIR      # floors start just inside the inner pane, the sill stops before it
+    isl = c.get("island", ISLAND)
     module = edges[1] - edges[0]
     inner = [e for e in edges if x0 + 0.1 < e < x1 - 0.1]
     main = min(inner, key=lambda e: abs(e - MAIN_AXIS))
@@ -145,6 +159,8 @@ def _layout(spec):
     block = (rib1, min(v for v in veneer_grid if v > rib1 + 0.1))
     pitch = (rib1 - rib0) / RIBS
     back_stone = breaks(x0, split, stone_w, x0)
+    left = max(e for e in [x0] + inner if e < main - 1e-9)   # formwork panel left of the joint
+    trace = (max(tie_centres(left, main)), min(tie_centres(round((z0 + ceil) / 2, 9), ceil)))
     fw = {
         "back_x": [x0] + inner + [x1],
         "back_z": [zk, round((z0 + ceil) / 2, 9), ceil, z1],
@@ -159,11 +175,16 @@ def _layout(spec):
         "joint": 2 * FORM_BEVEL + FORM_GAP, "tie": TIE_OPEN, "tie_pitch": TIE_PITCH,
         "tie_open": TIE_OPEN, "tie_bottom": TIE_BOTTOM, "tie_depth": TIE_DEPTH,
         "plug": PLUG, "plug_depth": PLUG_DEPTH,
+        "trace": {"x": trace[0], "z": trace[1], "open": 2 * TRACE[0], "bottom": 2 * TRACE[1],
+                  "depth": TRACE[2]},
+        "chip": {"x": main, "z": (CHIP[0][0], CHIP[-1][0]), "width": max(w for _, w in CHIP),
+                 "knots": CHIP},
     }
     plan = _form_plan(_rounded(fw), spec.get("seed", 0))
     holes = [h for p in plan for h in p[-1]]
     fw["tie_counts"] = {"open": sum(h[4] == TIE_DEPTH for h in holes),
-                        "plugged": sum(h[4] != TIE_DEPTH for h in holes)}
+                        "plugged": sum(h[4] < TIE_DEPTH and h[2] == TIE_OPEN / 2 for h in holes),
+                        "trace": sum(h[2] != TIE_OPEN / 2 for h in holes)}
     return {
         "room": {"x": (x0, x1), "y": (y0, y1), "z": (z0, z1)},
         "ceiling": ceil,
@@ -173,6 +194,7 @@ def _layout(spec):
                             "z": (lz - 0.06, lz + 0.08)},
         "reveals": {"jambs": (edges[0] - half, edges[-1] + half),
                     "y": (y0 - REVEAL, y0), "head": ceil, "sill": z0},
+        "threshold": {"y": (y0 - SILL, glass_in - AIR), "glass_y": glass_y, "floor_from": front},
         "head_pocket": {"x": (edges[0] - half, edges[-1] + half), "y": head,
                         "z": (ceil, ceil + HEAD_POCKET[1])},
         "formwork": fw,
@@ -182,10 +204,10 @@ def _layout(spec):
                  "trap_depth": SKIN + TRAP, "parquet_end": y1 - PARQUET_GAP},
         "saw_cuts": {"x": [x0 - KICKER_SET + ISOLATION] + inner + [x1 + KICKER_SET - ISOLATION],
                      "y": [y0, round((y0 + y1) / 2, 9), y1 + KICKER_SET - ISOLATION],
-                     "width": SAW, "main": main, "main_width": MAIN_SAW},
+                     "width": SAW, "main": main, "main_width": MAIN_SAW, "front": front},
         "parquet": {"x": breaks(x0 + PARQUET_GAP, x1 - PARQUET_GAP, BOARD,
                                 (x0 + x1) / 2 + BOARD / 2),
-                    "y": (y0 + EXPANSION, y1 - PARQUET_GAP),
+                    "y": (front, y1 - PARQUET_GAP),
                     "board": BOARD, "lengths": (BOARD_LO, BOARD_HI), "min": BOARD_MIN,
                     "stagger": STAGGER, "bevel": BOARD_BEVEL},
         "cladding": {
@@ -211,7 +233,13 @@ def _layout(spec):
                    "chamfer": RIB_CHAMFER, "groove": GROOVE, "round": STONE_ROUND},
         "site": {"stack": ((x0 + 0.20, y1 - 1.30), (x0 + 0.76, y1 - 0.15)), "shift": (0.012, 0.018),
                  "bearers": (y1 - 1.20, y1 - 0.25), "sheet": 0.018,
-                 "sample_y": (y1 - 1.00, y1 - 0.55), "sample": (0.90, 0.020, 7.0)},
+                 "sample": {"x": (main - SAMPLE_SET - SAMPLE[0], main - SAMPLE_SET), "wall_y": y1,
+                            "size": SAMPLE, "lean": SAMPLE_LEAN, "embed": EMBED}},
+        # where drawing 10 picks up the island: the vertical plane of the construction joint
+        # meets the front edges of the island; the floor saw cut meets the foot at the same x
+        "handoff": {"axis_x": main, "island_top": (main, isl["y"][0], isl["top_z"]),
+                    "island_floor": (main, isl["y"][0], z0), "chip_z": (CHIP[0][0], CHIP[-1][0]),
+                    "trace": trace},
     }
 
 
@@ -226,20 +254,24 @@ def _form_plan(fw, seed):
         return MAIN_BEVEL if abs(c - main) < 1e-9 else FORM_BEVEL
 
     plan = []
+    trace, chip = fw["trace"], fw["chip"]
 
     def add(frame, name, i, j, u0, u1, v0, v1, cut0, cut1, ties=True):
         hu, hv = (tie_centres(u0, u1), tie_centres(v0, v1)) if ties else ((), ())
         holes = []
         for k, (cu, cv) in enumerate((a, b) for a in hu for b in hv):
-            if rand01(seed, "tie-open", name, i, j, k) < OPEN_SHARE:
+            if name == "back" and abs(cu - trace["x"]) < 1e-9 and abs(cv - trace["z"]) < 1e-9:
+                holes.append((cu, cv, trace["open"] / 2, trace["bottom"] / 2, trace["depth"]))
+            elif rand01(seed, "tie-open", name, i, j, k) < OPEN_SHARE:
                 holes.append((cu, cv, TIE_OPEN / 2, TIE_BOTTOM / 2, TIE_DEPTH))
             else:
                 d = PLUG_DEPTH[0] + (PLUG_DEPTH[1] - PLUG_DEPTH[0]) * rand01(seed, "plug", name, i, j, k)
                 holes.append((cu, cv, TIE_OPEN / 2, PLUG / 2, round(d, 6)))
         ga, gb = (gap(u0), gap(u1)) if cut0 is None else (cut0, cut1)
         ba, bb = (bev(u0), bev(u1)) if cut0 is None else (FORM_BEVEL, FORM_BEVEL)
+        chipped = name == "back" and abs(u0 - chip["x"]) < 1e-9 and v0 <= chip["z"][0] < chip["z"][1] <= v1
         plan.append((frame, name, i, j, (u0 + ga, u1 - gb, v0 + g, v1 - g),
-                     (ba, bb, FORM_BEVEL, FORM_BEVEL), tuple(holes)))
+                     (ba, bb, FORM_BEVEL, FORM_BEVEL), chip["knots"] if chipped else (), tuple(holes)))
 
     bx, bz = fw["back_x"], fw["back_z"]
     for i, (a, b) in enumerate(zip(bx, bx[1:])):
@@ -366,36 +398,64 @@ class Builder:
                 self.face(pts, [_uv(p, want, (0.0, 0.0)) for p in pts], want, rand)
 
     def tile(self, fr, u0, u1, v0, v1, depth, bevel=0.0, holes=(), back=False,
-             rand=0.0, offset=(0.0, 0.0)):
+             rand=0.0, offset=(0.0, 0.0), chip=()):
         """Panel with its face at w=0, 45° chamfers per edge and conical tie pockets.
 
         bevel is one width or (u0, u1, v0, v1) widths. holes are
         (u, v, face radius, bottom radius, depth) of octagonal cones. Sides run
         back to w=-depth; without `back` the panel sits on a surface that closes it.
+        chip is a list of (v, width) knots: the chamfer of the u0 edge widens
+        between them, piecewise linear, as a broken arris.
         """
         self.part += 1
         e0, e1, f0, f1 = bevel if isinstance(bevel, (tuple, list)) else (bevel,) * 4
-        us, vs = {u0, u1, u0 + e0, u1 - e1}, {v0, v1, v0 + f0, v1 - f1}
+        us, vs = [], []
+
+        def line(vals, x):
+            """Grid line, snapped to an existing one closer than 0.1 µm."""
+            for y in vals:
+                if abs(y - x) < 1e-7:
+                    return y
+            vals.append(round(x, 9) + 0.0)
+            return vals[-1]
+
+        for x in (u0, u1, u0 + e0, u1 - e1):
+            line(us, x)
+        for x in (v0, v1, v0 + f0, v1 - f1):
+            line(vs, x)
         for eu, uu, su in ((e0, u0, 1), (e1, u1, -1)):      # mitre kinks of unequal chamfers
             for ev, vv, sv in ((f0, v0, 1), (f1, v1, -1)):
                 if eu > ev:
-                    us.add(uu + su * (eu - ev))
+                    line(us, uu + su * (eu - ev))
                 elif ev > eu:
-                    vs.add(vv + sv * (ev - eu))
+                    line(vs, vv + sv * (ev - eu))
+        for v, w in chip:
+            line(vs, v)
+            line(us, u0 + w)
+        for (va, wa), (vb_, wb) in zip(chip, chip[1:]):      # the broken edge runs on cell diagonals
+            for x in list(us):
+                if min(wa, wb) + 1e-9 < x - u0 < max(wa, wb) - 1e-9:
+                    line(vs, va + (x - u0 - wa) * (vb_ - va) / (wb - wa))
+
+        def edge(v):
+            if not chip or v <= chip[0][0] or v >= chip[-1][0]:
+                return e0
+            for (va, wa), (vb_, wb) in zip(chip, chip[1:]):
+                if va <= v <= vb_:
+                    return wa + (wb - wa) * (v - va) / (vb_ - va)
+            return e0
+
         rings = []
         for cu, cv, ro, rb, d in holes:
             a, b = ro * math.cos(math.pi / 8), ro * math.sin(math.pi / 8)
-            uq = [round(cu + s, 9) for s in (-a, -b, b, a)]
-            vq = [round(cv + s, 9) for s in (-a, -b, b, a)]
-            us.update(uq)
-            vs.update(vq)
+            uq = [line(us, cu + s) for s in (-a, -b, b, a)]
+            vq = [line(vs, cv + s) for s in (-a, -b, b, a)]
             rings.append((cu, cv, uq, vq, rb, d))
-        ub = sorted({round(x, 9) for x in us})
-        vb = sorted({round(x, 9) for x in vs})
+        ub, vb = sorted(us), sorted(vs)
         nu, nv = len(ub) - 1, len(vb) - 1
 
         def w_at(u, v):
-            return round(min(0.0, u - u0 - e0, u1 - u - e1, v - v0 - f0, v1 - v - f1), 9) + 0.0
+            return round(min(0.0, u - u0 - edge(v), u1 - u - e1, v - v0 - f0, v1 - v - f1), 9) + 0.0
 
         def point(i, j):
             return ub[i], vb[j], w_at(ub[i], vb[j])
@@ -407,12 +467,16 @@ class Builder:
         owner = {}
         for n, (_, _, uq, vq, _, _) in enumerate(rings):
             iu, jv = [ub.index(x) for x in uq], [vb.index(x) for x in vq]
-            if iu[3] - iu[0] != 3 or jv[3] - jv[0] != 3 or iu[0] == 0 or jv[0] == 0 \
-                    or iu[3] == nu or jv[3] == nv:
+            # the corner cells must be whole; other lines may cross the open middle of a ring
+            if iu[1] - iu[0] != 1 or iu[3] - iu[2] != 1 or jv[1] - jv[0] != 1 or jv[3] - jv[2] != 1 \
+                    or iu[0] == 0 or jv[0] == 0 or iu[3] == nu or jv[3] == nv:
                 raise ValueError("tie pocket crosses a chamfer or another grid line")
-            for di in range(3):
-                for dj in range(3):
-                    owner[(iu[0] + di, jv[0] + dj)] = (di, dj)
+            for i in range(iu[0], iu[3]):
+                for j in range(jv[0], jv[3]):
+                    if (i, j) in owner:
+                        raise ValueError("tie pockets overlap")
+                    owner[(i, j)] = (0 if i == iu[0] else 2 if i == iu[2] else 1,
+                                     0 if j == jv[0] else 2 if j == jv[2] else 1)
         up = (0.0, 0.0, 1.0)
         for i in range(nu):
             for j in range(nv):
@@ -453,8 +517,15 @@ class Builder:
                    (cu - a, cv + b), (cu - a, cv - b), (cu - b, cv - a), (cu + b, cv - a)]
             for k in range(8):
                 ang = math.pi * k / 4
-                emit([ring[k] + (0.0,), ring[(k + 1) % 8] + (0.0,), low[(k + 1) % 8] + (-d,),
-                      low[k] + (-d,)], (-math.cos(ang), -math.sin(ang), 0.5))
+                (pa, qa), (pb, qb) = ring[k], ring[(k + 1) % 8]
+                mid = []                       # grid points on a straight ring edge
+                if pa == pb:
+                    mid = [(pa, y) for y in sorted(vb, reverse=qb < qa) if min(qa, qb) < y < max(qa, qb)]
+                elif qa == qb:
+                    mid = [(x, qa) for x in sorted(ub, reverse=pb < pa) if min(pa, pb) < x < max(pa, pb)]
+                emit([ring[k] + (0.0,)] + [m + (0.0,) for m in mid]
+                     + [ring[(k + 1) % 8] + (0.0,), low[(k + 1) % 8] + (-d,), low[k] + (-d,)],
+                     (-math.cos(ang), -math.sin(ang), 0.5))
             emit([p + (-d,) for p in low], up)
 
     def prism(self, fr, profile, v0, v1, caps=None, open_edges=(), bevel=0.0, rand=0.0,
@@ -521,7 +592,8 @@ def _common(L, seed):
 
     slab = Builder()
     slab.box((xa - OVERRUN, y0 - SILL, zb), (xb + OVERRUN, yb + OVERRUN, zs))
-    slab.tile(F["floor"], j0, j1, y0 - SILL, y0 - SAW / 2, FLOOR_SKIN, rand=rand01(seed, "sill"))
+    s0, s1 = L["threshold"]["y"]   # under both panes, stops 1 mm before the inner one
+    slab.tile(F["floor"], j0, j1, s0, s1, FLOOR_SKIN, rand=rand01(seed, "sill"))
 
     roof = Builder()   # slab above the niche, lowered soffit with the glazing pocket
     roof.box((xa - OVERRUN, y0 - REVEAL, z1), (xb + OVERRUN, yb + OVERRUN, z1 + SLAB_T))
@@ -581,9 +653,9 @@ def _raw(L, seed):
     def cut(c):
         return MAIN_SAW if abs(c - sc["main"]) < 1e-9 else SAW
 
-    floor = Builder()
+    floor = Builder()   # the first bays start 1 mm inside the inner pane
     for i, (a, b) in enumerate(pieces(sc["x"], cut, 0.0, 0.0)):
-        for j, (c, d) in enumerate(pieces(sc["y"], SAW, SAW / 2, 0.0)):
+        for j, (c, d) in enumerate(pieces(sc["y"], SAW, sc["front"] - sc["y"][0], 0.0)):
             floor.tile(F["floor"], a, b, c, d, FLOOR_SKIN,
                        rand=rand01(seed, "bay", i, j), offset=_offset(seed, "bay", i, j))
 
@@ -595,8 +667,8 @@ def _raw(L, seed):
     cast.box((p0, yc, zk), (p1, yt, z1 - g), rand=rand01(seed, "kicker", 3))
 
     form = Builder()
-    for frame, name, i, j, (u0, u1, v0, v1), bev, holes in _form_plan(fw, seed):
-        form.tile(F[frame], u0, u1, v0, v1, SKIN, bev, holes=holes,
+    for frame, name, i, j, (u0, u1, v0, v1), bev, chip, holes in _form_plan(fw, seed):
+        form.tile(F[frame], u0, u1, v0, v1, SKIN, bev, holes=holes, chip=chip,
                   rand=rand01(seed, name, i, j), offset=_offset(seed, name, i, j))
 
     stack = Builder()   # two sheets on bearers, square to the left wall
@@ -611,17 +683,17 @@ def _raw(L, seed):
         stack.tile(fr, sx0 + dx, sx1 + dx, sy0 + dy, sy1 + dy, t, CLAD_BEVEL, back=True,
                    rand=rand01(seed, "sheet", k), offset=_offset(seed, "sheet", k))
 
-    sample = Builder()  # stone sample leaning on the formwork of the left wall
-    length, thick, lean = site["sample"]
-    (ya, yb_), th = site["sample_y"], math.radians(lean)
-    xw, zb = x0 - 0.0005, z0 - 0.0005
-    nx, nz = math.cos(th), math.sin(th)
+    sample = Builder()  # stone sample on the floor bay, its head on the back formwork by the joint
+    sm = site["sample"]
+    (xa, xb), (_, h, t), th = sm["x"], sm["size"], math.radians(sm["lean"])
+    yw, zb = sm["wall_y"] + sm["embed"], z0 - sm["embed"]
     corners = []
-    for k in (0, 1):
-        for j in (0, 1):
-            for i in (0, 1):
-                bx, bz = (xw + length * math.sin(th), zb) if j == 0 else (xw, zb + length * math.cos(th))
-                corners.append((bx + k * thick * nx, (ya, yb_)[i], bz + k * thick * nz))
+    for k in (0, 1):            # wall side, room side
+        for j in (0, 1):        # foot, head
+            for i in (0, 1):    # left, right
+                y = yw - (0.0 if j else h * math.sin(th)) - k * t * math.cos(th)
+                z = zb + (h * math.cos(th) if j else 0.0) + k * t * math.sin(th)
+                corners.append(((xa, xb)[i], y, z))
     sample.hexa(corners, rand=rand01(seed, "sample"))
     return [("05_floor_concrete", "concrete", floor), ("05_kicker", "concrete", cast),
             ("05_formwork", "concrete", form), ("05_stack", "oak", stack),
