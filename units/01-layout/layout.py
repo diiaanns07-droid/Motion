@@ -17,6 +17,14 @@ the city. Rows extend to the planar reflection of the camera frustum over the wh
 plus a margin, in whole blocks. All footprint edges lie on a 1 m grid, and all variation
 comes from keyed hashes of spec["seed"]: a lot never depends on call order, stage, platform
 or PYTHONHASHSEED. Ids encode the grid address, 10000*(row+1) + 100*(column+50) + slot.
+
+Round 2 (variant 2, the default) keeps the build line, the rows, the ids and the six fields
+and changes the visible intervals of row 0 only. Beside the reflected line of sight to
+spec.continuity.hero at the hero frames it leaves one open passage to row 1 and pushes the
+lots around it back by two different setbacks: the corner lot deep, the second lot east of
+the passage shallow, the first lot east of it stays on the build line for the near scale.
+variant=1 rebuilds the round-1 plan exactly. Street edge, build line, ground level, glass
+layers and the hero come from spec.continuity, with FALLBACK for a historical spec.
 """
 import hashlib
 import importlib.util
@@ -43,11 +51,32 @@ TOWERS = (62, 104)        # tower height range, independent of the block so it n
 HEIGHTS = (9, 110)
 MARGIN = (0.15, 12.0)     # relative and absolute margin around the reflected view
 KEYS = ("id", "x", "y", "width", "depth", "height")
+VARIANT = 2               # 1 rebuilds the round-1 plan exactly, 2 opens row 0 for the hero view
+HERO_FRAMES = (250, 279, 288)       # frames of the line of sight to continuity.hero
+PASSAGE = 10              # width of the one open passage through row 0
+PASSAGE_MARGIN = 2        # clear metres between that line of sight and the passage west wall
+SETBACKS = (14, 0, 6)     # lot west of the passage (the corner lot), first and second lot east
 
 assert all(hi >= 2 * lo + SLITS[1] for lo, hi in FRONTAGE)
 assert all(n % 2 == 0 for n in BLOCK_LENGTHS + CROSS_WIDTHS)
 
+# spec.continuity of the round-2 base; a historical spec without it falls back to these values.
+FALLBACK = {"street": {"street_end_y": -55.0, "first_front_y": -58.0, "road_z": -0.45, "curb": 0.15},
+            "glass_y": [-0.012, 0.012],
+            "hero": {"center": [3.40, 2.38, 1.34], "radius": 0.085}}
+
 _contract = None
+
+
+def continuity(spec):
+    """Street edge, first facade line, ground level, glass layers and hero ball of the shot."""
+    given = spec.get("continuity") or {}
+    street = dict(FALLBACK["street"], **given.get("street", {}))
+    return {"street_end_y": float(street["street_end_y"]),
+            "first_front_y": float(street["first_front_y"]),
+            "ground_z": round(street["road_z"] + street["curb"], 6),
+            "glass_y": [float(g) for g in given.get("glass_y", FALLBACK["glass_y"])],
+            "hero": dict(FALLBACK["hero"], **given.get("hero", {}))}
 
 
 def _unit(seed, *key):
@@ -89,8 +118,8 @@ def reach(spec, y, path=None):
                for x, cy, _, s in path)
 
 
-def _rows(seed):
-    rows, front = [], BUILD_LINE
+def _rows(seed, front=BUILD_LINE):
+    rows = []
     for k in range(ROWS):
         depth = _pick(seed, ROW_DEPTHS, "row", k, "depth")
         rows.append({"row": k, "front": front, "back": front - depth, "closed": k == ROWS - 1})
@@ -126,15 +155,16 @@ def _spans(crossings, closed):
             for (_, b), m0, m1 in zip(pairs, mids, mids[1:])]
 
 
-def _frontage(seed, key, length, wmin, wmax):
+def _frontage(seed, key, length, wmin, wmax, least=1):
     """Split a frontage into (start, width) lots with slits, flush with both ends.
 
-    The lot count follows the length, so the grain stays even from block to block, and
-    seeded weights share the remaining metres between the lots within [wmin, wmax].
+    The lot count follows the length, at least `least` where the length allows, so the grain
+    stays even from block to block; seeded weights share the remaining metres between the
+    lots within [wmin, wmax].
     """
     assert length == int(length) >= wmin
     length, (s0, s1) = int(length), SLITS
-    n = round((length + 2) / ((wmin + wmax) / 2 + 2))
+    n = max(least, round((length + 2) / ((wmin + wmax) / 2 + 2)))
     n = max(1, min(max(n, math.ceil((length + s1) / (wmax + s1))), (length + s0) // (wmin + s0)))
     slits = [_between(seed, s0, s1, *key, i, "slit") for i in range(n - 1)]
     i = 0
@@ -176,19 +206,71 @@ def _closed_frontage(seed, key, length, x0, street, wmin, wmax):
     return before + [(a, b - a)] + [(b + gaps[1] + s, w) for s, w in after]
 
 
-def _depths(seed, key, widths, block_depth, length):
+def _depths(seed, key, widths, block_depth, length, caps=None):
     """Seeded depths, then the smallest integer corrections that keep the block coverage
-    inside COVERAGE, so built density stays even from block to block."""
+    inside COVERAGE, so built density stays even from block to block. A setback lot is
+    capped at the block depth behind its own facade."""
+    caps = caps or [block_depth] * len(widths)
     lo, hi = DEPTH_SHARE
-    depths = [max(MIN_DEPTH, min(block_depth, round(block_depth * (lo + (hi - lo) * _unit(seed, *key, i, "depth")))))
-              for i in range(len(widths))]
+    depths = [max(MIN_DEPTH, min(cap, round(block_depth * (lo + (hi - lo) * _unit(seed, *key, i, "depth")))))
+              for i, cap in enumerate(caps)]
     area = length * block_depth
     built = lambda: sum(w * d for w, d in zip(widths, depths)) / area
-    while built() < COVERAGE[0] and min(depths) < block_depth:
-        depths[min(range(len(depths)), key=lambda i: (depths[i], i))] += 1
+    grow = lambda: [i for i in range(len(depths)) if depths[i] < caps[i]]
+    while built() < COVERAGE[0] and grow():
+        depths[min(grow(), key=lambda i: (depths[i], i))] += 1
     while built() > COVERAGE[1] and max(depths) > MIN_DEPTH:
         depths[max(range(len(depths)), key=lambda i: (depths[i], -i))] -= 1
     return depths
+
+
+def hero_sight(spec, path=None):
+    """Camera x, camera y and plan slope of the line of sight to the hero ball per hero frame.
+
+    The reflection that overlaps the ball on screen shares its column, so in plan it leaves the
+    mirrored camera with the slope of the direct ray, (hero_x - x) / (hero_y - y).
+    """
+    path = path or camera_path(spec)
+    hx, hy, _ = continuity(spec)["hero"]["center"]
+    return {f: (path[f - 1][0], path[f - 1][1], (hx - path[f - 1][0]) / (hy - path[f - 1][1]))
+            for f in HERO_FRAMES if f <= len(path)}
+
+
+def hero_passage(spec, row, path=None):
+    """Preferred and latest west edge of the passage through row 0, or None without hero frames.
+
+    At the first hero frame the line of sight to the ball crosses row 0 between its build line
+    and its back, in both glass layers. The passage prefers to start PASSAGE_MARGIN west of that
+    crossing on the 1 m grid, so the ball sits at the west side of the opening, and may move
+    east until the crossing itself, never past it.
+    """
+    sight = hero_sight(spec, path)
+    if not sight:
+        return None
+    x, y, slope = sight[min(sight)]
+    crossing = [x + slope * (2 * g - edge - y)
+                for g in continuity(spec)["glass_y"] for edge in (row["front"], row["back"])]
+    latest = float(math.floor(min(crossing)))
+    return latest - PASSAGE_MARGIN, latest
+
+
+def _fit_passage(wanted, x0, x1, wmin):
+    """Passage inside the block [x0, x1] with room for a lot west and two lots east of it."""
+    if not wanted:
+        return None
+    west = max(wanted[0], x0 + wmin)
+    if west > wanted[1] or west + PASSAGE + 2 * wmin + SLITS[1] > x1:
+        return None
+    return west, west + PASSAGE
+
+
+def _passage_frontage(seed, key, x0, x1, passage, wmin, wmax):
+    """Frontage of the block that holds the passage: lots west and east of it, open between,
+    at least two east of it for the two setbacks. Returns the lots and the index of the
+    first lot east of the passage."""
+    west = _frontage(seed, key + ("west",), passage[0] - x0, wmin, wmax)
+    east = _frontage(seed, key + ("east",), x1 - passage[1], wmin, wmax, least=2)
+    return west + [(passage[1] - x0 + s, w) for s, w in east], len(west)
 
 
 def _height(seed, k, j, i, corner):
@@ -201,43 +283,68 @@ def _height(seed, k, j, i, corner):
     return float(max(HEIGHTS[0], min(HEIGHTS[1], round(height))))
 
 
-def plan(spec):
-    """Rows, cross streets, blocks and lots. layout(spec) is plan(spec)["lots"]."""
+def plan(spec, variant=VARIANT, setbacks=SETBACKS, order=None):
+    """Rows, cross streets, blocks, the passage and lots. layout(spec) is plan(spec)["lots"].
+
+    variant 1 rebuilds the round-1 plan exactly. Variant 2 opens one passage through row 0
+    beside the line of sight to the hero ball and pushes three lots around it back by
+    `setbacks` (corner lot west of it, first and second lot east of it). `order` reorders the
+    rows and blocks before generation; the result never depends on it.
+    """
     seed = spec["seed"]
     path = camera_path(spec)
+    shot = continuity(spec)
     extent = lambda y: math.ceil(reach(spec, y, path) * (1 + MARGIN[0]) + MARGIN[1])
-    rows = _rows(seed)
+    rows = _rows(seed, shot["first_front_y"])
     crossings = _crossings(seed, extent(rows[-1]["back"]))
-    blocks, lots = [], []
-    for row in rows:
+    order = order or (lambda items: items)
+    blocks, lots, passages = [], [], []
+    for row in order(list(rows)):
         k, front, block_depth = row["row"], row["front"], row["front"] - row["back"]
         row["extent"] = extent(row["back"])
-        for j, x0, x1, street in _spans(crossings, row["closed"]):
+        wmin, wmax = FRONTAGE[k]
+        wanted = hero_passage(spec, row, path) if variant >= 2 and k == 0 else None
+        for j, x0, x1, street in order(list(_spans(crossings, row["closed"]))):
             if x1 <= -row["extent"] or x0 >= row["extent"]:
                 continue
             assert -50 < j < 50
             key = ("lot", k, j)
+            pushed = {}
+            passage = None if street else _fit_passage(wanted, x0, x1, wmin)
             if street:
-                frontage = _closed_frontage(seed, key, x1 - x0, x0, street, *FRONTAGE[k])
+                frontage = _closed_frontage(seed, key, x1 - x0, x0, street, wmin, wmax)
+            elif passage:
+                frontage, east = _passage_frontage(seed, key, x0, x1, passage, wmin, wmax)
+                pushed = {i: s for i, s in zip((east - 1, east, east + 1), setbacks)
+                          if 0 <= i < len(frontage) and s}
+                passages.append({"row": k, "column": j, "x0": passage[0], "x1": passage[1],
+                                 "front": front, "back": row["back"]})
             else:
-                frontage = _frontage(seed, key, x1 - x0, *FRONTAGE[k])
+                frontage = _frontage(seed, key, x1 - x0, wmin, wmax)
             assert len(frontage) < 99
-            depths = _depths(seed, key, [w for _, w in frontage], block_depth, x1 - x0)
+            caps = [block_depth - pushed.get(i, 0) for i in range(len(frontage))]
+            assert min(caps) >= MIN_DEPTH
+            depths = _depths(seed, key, [w for _, w in frontage], block_depth, x1 - x0, caps)
             block = {"row": k, "column": j, "x0": x0, "x1": x1, "front": front,
-                     "back": row["back"], "lots": []}
+                     "back": row["back"], "lots": [], "setbacks": {}}
             for i, ((start, width), depth) in enumerate(zip(frontage, depths)):
                 corner = not row["closed"] and i in (0, len(frontage) - 1)
                 lot = {"id": 10000 * (k + 1) + 100 * (j + 50) + i + 1,
-                       "x": x0 + start + width / 2, "y": front - depth / 2,
+                       "x": x0 + start + width / 2, "y": front - pushed.get(i, 0) - depth / 2,
                        "width": width, "depth": float(depth),
                        "height": _height(seed, k, j, i, corner)}
                 block["lots"].append(lot["id"])
+                if i in pushed:
+                    block["setbacks"][lot["id"]] = float(pushed[i])
                 lots.append(lot)
             blocks.append(block)
     lots.sort(key=lambda lot: lot["id"])
-    return {"rows": rows, "crossings": crossings, "blocks": blocks, "lots": lots}
+    blocks.sort(key=lambda block: (block["row"], block["column"]))
+    passages.sort(key=lambda passage: (passage["row"], passage["column"]))
+    return {"rows": rows, "crossings": crossings, "blocks": blocks, "lots": lots,
+            "passages": passages, "variant": variant}
 
 
-def layout(spec):
+def layout(spec, variant=VARIANT):
     """Contract entry point: list of {id, x, y, width, depth, height} in metres."""
-    return plan(spec)["lots"]
+    return plan(spec, variant)["lots"]

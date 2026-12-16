@@ -1,14 +1,16 @@
-"""Schematic preview of the city grid, written only to build/01-layout/plan.svg.
+"""Schematic preview of the city grid, written only to build/01-layout/.
 
-    python units/01-layout/plan.py [--street-z -9]
+    python units/01-layout/plan.py [--variant 2] [--frames 115 250 279] [--street-z Z]
 
-Top: plan with rows, corridors, cross streets, the street domain of 04 and the reflected
-view at the first, middle and last frame. Bottom: front faces of the lots projected through
-the glass reflection for the same frames, painted far to near, with the mullion axes from
-core.contract. The street level is an assumption of this preview, not part of the contract.
-This is a layout diagram, not a render: no materials, light, side faces or Blender.
+Top: plan with rows, cross streets, the street domain of 04, the row-0 passage and setback
+forecourts, the reflected view of the first and last panel frame and the line of sight to
+the hero ball at the hero frames. Bottom: the reflection of the lot boxes for the panel
+frames from view.py, nearest house first, darker when nearer, row 0 warmer, with the
+central band, the mullion axes from core.contract and the hero ball. The ground level comes
+from spec.continuity unless --street-z overrides it. This is a diagram, not a render.
 """
 import argparse
+import copy
 import importlib.util
 import json
 import sys
@@ -26,42 +28,59 @@ def load(path, name):
     return module
 
 
-def shade(t):
-    """Grey ramp from near (dark) to far (light), t in [0, 1]."""
-    v = int(40 + 150 * max(0.0, min(1.0, t)))
-    return f"rgb({v},{v},{v + 18})"
+def shade(t, warm=False, side=False):
+    """Grey ramp from near (dark) to far (light), t in [0, 1]; row 0 warmer, sides darker."""
+    v = int(46 + 150 * max(0.0, min(1.0, t))) - (22 if side else 0)
+    return f"rgb({v + (26 if warm else 0)},{v + (8 if warm else 0)},{v + (0 if warm else 18)})"
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--street-z", type=float, default=-9.0)
+    parser.add_argument("--variant", type=int, default=None, choices=(1, 2))
+    parser.add_argument("--frames", type=int, nargs="+", default=[115, 250, 279])
+    parser.add_argument("--street-z", type=float, default=None)
     args = parser.parse_args()
     spec = json.loads((ROOT / "spec" / "shot.json").read_text(encoding="utf8"))
-    layout = load(HERE / "layout.py", "unit_01_layout_plan")
+    view = load(HERE / "view.py", "unit_01_view_plan")
+    layout = view.L
     contract = load(ROOT / "core" / "contract.py", "unit_01_contract_plan")
-    plan = layout.plan(spec)
+    if args.street_z is not None:
+        spec = copy.deepcopy(spec)
+        street = dict(layout.FALLBACK["street"], **spec.get("continuity", {}).get("street", {}))
+        street["road_z"] = args.street_z - street["curb"]
+        spec.setdefault("continuity", {})["street"] = street
+    variant = args.variant or layout.VARIANT
+    plan = layout.plan(spec, variant)
     lots, rows = plan["lots"], plan["rows"]
+    shot = layout.continuity(spec)
+    path = layout.camera_path(spec)
     cam = spec["camera"]
     k = cam["sensor"] / cam["lens"]
-    frames = (1, (spec["frames"] + 1) // 2, spec["frames"])
     far = rows[-1]["back"]
     span = max(row["extent"] for row in rows) + 40
     scale = 1.4
-    W = int(2 * span * scale)
-    H = int((-far + 30) * scale)
+    W, H = int(2 * span * scale), int((-far + 30) * scale)
     px = lambda x: (x + span) * scale
     py = lambda y: (10 - y) * scale
     out = [f'<rect x="0" y="0" width="{W}" height="{H}" fill="#f4f2ee"/>',
-           f'<rect x="0" y="{py(-8):.1f}" width="{W}" height="{(47 * scale):.1f}" fill="#d9d2c4"/>',
-           f'<text x="8" y="{py(-30):.1f}" font-size="14">street domain of 04, y -55 ... -8</text>',
+           f'<rect x="0" y="{py(-8):.1f}" width="{W}" height="{(-8 - shot["street_end_y"]) * scale:.1f}" fill="#d9d2c4"/>',
+           f'<text x="8" y="{py(-30):.1f}" font-size="14">street domain of 04, y {shot["street_end_y"]:g} ... -8</text>',
            f'<line x1="0" y1="{py(0):.1f}" x2="{W}" y2="{py(0):.1f}" stroke="#2a6" stroke-width="2"/>',
-           f'<text x="8" y="{py(0) - 4:.1f}" font-size="14">glass y=0</text>']
+           f'<text x="8" y="{py(0) - 4:.1f}" font-size="14">glass y=0 · variant {variant}</text>']
     for c in plan["crossings"]:
         x0, x1 = max(c["x0"], -span), min(c["x1"], span)
-        if x1 <= x0:
-            continue
-        out.append(f'<rect x="{px(x0):.1f}" y="{py(-55):.1f}" width="{(x1 - x0) * scale:.1f}" '
-                   f'height="{(rows[-1]["front"] + 55) * -scale:.1f}" fill="#e3ddd0"/>')
+        if x1 > x0:
+            out.append(f'<rect x="{px(x0):.1f}" y="{py(shot["street_end_y"]):.1f}" width="{(x1 - x0) * scale:.1f}" '
+                       f'height="{(rows[-1]["front"] - shot["street_end_y"]) * -scale:.1f}" fill="#e3ddd0"/>')
+    for p in plan["passages"]:
+        out.append(f'<rect x="{px(p["x0"]):.1f}" y="{py(p["front"]):.1f}" width="{(p["x1"] - p["x0"]) * scale:.1f}" '
+                   f'height="{(p["front"] - p["back"]) * scale:.1f}" fill="#f2d7a6" stroke="#b07a20"/>')
+    for block in plan["blocks"]:
+        for ident, setback in block["setbacks"].items():
+            lot = next(l for l in lots if l["id"] == ident)
+            out.append(f'<rect x="{px(lot["x"] - lot["width"] / 2):.1f}" y="{py(block["front"]):.1f}" '
+                       f'width="{lot["width"] * scale:.1f}" height="{setback * scale:.1f}" fill="none" '
+                       f'stroke="#b07a20" stroke-dasharray="3 2"/>')
     top = max(lot["height"] for lot in lots)
     for lot in lots:
         x0, y1 = lot["x"] - lot["width"] / 2, lot["y"] + lot["depth"] / 2
@@ -70,53 +89,61 @@ def main():
     for row in rows:
         out.append(f'<text x="6" y="{py(row["front"]) - 4:.1f}" font-size="13">'
                    f'row {row["row"]}{" closed" if row["closed"] else ""}, front y={row["front"]:g}</text>')
-    for f, color in zip(frames, ("#c33", "#36c", "#a5a")):
-        x, y, _, s = contract.pose(f)
+    for f, color in zip((args.frames[0], args.frames[-1]), ("#c33", "#36c")):
+        x, y, _, s = path[f - 1]
         for u in (0.0, 1.0):
             d = -far - y
             out.append(f'<line x1="{px(x):.1f}" y1="{py(-y):.1f}" x2="{px(x + (u - 0.5 + s) * d * k):.1f}" '
-                       f'y2="{py(far):.1f}" stroke="{color}" stroke-width="1.5"/>')
-        out.append(f'<text x="{px(x + s * 300 * k):.1f}" y="{py(far) + 22:.1f}" font-size="13" fill="{color}" '
-                   f'text-anchor="middle">frame {f}</text>')
-    # Reflection panels.
+                       f'y2="{py(far):.1f}" stroke="{color}" stroke-width="1.2"/>')
+    for f, (x, y, slope) in layout.hero_sight(spec, path).items():
+        d = -rows[2]["back"] - y
+        out.append(f'<line x1="{px(x):.1f}" y1="{py(-y):.1f}" x2="{px(x + slope * d):.1f}" y2="{py(rows[2]["back"]):.1f}" '
+                   f'stroke="#c58b00" stroke-width="1.6"/>')
+    out.append(f'<text x="{W - 8}" y="{H - 10}" font-size="13" text-anchor="end">gold: line of sight to the '
+               f'hero ball at {", ".join(map(str, layout.HERO_FRAMES))}; red/blue: frames {args.frames[0]} and {args.frames[-1]}</text>')
     pw, ph, gap = 560, 315, 24
     panel_y = H + 30
-    sh = cam["sensor"] * 9 / 16
-    for n, f in enumerate(frames):
-        x, y, z, s = contract.pose(f)
-        ox = gap + n * (pw + gap)
+    n = 280
+    for i, f in enumerate(args.frames):
+        pose = path[f - 1]
+        mirror = view.View(spec, lots, pose)
+        ox = gap + i * (pw + gap)
         out.append(f'<svg x="{ox}" y="{panel_y}" width="{pw}" height="{ph}" viewBox="0 0 1 0.5625" '
                    f'preserveAspectRatio="none"><rect width="1" height="0.5625" fill="#1d2433"/>')
-        faces = sorted(lots, key=lambda lot: lot["y"] + lot["depth"] / 2)
-        for lot in faces:
-            yf = lot["y"] + lot["depth"] / 2
-            d = -yf - y
-            u0 = 0.5 - s + (lot["x"] - lot["width"] / 2 - x) / (d * k)
-            u1 = 0.5 - s + (lot["x"] + lot["width"] / 2 - x) / (d * k)
-            v0 = 0.5625 * (0.5 - (args.street_z + lot["height"] - z) * cam["lens"] / (d * sh))
-            v1 = 0.5625 * (0.5 - (args.street_z - z) * cam["lens"] / (d * sh))
-            if u1 < 0 or u0 > 1:
-                continue
-            t = (-yf - 58) / (-far - 58)
-            out.append(f'<rect x="{u0:.5f}" y="{v0:.5f}" width="{u1 - u0:.5f}" height="{v1 - v0:.5f}" '
-                       f'fill="{shade(0.15 + 0.6 * t)}" stroke="#1d2433" stroke-width="0.0015"/>')
+        for u in view.columns(n):
+            pieces = mirror.column(u)
+            ground = pieces[0][1] if pieces else 0.5
+            out.append(f'<rect x="{u - 0.5 / n:.5f}" y="{ground * 0.5625:.5f}" width="{1 / n + 1e-4:.5f}" '
+                       f'height="{(1 - ground) * 0.5625:.5f}" fill="#30333a"/>')
+            for a, b, depth, ident, face in pieces:
+                t = (depth - 58) / (-far - 58)
+                out.append(f'<rect x="{u - 0.5 / n:.5f}" y="{a * 0.5625:.5f}" width="{1 / n + 1e-4:.5f}" '
+                           f'height="{(b - a) * 0.5625:.5f}" fill="{shade(0.1 + 0.75 * t, mirror.row[ident] == 0, face != "front")}"/>')
+        (u0, u1), (v0, v1) = view.BAND
+        out.append(f'<rect x="{u0}" y="{v0 * 0.5625:.4f}" width="{u1 - u0}" height="{(v1 - v0) * 0.5625:.4f}" '
+                   f'fill="none" stroke="#9fd" stroke-width="0.0015" stroke-dasharray="0.008 0.006"/>')
         for e in spec["panes"]["edges"]:
             u = contract.screen_x(f, e)
             if 0 <= u <= 1:
                 out.append(f'<line x1="{u:.5f}" y1="0" x2="{u:.5f}" y2="0.5625" stroke="#e8c070" stroke-width="0.004"/>')
-        horizon = 0.5625 * 0.5
-        out.append(f'<line x1="0" y1="{horizon}" x2="1" y2="{horizon}" stroke="#6a7" stroke-width="0.0015" '
-                   f'stroke-dasharray="0.01 0.01"/></svg>')
-        out.append(f'<text x="{ox}" y="{panel_y + ph + 18}" font-size="14">frame {f}: reflection of front '
-                   f'faces, street z={args.street_z:g} (preview assumption), mullion axes in amber</text>')
-    total_w = max(W, gap + 3 * (pw + gap))
-    total_h = panel_y + ph + 34
-    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" height="{total_h}" '
+        uc, vc, r = view.hero_disc(spec, pose)
+        if 0 <= uc <= 1:
+            out.append(f'<circle cx="{uc:.5f}" cy="{vc * 0.5625:.5f}" r="{r:.5f}" fill="#d9a521"/>'
+                       f'<circle cx="{uc:.5f}" cy="{vc * 0.5625:.5f}" r="{r * view.HERO_RING:.5f}" fill="none" '
+                       f'stroke="#d9a521" stroke-width="0.0012"/>')
+        out.append('</svg>')
+        m = view.metrics(spec, lots, f, path)
+        hero = "" if not m["hero"] else f", ball face {m['hero']['nearest']:.1f} m"
+        out.append(f'<text x="{ox}" y="{panel_y + ph + 18}" font-size="14">frame {f}: row 0 {m["row0"]:.0%} of '
+                   f'the band{hero}, ground z={shot["ground_z"]:g}</text>')
+    total_w = max(W, gap + len(args.frames) * (pw + gap))
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" height="{panel_y + ph + 34}" '
            f'font-family="sans-serif">' + "".join(out) + "</svg>\n")
     target = ROOT / "build" / "01-layout"
     target.mkdir(parents=True, exist_ok=True)
-    (target / "plan.svg").write_text(svg, encoding="utf8")
-    print(f"{len(lots)} lots -> {(target / 'plan.svg').relative_to(ROOT)}")
+    name = target / f"plan-v{variant}.svg"
+    name.write_text(svg, encoding="utf8")
+    print(f"{len(lots)} lots, variant {variant} -> {name.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":

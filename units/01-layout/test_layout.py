@@ -27,9 +27,12 @@ def load(path, name):
     return module
 
 
-L = load(HERE / "layout.py", "unit_01_layout_under_test")
+V = load(HERE / "view.py", "unit_01_view_under_test")
+L = V.L
 CONTRACT = load(ROOT / "core" / "contract.py", "unit_01_contract_under_test")
 PLAN = L.plan(SPEC)
+ROUND1 = L.plan(SPEC, variant=1)
+ROUND1_SHA256 = "fd545807d0b09d80abf130ccfd9bddba224d8affe4454389097e6b6586ec12e0"
 LOTS = PLAN["lots"]
 ROWS = PLAN["rows"]
 OPEN = [row for row in ROWS if not row["closed"]]
@@ -287,14 +290,16 @@ class Intersections(unittest.TestCase):
             self.assertEqual(len(ends), 1, c)
 
     def test_street_wall_and_flush_corners(self):
+        openings = {(p["x0"], p["x1"]) for p in PLAN["passages"]}
         for block in PLAN["blocks"]:
             members = sorted((lot for lot in LOTS if lot["id"] in block["lots"]), key=lambda lot: lot["x"])
             for lot in members:
-                self.assertEqual(edges(lot)[3], block["front"], lot)
+                self.assertEqual(edges(lot)[3], block["front"] - block["setbacks"].get(lot["id"], 0), lot)
             self.assertEqual(edges(members[0])[0], block["x0"])
             self.assertEqual(edges(members[-1])[1], block["x1"])
             for a, b in zip(members, members[1:]):
-                self.assertTrue(L.SLITS[0] <= edges(b)[0] - edges(a)[1] <= L.SLITS[1])
+                gap = (edges(a)[1], edges(b)[0])
+                self.assertTrue(L.SLITS[0] <= gap[1] - gap[0] <= L.SLITS[1] or gap in openings, gap)
 
 
 class Density(unittest.TestCase):
@@ -324,6 +329,132 @@ class Reflection(unittest.TestCase):
     def test_deeper_rows_show_through_the_street_wall(self):
         share = statistics.mean(sum(b - a for a, b, _ in found) for found in OPENINGS.values())
         self.assertTrue(0.05 < share < 0.6, share)
+
+
+def setback_lots(plan):
+    return {ident: s for block in plan["blocks"] for ident, s in block["setbacks"].items()}
+
+
+def review(plan, frame, glass_y=0.0):
+    return V.metrics(SPEC, plan["lots"], frame, PATH, glass_y)
+
+
+class Round2(unittest.TestCase):
+    """Visible intervals of row 0: one passage beside the hero view and two setbacks."""
+
+    def test_round_one_plan_is_preserved(self):
+        import hashlib
+        self.assertEqual(hashlib.sha256(json.dumps(ROUND1["lots"]).encode()).hexdigest(), ROUND1_SHA256)
+        self.assertEqual(ROUND1["passages"], [])
+        self.assertEqual(setback_lots(ROUND1), {})
+
+    def test_six_fields_numeric_ids_and_only_row_0_changes(self):
+        self.assertEqual([lot["id"] for lot in LOTS], [lot["id"] for lot in ROUND1["lots"]])
+        changed = {a["id"] for a, b in zip(ROUND1["lots"], LOTS) if a != b}
+        passage = PLAN["passages"][0]
+        self.assertEqual(changed, {i for b in PLAN["blocks"] if (b["row"], b["column"]) == (0, passage["column"])
+                                   for i in b["lots"]})
+        for lot in LOTS:
+            self.assertEqual(list(lot), list(L.KEYS))
+            self.assertLess(lot["y"], -60)
+
+    def test_one_passage_open_to_the_next_row(self):
+        self.assertEqual(len(PLAN["passages"]), 1)
+        p = PLAN["passages"][0]
+        self.assertEqual((p["row"], p["x1"] - p["x0"]), (0, L.PASSAGE))
+        self.assertEqual((p["x0"], p["x1"]), (round(p["x0"]), round(p["x1"])))
+        for lot in LOTS:
+            x0, x1, y0, y1 = edges(lot)
+            self.assertFalse(x0 < p["x1"] and x1 > p["x0"] and y1 > ROWS[1]["front"], lot)
+        behind = [lot for lot in BY_ROW[1] if edges(lot)[0] < p["x1"] and edges(lot)[1] > p["x0"]]
+        self.assertTrue(behind)
+        x, y, slope = L.hero_sight(SPEC, PATH)[L.HERO_FRAMES[0]]
+        for g in L.continuity(SPEC)["glass_y"]:
+            for edge in (p["front"], p["back"]):
+                self.assertTrue(p["x0"] < x + slope * (2 * g - edge - y) < p["x1"])
+
+    def test_two_different_setbacks_on_the_kept_build_line(self):
+        front = L.continuity(SPEC)["first_front_y"]
+        self.assertEqual(front, -58.0)
+        pushed = setback_lots(PLAN)
+        self.assertEqual(sorted(pushed.values()), sorted(s for s in L.SETBACKS if s))
+        self.assertEqual(len(set(pushed.values())), 2)
+        for lot in BY_ROW[0]:
+            self.assertEqual(edges(lot)[3], front - pushed.get(lot["id"], 0.0))
+        self.assertEqual(max(edges(lot)[3] for lot in LOTS), front)
+        for ident, s in pushed.items():
+            lot = next(l for l in LOTS if l["id"] == ident)
+            x0, x1, _, _ = edges(lot)
+            for other in LOTS:
+                ox0, ox1, oy0, oy1 = edges(other)
+                self.assertFalse(other is not lot and ox0 < x1 and ox1 > x0 and oy1 > front - s and oy0 < front)
+
+    def test_traversal_order_does_not_matter(self):
+        import random
+        shuffled = lambda items: random.Random(7).sample(items, len(items))
+        for order in (lambda items: items[::-1], shuffled):
+            other = L.plan(SPEC, order=order)
+            self.assertEqual(other["lots"], LOTS)
+            self.assertEqual(other["blocks"], PLAN["blocks"])
+            self.assertEqual(other["passages"], PLAN["passages"])
+
+    def test_old_and_new_schema_give_the_same_city(self):
+        old = {k: v for k, v in SPEC.items() if k != "continuity"}
+        new = dict(old, continuity={"street": dict(L.FALLBACK["street"]), "glass_y": L.FALLBACK["glass_y"],
+                                    "hero": L.FALLBACK["hero"]})
+        self.assertEqual(L.continuity(old), L.continuity(new))
+        self.assertEqual(L.layout(old), L.layout(new))
+        self.assertEqual(L.layout(old), LOTS)
+
+    def test_band_is_no_longer_one_strip_at_115_and_279(self):
+        for frame in (115, 279):
+            before, after = review(ROUND1, frame), review(PLAN, frame)
+            self.assertGreater(before["row0"], 0.70)
+            self.assertLess(after["row0"], before["row0"] - 0.20, frame)
+            self.assertLess(after["one_scale"], 0.60, frame)
+            self.assertGreater(len(after["steps"]), len(before["steps"]))
+            self.assertGreater(statistics.mean(after["steps"]), 2 * statistics.mean(before["steps"]))
+
+    def test_hero_sees_a_farther_second_plan(self):
+        row1 = 2 * min(L.continuity(SPEC)["glass_y"]) - ROWS[1]["front"] - PATH[249][1]
+        for frame in L.HERO_FRAMES:
+            for g in L.continuity(SPEC)["glass_y"]:
+                before, after = review(ROUND1, frame, g)["hero"], review(PLAN, frame, g)["hero"]
+                self.assertLess(before["nearest"], 61)
+                self.assertGreater(after["nearest"], 70, (frame, g))
+        self.assertGreaterEqual(review(PLAN, 250)["hero"]["median"], row1 - 0.5)
+
+    def test_start_keeps_near_and_far_scales(self):
+        for frame in range(1, 82, 10):
+            before, after = review(ROUND1, frame), review(PLAN, frame)
+            self.assertGreaterEqual(after["contrast"], before["contrast"] - 1e-9, frame)
+            build_line = -L.continuity(SPEC)["first_front_y"] - PATH[frame - 1][1]   # mirrored depth
+            _, _, depths = V.band_share(V.View(SPEC, LOTS, PATH[frame - 1]))
+            self.assertLess(abs(V.quantile(depths, 0.1) - build_line), 1.0, frame)
+            self.assertGreater(V.quantile(depths, 0.9) / V.quantile(depths, 0.1), 1.6, frame)
+
+    def test_glass_layers_agree(self):
+        for frame in V.FRAMES:
+            a, b = (review(PLAN, frame, g) for g in L.continuity(SPEC)["glass_y"])
+            self.assertLess(abs(a["row0"] - b["row0"]), 0.01)
+            if a["hero"]:
+                self.assertLess(abs(a["hero"]["nearest"] - b["hero"]["nearest"]), 0.1)
+
+    def test_view_model_matches_the_contract_camera(self):
+        top_camera = max(z for _, _, z, _ in PATH)
+        self.assertGreater(L.continuity(SPEC)["ground_z"] + min(lot["height"] for lot in LOTS), top_camera)
+        for frame in (1, 115, 250, 288):
+            view = V.View(SPEC, LOTS, PATH[frame - 1])
+            x, y, z, shift = PATH[frame - 1]
+            for edge in SPEC["panes"]["edges"]:
+                self.assertAlmostEqual(view.u((edge - x) / (-y)), CONTRACT.screen_x(frame, edge), places=12)
+            if hasattr(CONTRACT, "project"):
+                for lot in LOTS[:20]:
+                    x0, x1, y0, y1 = edges(lot)
+                    corner = (x0, y1, view.ground + lot["height"])
+                    u, v = CONTRACT.project(frame, corner, mirror=True)
+                    self.assertAlmostEqual(view.u((x0 - x) / (-y1 - y)), u, places=12)
+                    self.assertAlmostEqual(view.v(-y1 - y, corner[2]), v, places=12)
 
 
 def summary():
