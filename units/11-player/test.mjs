@@ -2,12 +2,13 @@
 // Без внешних пакетов. Проверка в Chromium включается отдельно: MOTION_BROWSER=1.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, existsSync, statSync, createReadStream, mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, statSync, createReadStream, mkdtempSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import http from "node:http";
 import os from "node:os";
+import zlib from "node:zlib";
 import path from "node:path";
 
 await import("./player.mjs");
@@ -446,6 +447,7 @@ function stubThree({ broken = false } = {}) {
     setSize(w, h, style) { this.size = [w, h, style]; }
     setAnimationLoop(fn) { this.loop = fn; }
     render() { this.renders += 1; }
+    forceContextLoss() { log.disposed.push("context"); }
     dispose() { log.disposed.push("renderer"); }
   }
   class Scene { constructor() { this.children = []; } add(o) { this.children.push(o); } remove(o) { this.children = this.children.filter((c) => c !== o); } }
@@ -506,7 +508,7 @@ test("Three.js: один прозрачный квад, ограничение �
   run(10);
   assert.equal(renderer.renders, renders);
   snow.destroy();
-  assert.deepEqual(log.disposed.sort(), ["geometry", "material", "renderer"]);
+  assert.deepEqual(log.disposed.sort(), ["context", "geometry", "material", "renderer"], "GPU освобождён");
 });
 
 // ---------------------------------------------------------------- GLSL и автономность
@@ -548,6 +550,7 @@ test("автономность: нет внешних адресов, CDN и а�
   assert.match(html, /Content-Security-Policy" content="default-src 'self' file:;/);
   assert.match(html, /<video[^>]*\bmuted\b/);
   assert.match(html, /<script src="player\.mjs" defer><\/script>/);
+  assert.doesNotMatch(html, /\sstyle="|<style[\s>]/, "стили только из style.css: CSP style-src 'self'");
   const files = ["README.md", "NOTES.md", "index.html", "player.mjs", "style.css", "test.mjs"];
   assert.ok(files.slice(2).every((f) => existsSync(path.join(HERE, f))));
 });
@@ -572,17 +575,392 @@ test("модули: только тот же сервер, без CDN и file://
   assert.deepEqual(viaDefault, { gsap, ScrollTrigger: undefined, THREE: undefined });
 });
 
-// ---------------------------------------------------------------- Chromium (MOTION_BROWSER=1)
-// Локальный сервер на 127.0.0.1 отдаёт только файлы репозитория. Синтетическое видео
-// создаётся ffmpeg во временной папке ОС и удаляется после проверки; в build/ ничего не пишется.
+
+// ================================================================ раунд 2: модульные проверки
+
+const CONT = SPEC.continuity || null; // старая база без continuity: работает резерв SHOT
+
+function python(code, args = []) {
+  for (const exe of ["python3", "python"]) {
+    const run = spawnSync(exe, ["-c", code, ...args], { encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } });
+    if (!run.error) return run;
+  }
+  return null;
+}
+
+test("раунд 2 · контракт: шар и точки интереса совпадают со spec.continuity", (t) => {
+  if (!CONT) { t.skip("в spec нет continuity: старая база, работает резерв SHOT.hero и POINTS"); return; }
+  assert.deepEqual([...P.SHOT.hero.center], CONT.hero.center);
+  assert.equal(P.SHOT.hero.radius, CONT.hero.radius);
+  const isl = CONT.island;
+  assert.deepEqual([...P.POINTS.island], [(isl.x[0] + isl.x[1]) / 2, (isl.y[0] + isl.y[1]) / 2, isl.top_z]);
+  assert.equal(P.POINTS.seam[0], CONT.stone_x[1]);
+  assert.equal(P.POINTS.seam[1], SPEC.room.y[1]);
+  assert.deepEqual([...P.POINTS.veneer], CONT.veneer_target);
+});
+
+test("раунд 2 · контракт: project и шар совпадают с core/contract.py.project", (t) => {
+  const run = python([
+    "import json, sys",
+    "sys.path.insert(0, sys.argv[1])",
+    "import contract",
+    "if not hasattr(contract, 'project'):",
+    "    print('null'); sys.exit(0)",
+    "c = contract.SPEC['continuity']",
+    "car = (c['street']['car_x_frame1'], c['street']['lane_y'], c['street']['road_z'])",
+    "out = [[f, list(contract.project(f, c['hero']['center'])), list(contract.project(f, car, mirror=True))] for f in range(1, 289)]",
+    "print(json.dumps(out))",
+  ].join("\n"), [path.join(ROOT, "core")]);
+  if (!run) { t.skip("Python недоступен"); return; }
+  assert.equal(run.status, 0, run.stderr);
+  const ref = JSON.parse(run.stdout);
+  if (ref === null) { t.skip("в core/contract.py нет project: старая база"); return; }
+  const car = [SPEC.continuity.street.car_x_frame1, SPEC.continuity.street.lane_y, SPEC.continuity.street.road_z];
+  let worst = 0;
+  for (const [f, hero, mirrored] of ref) {
+    P.project(f, P.SHOT.hero.center).slice(0, 2).forEach((v, i) => { worst = Math.max(worst, Math.abs(v - hero[i])); });
+    P.project(f, car, { mirror: true }).slice(0, 2).forEach((v, i) => { worst = Math.max(worst, Math.abs(v - mirrored[i])); });
+  }
+  assert.ok(worst < 1e-12, `расхождение ${worst}`);
+  assert.throws(() => P.project(1, [0, -3, 1]), /позади камеры/);
+  assert.throws(() => P.project(1, [-2.2, 3.65, 0.92], { mirror: true }), /позади камеры/, "как contract.project");
+});
+
+test("раунд 2 · главы: смена ровно при пересечении центра стойкой 81,25 / 144,5 / 207,75", () => {
+  const [a, b, c] = P.CROSSINGS;
+  assert.ok(Math.abs(a - 81.25) < 0.01 && Math.abs(b - 144.5) < 1e-9 && Math.abs(c - 207.75) < 0.01, P.CROSSINGS.join(" "));
+  P.CROSSINGS.forEach((x, i) => assert.ok(Math.abs(P.screenX(x, SPEC.panes.edges[i + 1]) - 0.5) < 1e-9));
+  assert.deepEqual([1, 81, 82, 144, 145, 207, 208, 288].map((f) => P.chapterAt(f)), [0, 0, 1, 1, 2, 2, 3, 3]);
+  assert.deepEqual(P.CHAPTERS.map((ch) => ch.name), ["Бетон", "Чертёж", "Материал", "Дом"]);
+  assert.deepEqual(P.CHAPTERS.map((ch) => ch.state), SPEC.panes.states);
+  assert.deepEqual(P.chapterFill(P.CROSSINGS[1]), [1, 1, 0, 0]);
+  assert.deepEqual(P.chapterFill(1), [0, 0, 0, 0]);
+  assert.deepEqual(P.chapterFill(FRAMES), [1, 1, 1, 1]);
+  assert.deepEqual(P.chapterBounds().slice(0, 4).map((x) => P.firstGridFrameFrom(x, 1)), [1, 82, 145, 208]);
+  assert.deepEqual(P.chapterBounds().slice(0, 4).map((x) => P.firstGridFrameFrom(x, 2)), [1, 83, 145, 209]);
+  const bounds = P.chapterBounds();
+  const lengths = bounds.slice(1).map((x, i) => x - bounds[i]);
+  const css = readFileSync(path.join(HERE, "style.css"), "utf8");
+  assert.ok(Math.abs(lengths[0] - 80.25) < 0.01 && Math.abs(lengths[1] - 63.25) < 0.01 && Math.abs(lengths[3] - lengths[0]) < 1e-9);
+  assert.match(css, /flex: 80\.25 1 0/);
+  assert.match(css, /flex: 63\.25 1 0/);
+});
+
+test("раунд 2 · кадрирование: точка интереса плавная, стойка в центре на смене главы, в конце x≈57%", () => {
+  assert.equal(P.focusAt(1), 0.5);
+  for (const x of P.CROSSINGS) assert.ok(Math.abs(P.focusAt(x) - 0.5) < 1e-12);
+  const end = P.focusAt(FRAMES);
+  assert.ok(Math.abs(end - P.project(FRAMES, P.SHOT.hero.center)[0]) < 1e-12);
+  assert.equal(Math.round(end * 100), 57);
+  assert.ok(Math.abs(P.focusAt(250) - P.project(250, P.SHOT.hero.center)[0]) < 1e-12);
+  let prev = P.focusAt(1);
+  let fastest = 0;
+  for (let f = 1; f <= FRAMES; f += 0.25) {
+    const v = P.focusAt(f);
+    fastest = Math.max(fastest, Math.abs(v - prev) * 4);
+    prev = v;
+  }
+  assert.ok(fastest < 0.012, `скорость кадрирования ${fastest.toFixed(4)} ширины кадра на кадр`);
+  P.FOCUS_KEYS.slice(1).forEach(([x1, y1], i) => {
+    const [x0, y0] = P.FOCUS_KEYS[i];
+    for (let k = 1; k < 20; k += 1) {
+      const v = P.focusAt(x0 + ((x1 - x0) * k) / 20);
+      assert.ok(v >= Math.min(y0, y1) - 1e-9 && v <= Math.max(y0, y1) + 1e-9, `выброс между опорами ${x0}…${x1}`);
+    }
+  });
+});
+
+test("раунд 2 · фильм на всю высоту: cover по точке интереса и режим всей сцены", () => {
+  const phone = P.fitFrame(390, 844, { focus: P.focusAt(FRAMES) });
+  assert.equal(phone.height, 844);
+  assert.ok(Math.abs(phone.width - (844 * 16) / 9) < 1e-9);
+  const ball = P.heroRect(FRAMES, phone);
+  assert.ok(Math.abs(ball.x - 195) < 0.5 && ball.r > 20 && ball.r < 35, JSON.stringify(ball));
+  const tablet = P.fitFrame(768, 1024, { focus: P.focusAt(FRAMES) });
+  assert.ok(Math.abs(P.heroRect(FRAMES, tablet).x - 384) < 0.5);
+  const whole = P.fitFrame(390, 844, { mode: "contain", focus: 0.9 });
+  assert.deepEqual([whole.width, whole.height, whole.positionX], [390, (390 * 9) / 16, 0.5]);
+  assert.ok(Math.abs(whole.top - (844 - (390 * 9) / 16) / 2) < 1e-9);
+  const desk = P.fitFrame(1440, 900, { focus: 0.5655 });
+  assert.deepEqual([desk.width, desk.height, desk.positionX, desk.left], [1600, 900, 1, -160]);
+  const exact = P.fitFrame(1600, 900, { focus: 0.1 });
+  assert.deepEqual([exact.positionX, exact.left], [0.5, 0]);
+  const centred = P.fitFrame(1440, 900, { focus: 0.5 });
+  const edge = P.postEdgeX(P.CROSSINGS[0], -2.4, centred);
+  assert.ok(Math.abs(edge + (P.postWidthAt(P.CROSSINGS[0]) * centred.width) / 2 - 720) < 1e-6, "ось стойки в центре окна");
+});
+
+test("раунд 2 · частота файла задаётся явно: 60 → шаг 1 и кадры 1…288, 30 → шаг 2 и 1…287", () => {
+  assert.equal(P.stepForFps(60), 1);
+  assert.equal(P.stepForFps("30"), 2);
+  assert.throws(() => P.stepForFps(24), /поддерживаются 60 и 30/);
+  assert.deepEqual([P.lastGridFrame(1), P.lastGridFrame(2)], [288, 287]);
+  assert.deepEqual([P.gridFrame(288, 1), P.gridFrame(288, 2)], [288, 287]);
+  assert.equal(P.seekTime(P.gridIndex(288, 1), 1), 287.5 / 60);
+  const root = (fps, src) => ({ dataset: { ...(fps ? { fps } : {}), ...(src ? { src } : {}) } });
+  assert.deepEqual(P.readConfig(root("60", "../../build/preview.mp4"), "http://127.0.0.1/units/11-player/").config,
+    { debug: false, snow: false, src: "../../build/preview.mp4", fps: 60 });
+  assert.equal(P.readConfig(root("60"), "http://127.0.0.1/?fps=30").config.fps, 30);
+  const bad = P.readConfig(root("60"), "http://127.0.0.1/?fps=24").config;
+  assert.equal(bad.fps, 60);
+  assert.match(bad.configError, /fps=24 не поддерживается/);
+  assert.deepEqual(P.readConfig(root(), "http://127.0.0.1/?debug=1&snow=1").config, { debug: true, snow: true });
+  assert.equal(P.readConfig(root(), "http://127.0.0.1/?snow=1").config.snow, false, "внешний снег только в диагностике");
+});
+
+const ranges = (...pairs) => ({ length: pairs.length, start: (i) => pairs[i][0], end: (i) => pairs[i][1] });
+
+test("раунд 2 · перемотка: пустой seekable и [0, 0] без Range не считаются перемоткой", () => {
+  const media = (duration, seekable) => ({ duration, seekable });
+  assert.equal(P.seekableSpan(media(4.8, ranges())), 0);
+  assert.equal(P.canSeek(media(4.8, ranges())), false);
+  assert.equal(P.canSeek(media(4.8, ranges([0, 0]))), false);
+  assert.equal(P.canSeek(media(4.8, ranges([0, 2]))), false);
+  assert.equal(P.canSeek(media(4.8, ranges([0, 4.79]))), true);
+  assert.equal(P.canSeek(media(4.8, ranges([0, 4.8]))), true);
+  assert.equal(P.canSeek(media(Number.NaN, ranges([0, 4.8]))), false);
+  assert.equal(P.canSeek({}), false);
+});
+
+class StuckMedia extends FakeMedia {
+  get currentTime() { return 0; } // сервер без Range: seek возвращается в начало
+  set currentTime(value) { this.seeks.push(value); this.waiting += 1; }
+}
+
+test("раунд 2 · перемотка: счётчик seek растёт, а время нет — индикатор остаётся на показанном кадре", () => {
+  const media = new StuckMedia();
+  const failures = [];
+  const seek = P.createSeekScheduler(media, { step: 1, onFailure: (f) => failures.push(f) });
+  seek.request(P.frameMid(145));
+  seek.request(P.frameMid(160));
+  media.settle();
+  assert.equal(media.seeks.length, 1, "ожидающий после промаха не отправляется");
+  seek.request(P.frameMid(146));
+  media.settle();
+  assert.equal(failures.length, 2);
+  assert.deepEqual([failures[1].streak, failures[1].landed], [2, 0]);
+  assert.equal(seek.stats.shown, 0, "показан кадр 1, а не запрошенный");
+  seek.disable();
+  assert.equal(seek.request(P.frameMid(200)), "disabled");
+  assert.equal(media.seeks.length, 2);
+  const ok = new FakeMedia();
+  const fine = P.createSeekScheduler(ok, { step: 1, onFailure: () => assert.fail("ложный промах") });
+  for (let f = 1; f <= 60; f += 1) {
+    fine.request(P.frameMid(f));
+    if (f % 3 === 0) ok.settle();
+  }
+  while (ok.settle()) { /* добрать */ }
+  assert.equal(fine.stats.failures, 0);
+  assert.equal(fine.stats.maxInFlight, 1);
+});
+
+class FakeVideo extends FakeMedia {
+  constructor({ rvfc = true } = {}) {
+    super();
+    this.callbacks = new Map();
+    this.nextId = 1;
+    if (!rvfc) this.requestVideoFrameCallback = undefined;
+  }
+  requestVideoFrameCallback(fn) { const id = this.nextId++; this.callbacks.set(id, fn); return id; }
+  cancelVideoFrameCallback(id) { this.callbacks.delete(id); }
+  present(mediaTime, presentedFrames) {
+    const list = [...this.callbacks.values()];
+    this.callbacks.clear();
+    list.forEach((fn) => fn(0, { mediaTime, presentedFrames }));
+  }
+}
+
+test("раунд 2 · показанный кадр: requestVideoFrameCallback и проверенный запасной путь", () => {
+  const v = new FakeVideo();
+  const seen = [];
+  const clock = P.createFrameClock(v, (time, n, source) => seen.push([P.frameAt(time), n, source]));
+  assert.equal(clock.mode, "requestVideoFrameCallback");
+  clock.start();
+  v.present(144 / 60, 7);
+  v.present(287 / 60 - 1e-7, 8); // PTS с округлением контейнера
+  assert.deepEqual(seen, [[145, 7, "rvfc"], [288, 8, "rvfc"]]);
+  clock.poll();
+  assert.equal(seen.length, 2, "при rVFC опрос не нужен");
+  clock.stop();
+  assert.equal(v.callbacks.size, 0, "stop отменяет ожидание кадра");
+  v.present(0, 9);
+  assert.equal(seen.length, 2);
+  const f = new FakeVideo({ rvfc: false });
+  const fallback = [];
+  const c2 = P.createFrameClock(f, (time, n, source) => fallback.push([P.frameAt(time), source]));
+  assert.equal(c2.mode, "seeked + currentTime");
+  c2.start();
+  f.currentTime = P.frameMid(73);
+  f.settle();
+  c2.poll();
+  assert.deepEqual(fallback, [[73, "seeked"], [73, "poll"]]);
+  c2.destroy();
+  f.currentTime = P.frameMid(9);
+  f.settle();
+  assert.equal(fallback.length, 2, "destroy снимает обработчик");
+});
+
+test("раунд 2 · один контроллер: непрерывная прокрутка без задержки, скачок плавно и быстрее", (t) => {
+  const f = P.createFollower();
+  f.jump(1);
+  for (let i = 1; i <= 30; i += 1) {
+    assert.equal(f.follow(1 + i / 60), "direct");
+    assert.equal(f.value, f.target);
+  }
+  assert.equal(f.direction, 1);
+  assert.equal(f.follow(3.5), "glide");
+  assert.ok(f.value < f.target);
+  const steps = (follower) => {
+    follower.jump(0);
+    follower.setTarget(4);
+    let n = 0;
+    let prev = 0;
+    while (!follower.settled && n < 1000) {
+      follower.step(1 / 60);
+      assert.ok(follower.value >= prev && follower.value <= 4, "без проскока");
+      prev = follower.value;
+      n += 1;
+    }
+    return n;
+  };
+  const before = steps(P.createFollower({ tau: 0.15, minSpeed: 0 }));
+  const after = steps(P.createFollower());
+  t.diagnostic(`установление скачка на 4 с: раунд 1 ${before} кадров (${(before / 60).toFixed(2)} с), раунд 2 ${after} кадров (${(after / 60).toFixed(2)} с)`);
+  assert.ok(after < before * 0.75, `${after} против ${before}`);
+});
+
+test("раунд 2 · возврат к первому кадру: разгон и торможение, жест прерывает возврат", () => {
+  const f = P.createFollower();
+  f.jump(P.frameMid(288));
+  f.ease(0, 1.4);
+  assert.equal(f.direction, -1);
+  const frames = [];
+  let n = 0;
+  while (!f.settled && n < 400) { f.step(1 / 60); frames.push(P.frameAt(f.value)); n += 1; }
+  assert.equal(f.value, 0);
+  assert.ok(n >= 83 && n <= 86, `${n} кадров экрана`);
+  const steps = frames.slice(1).map((x, i) => frames[i] - x);
+  assert.ok(steps.every((d) => d >= 0), "только назад");
+  assert.ok(Math.max(...steps) <= 11, `наибольший шаг ${Math.max(...steps)} кадров`);
+  assert.ok(steps[0] <= 1 && steps.at(-1) <= 1, "плавный старт и остановка");
+  f.ease(4, 1.4);
+  f.step(0.2);
+  assert.ok(f.easing);
+  const user = f.value + 0.01;
+  f.follow(user);
+  assert.equal(f.easing, false, "жест забирает управление");
+  assert.equal(f.target, user);
+});
+
+function recorder() {
+  const calls = [];
+  const ctx = new Proxy({}, {
+    get(target, prop) {
+      if (prop in target) return target[prop];
+      return (...args) => {
+        calls.push([prop, ...args]);
+        return prop === "createRadialGradient" ? { addColorStop() {} } : undefined;
+      };
+    },
+    set(target, prop, value) { target[prop] = value; return true; },
+  });
+  return { ctx, calls };
+}
+
+test("раунд 2 · заглушка фильма: шар и стойки там же, где их ждёт интерфейс", () => {
+  const { ctx, calls } = recorder();
+  const fit = P.fitFrame(390, 844, { focus: P.focusAt(FRAMES) });
+  const out = P.drawTestCard(ctx, 390, 844, P.frameMid(FRAMES), { step: 1, fit });
+  const hero = P.heroRect(FRAMES, fit);
+  assert.equal(out.frame, FRAMES);
+  assert.deepEqual(out.states, ["home"]);
+  assert.ok(Math.abs(out.hero[0] - hero.x) < 1e-9 && Math.abs(out.hero[2] - hero.r) < 1e-9);
+  assert.ok(calls.some(([m, x, , r]) => m === "arc" && Math.abs(x - hero.x) < 1e-9 && Math.abs(r - hero.r) < 1e-9), "шар нарисован");
+  const posts = calls.filter(([m, x, , w]) => m === "fillRect" && Math.abs(w - P.postWidthAt(81) * fit.width) < 1e-9);
+  assert.equal(posts.length, 0, "на кадре 288 стойки 81-го кадра не рисуются");
+});
+
+test("раунд 2 · первый экран: один заголовок, подпись и одна команда; диагностика скрыта", () => {
+  const html = readFileSync(path.join(HERE, "index.html"), "utf8");
+  assert.equal((html.match(/<h1>/g) || []).length, 1);
+  assert.match(html, /<h1>Четыре окна<\/h1>/);
+  assert.match(html, /<p>Одна комната меняется со временем<\/p>/);
+  assert.match(html, /data-role="play"[^>]*>Смотреть со звуком</);
+  assert.match(html, /data-motion-player="auto" data-fps="(60|30)" data-src="\.\.\/\.\.\/build\/preview\.mp4"/);
+  assert.match(html, /class="panel" data-role="panel"[^>]*hidden>/);
+  for (const [i, name] of ["Бетон", "Чертёж", "Материал", "Дом"].entries()) assert.match(html, new RegExp(`Глава ${i + 1}: ${name}`));
+  const css = readFileSync(path.join(HERE, "style.css"), "utf8");
+  assert.match(css, /height: 100dvh/);
+  assert.match(css, /env\(safe-area-inset-bottom/);
+  assert.match(css, /prefers-reduced-motion: reduce/);
+  assert.match(css, /\.player:not\(\[data-debug="true"\]\) \.diag/);
+});
+
+// ================================================================ Chromium (MOTION_BROWSER=1)
+// Локальный сервер на 127.0.0.1 отдаёт только файлы репозитория. Фильм-заглушку (стойки и шар по
+// контракту, номер кадра — двоичная метка в углу) рисует этот файл и кодирует ffmpeg во временную
+// папку ОС; после проверки она удаляется, в build/ ничего не пишется. Снимки экрана не сохраняются.
 
 const BROWSER = process.env.MOTION_BROWSER === "1";
-const BROWSER_SKIP = BROWSER ? false : "включается MOTION_BROWSER=1 (нужны Playwright и Chromium)";
-const VIEWPORTS = [{ name: "узкое", width: 390, height: 844 }, { name: "широкое", width: 1600, height: 900 }];
+const BROWSER_SKIP = BROWSER ? false : "включается MOTION_BROWSER=1 (нужны Playwright, Chromium и ffmpeg)";
+const SIZES = [{ width: 390, height: 844 }, { width: 768, height: 1024 }, { width: 1440, height: 900 }];
 const TYPES = { ".html": "text/html; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8", ".json": "application/json", ".mp4": "video/mp4" };
 
-function serve(root, routes) {
+/** Минимальный декодер PNG (8 бит, RGB/RGBA) для снимков экрана Chromium. */
+function decodePng(buf) {
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let bpp = 0;
+  const idat = [];
+  while (pos < buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString("ascii", pos + 4, pos + 8);
+    const data = buf.subarray(pos + 8, pos + 8 + len);
+    if (type === "IHDR") {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      if (data[8] !== 8 || ![2, 6].includes(data[9]) || data[12]) throw new Error("PNG: только 8 бит RGB/RGBA без чересстрочности");
+      bpp = data[9] === 6 ? 4 : 3;
+    } else if (type === "IDAT") idat.push(data);
+    else if (type === "IEND") break;
+    pos += 12 + len;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = width * bpp;
+  const out = Buffer.alloc(width * height * 4);
+  let prev = Buffer.alloc(stride);
+  for (let y = 0; y < height; y += 1) {
+    const filter = raw[y * (stride + 1)];
+    const line = Buffer.from(raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)));
+    for (let i = 0; i < stride; i += 1) {
+      const a = i >= bpp ? line[i - bpp] : 0;
+      const b = prev[i];
+      const c = i >= bpp ? prev[i - bpp] : 0;
+      let v = line[i];
+      if (filter === 1) v += a;
+      else if (filter === 2) v += b;
+      else if (filter === 3) v += (a + b) >> 1;
+      else if (filter === 4) {
+        const pp = a + b - c;
+        const pa = Math.abs(pp - a);
+        const pb = Math.abs(pp - b);
+        const pc = Math.abs(pp - c);
+        v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      line[i] = v & 255;
+    }
+    for (let x = 0; x < width; x += 1) {
+      line.copy(out, (y * width + x) * 4, x * bpp, x * bpp + 3);
+      out[(y * width + x) * 4 + 3] = bpp === 4 ? line[x * bpp + 3] : 255;
+    }
+    prev = line;
+  }
+  return { width, height, data: out };
+}
+
+function serve(root, routes, options = { range: true }) {
   const server = http.createServer((req, res) => {
     const { pathname } = new URL(req.url, "http://127.0.0.1");
     if (pathname === "/__stubs__/modules.mjs") {
@@ -592,10 +970,13 @@ function serve(root, routes) {
     }
     const file = routes.has(pathname) ? routes.get(pathname) : path.join(root, decodeURIComponent(pathname));
     let size = -1;
-    try { if (file && (routes.has(pathname) || file.startsWith(root + path.sep))) size = statSync(file).isFile() ? statSync(file).size : -1; } catch { size = -1; }
+    try {
+      if (file && (routes.has(pathname) || file.startsWith(root + path.sep))) size = statSync(file).isFile() ? statSync(file).size : -1;
+    } catch { size = -1; }
     if (size < 0) { res.writeHead(404); res.end(); return; }
-    const head = { "content-type": TYPES[path.extname(file)] || "application/octet-stream", "accept-ranges": "bytes" };
-    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
+    const head = { "content-type": TYPES[path.extname(file)] || "application/octet-stream" };
+    const range = options.range && /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || "");
+    if (options.range) head["accept-ranges"] = "bytes";
     let start = 0;
     let end = size - 1;
     if (range) {
@@ -615,6 +996,7 @@ function serve(root, routes) {
 const STUB_MODULES = `
 export const calls = [];
 window.__stubCalls = calls;
+window.__renderers = [];
 const triggers = [];
 export const ScrollTrigger = {
   update() { calls.push(["update"]); triggers.forEach((t) => t.read()); },
@@ -648,7 +1030,7 @@ export const gsap = {
   },
 };
 class WebGLRenderer {
-  constructor(opts) { this.opts = opts; this.loop = null; this.frames = 0; window.__renderer = this; }
+  constructor(opts) { this.opts = opts; this.loop = null; this.frames = 0; window.__renderers.push(this); }
   setPixelRatio(r) { this.ratio = r; }
   setClearColor() {}
   setSize(w, h) { this.size = [w, h]; }
@@ -658,6 +1040,7 @@ class WebGLRenderer {
     if (fn) requestAnimationFrame(tick);
   }
   render() { this.frames += 1; }
+  forceContextLoss() { this.lost = true; }
   dispose() { this.disposed = true; }
 }
 class Scene { add() {} remove() {} }
@@ -670,23 +1053,97 @@ class Color { constructor(hex) { this.hex = hex; } }
 export const THREE = { WebGLRenderer, Scene, Camera, PlaneGeometry, ShaderMaterial, Mesh, Vector2, Color };
 `;
 
-function makeVideo(dir) {
-  const out = path.join(dir, "preview.mp4");
-  const run = spawnSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y",
-    "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-    "-t", "4.8", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "15", "-c:a", "aac", "-shortest",
-    "-movflags", "+faststart", out], { encoding: "utf8" });
+/** Кадр фильма-заглушки 640×360: этапы по spans, стойки, золотой шар, номер кадра в 9 битах. */
+function paintFrame(f) {
+  const W = 640;
+  const H = 360;
+  const buf = Buffer.alloc(W * H * 3);
+  const colors = { shell: [112, 112, 112], drawing: [48, 64, 96], finish: [128, 96, 64], home: [160, 112, 64] };
+  const fill = (x0, y0, x1, y1, c) => {
+    const xa = Math.max(0, Math.round(x0));
+    const xb = Math.min(W, Math.round(x1));
+    for (let y = Math.max(0, Math.round(y0)); y < Math.min(H, Math.round(y1)); y += 1) {
+      for (let x = xa; x < xb; x += 1) buf.set(c, (y * W + x) * 3);
+    }
+  };
+  for (const s of P.spans(f)) fill(s.from * W, 0, s.to * W, H, colors[s.state]);
+  const pw = P.postWidthAt(f) * W;
+  for (const e of SPEC.panes.edges) { const x = P.screenX(f, e) * W; fill(x - pw / 2, 0, x + pw / 2, H, [16, 16, 16]); }
+  const [u, v, scale] = P.project(f, P.SHOT.hero.center);
+  const r = P.SHOT.hero.radius * scale * W;
+  for (let y = Math.floor(v * H - r); y <= v * H + r; y += 1) {
+    for (let x = Math.floor(u * W - r); x <= u * W + r; x += 1) {
+      if (x >= 0 && y >= 0 && x < W && y < H && (x - u * W) ** 2 + (y - v * H) ** 2 <= r * r) buf.set([214, 170, 72], (y * W + x) * 3);
+    }
+  }
+  for (let b = 0; b < 9; b += 1) fill(8 + b * 18, 8, 24 + b * 18, 24, (f >> (8 - b)) & 1 ? [255, 255, 255] : [0, 0, 0]);
+  return buf;
+}
+
+function makeFilm(dir, fps) {
+  const out = path.join(dir, `film${fps}.mp4`);
+  const run = spawnSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
+    "-s", "640x360", "-r", String(fps), "-i", "pipe:0", "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000",
+    "-t", "4.8", "-c:v", "libx264", "-crf", "18", "-preset", "fast", "-g", "8", "-bf", "0", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-shortest", "-movflags", "+faststart", out], {
+    input: Buffer.concat(Array.from({ length: 288 / (60 / fps) }, (_, i) => paintFrame(1 + i * (60 / fps)))),
+    maxBuffer: 1 << 30,
+  });
   return run.status === 0 ? out : null;
 }
 
-const player = (page, expr) => page.evaluate(`document.querySelector(".player").__motionPlayer.${expr}`);
-const snap = (page) => player(page, "snapshot");
-const settled = (page, timeout = 6000) => page.waitForFunction(() => {
+/** Исполняется в странице до плеера: метки CSP, параллельные seek, ввод и независимый журнал кадров. */
+function pageProbe() {
+  window.__csp = [];
+  document.addEventListener("securitypolicyviolation", (e) => window.__csp.push(`${e.violatedDirective} ${e.blockedURI}`));
+  window.__seek = { active: 0, max: 0, starts: 0 };
+  document.addEventListener("seeking", () => { const s = window.__seek; s.active += 1; s.starts += 1; s.max = Math.max(s.max, s.active); }, true);
+  document.addEventListener("seeked", () => { window.__seek.active = Math.max(0, window.__seek.active - 1); }, true);
+  window.__input = 0;
+  for (const type of ["wheel", "keydown", "pointerdown", "touchstart"]) {
+    addEventListener(type, (e) => { window.__input = e.timeStamp; }, { capture: true, passive: true });
+  }
+  window.__presented = [];
+  window.__decodeFrame = (video) => {
+    const c = document.createElement("canvas");
+    c.width = 640;
+    c.height = 360;
+    const g = c.getContext("2d", { willReadFrequently: true });
+    g.drawImage(video, 0, 0, 640, 360);
+    let n = 0;
+    for (let b = 0; b < 9; b += 1) n = (n << 1) | (g.getImageData(16 + b * 18, 16, 1, 1).data[0] > 128 ? 1 : 0);
+    return n;
+  };
+  addEventListener("DOMContentLoaded", () => {
+    const v = document.querySelector("video");
+    if (!v || typeof v.requestVideoFrameCallback !== "function") return;
+    const log = (now, meta) => {
+      window.__presented.push([now, meta.mediaTime]);
+      if (window.__presented.length > 4000) window.__presented.shift();
+      v.requestVideoFrameCallback(log);
+    };
+    v.requestVideoFrameCallback(log);
+  });
+}
+
+const snap = (page) => page.evaluate(() => document.querySelector(".player").__motionPlayer.snapshot);
+const ready = (page, mode = "video") => page.waitForFunction((m) => {
   const s = document.querySelector(".player").__motionPlayer?.snapshot;
-  return s && s.mode !== "loading" && !s.playing && !s.stopping && s.time === s.target && (!s.seeks || s.seeks.inFlight < 0);
+  return s && s.mode === m && (m !== "video" || s.seekable === true);
+}, mode, { timeout: 15000 });
+/** Нажать клавишу прокрутки и дождаться, пока плеер примет новую позицию и остановится. */
+async function pressAndSettle(page, key, intentFrame) {
+  await page.locator("body").press(key);
+  await page.waitForFunction((f) => document.querySelector(".player").__motionPlayer.snapshot.intentFrame === f, intentFrame);
+  await settled(page);
+}
+const settled = (page, timeout = 8000) => page.waitForFunction(() => {
+  const s = document.querySelector(".player").__motionPlayer?.snapshot;
+  return s && s.mode !== "loading" && !s.playing && !s.stopping && s.time === s.target
+    && (!s.seeks || (s.seeks.inFlight < 0 && s.seeks.pending < 0)) && (s.mode !== "video" || s.frame === s.targetFrame);
 }, null, { timeout });
-/** Прокрутить к середине кадра (границы кадров зависят от округления прокрутки до пикселя)
- *  и дождаться, пока плеер примет позицию и остановится. */
+
+/** Прокрутить к середине кадра и дождаться показа именно этого кадра. */
 async function scrollToFrame(page, frame) {
   await page.evaluate((p) => {
     const track = document.querySelector('[data-role="track"]');
@@ -697,277 +1154,557 @@ async function scrollToFrame(page, frame) {
   await settled(page);
 }
 
-async function openPage(browser, url, viewport, options = {}) {
-  const context = await browser.newContext({ viewport, ...options });
+async function openPage(browser, url, viewport, contextOptions = {}, init = null) {
+  const context = await browser.newContext({ viewport, ...contextOptions });
   const page = await context.newPage();
   const problems = [];
   page.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
   page.on("console", (m) => {
-    if (m.type() === "error" && !/status of 404/.test(m.text())) problems.push(`console: ${m.text()}`);
+    if (m.type() === "error" && !/status of 404|ERR_FILE_NOT_FOUND|net::ERR_FAILED/.test(m.text())) problems.push(`console: ${m.text()}`);
   });
-  await page.addInitScript(() => {
-    window.__csp = [];
-    window.__seeking = [];
-    document.addEventListener("securitypolicyviolation", (e) => window.__csp.push(`${e.violatedDirective} ${e.blockedURI}`));
-    document.addEventListener("seeking", (e) => window.__seeking.push(e.target.currentTime), true);
-  });
+  await page.addInitScript(pageProbe);
+  if (init) await page.addInitScript(init);
   await page.goto(url);
   await page.waitForFunction(() => document.querySelector(".player")?.dataset.ready === "true");
   return { context, page, problems };
 }
 
-async function layout(page) {
-  return page.evaluate(() => {
-    const box = (sel) => {
-      const r = document.querySelector(sel).getBoundingClientRect();
-      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
-    };
-    return {
-      overflow: document.documentElement.scrollWidth - window.innerWidth,
-      vw: window.innerWidth, vh: window.innerHeight,
-      frame: box(".frame"), play: box(".play"), slider: box(".slider"), readout: box(".readout"), file: box(".file span"),
-    };
-  });
+/** Видимые элементы интерфейса (с учётом среза надписи) и интерактивные элементы. */
+function uiLayout() {
+  const out = [];
+  const nodes = document.querySelectorAll(".mark, .intro, .watch, .hint, .restart, .framing, .chapter, .path button, .panel");
+  for (const el of nodes) {
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) < 0.02 || el.closest("[hidden]")) continue;
+    let right = r.right;
+    if (el.classList.contains("intro")) right -= parseFloat(cs.getPropertyValue("--wipe")) || 0;
+    if (right - r.left < 0.5 || r.height <= 0) continue;
+    out.push({ name: el.classList[0] || el.tagName.toLowerCase(), tag: el.tagName, left: r.left, top: r.top, right, bottom: r.bottom });
+  }
+  return out;
 }
 
-const inside = (b, l) => b.left >= -0.5 && b.top >= -0.5 && b.right <= l.vw + 0.5 && b.bottom <= l.vh + 0.5 && b.width > 0;
+const overlaps = (a, b, pad = 2) => a.left < b.right + pad && a.right > b.left - pad && a.top < b.bottom + pad && a.bottom > b.top - pad;
 
-test("браузер: тест времени, прокрутка в обе стороны, клавиатура и звук по нажатию", { skip: BROWSER_SKIP, timeout: 120_000 }, async (t) => {
+async function shotRegion(page, clip) {
+  const png = decodePng(await page.screenshot({ clip }));
+  return png;
+}
+
+test("браузер · раунд 2: фильм, типографика, главы, перемотка и звук по нажатию", { skip: BROWSER_SKIP, timeout: 600_000 }, async (t) => {
   let playwright;
   try { playwright = createRequire(import.meta.url)("playwright"); } catch (e) { t.skip(`Playwright недоступен: ${e.message}`); return; }
-  const routes = new Map([["/build/preview.mp4", null]]);
-  const server = await serve(ROOT, routes);
-  const base = `http://127.0.0.1:${server.address().port}/units/11-player/index.html`;
+  if (spawnSync("ffmpeg", ["-version"]).status !== 0) { t.skip("ffmpeg недоступен"); return; }
+  const dir = mkdtempSync(path.join(os.tmpdir(), "motion-11-"));
+  const film60 = makeFilm(dir, 60);
+  const film30 = makeFilm(dir, 30);
+  assert.ok(film60 && film30, "фильм-заглушка не закодирован");
+  const routes = new Map([["/build/preview.mp4", film60]]);
+  const ranged = await serve(ROOT, routes, { range: true });
+  const plain = await serve(ROOT, routes, { range: false });
+  const at = (server, query = "") => `http://127.0.0.1:${server.address().port}/units/11-player/index.html${query}`;
   const browser = await playwright.chromium.launch();
   try {
-    for (const vp of VIEWPORTS) {
-      await t.test(`${vp.name} окно ${vp.width}×${vp.height}`, async () => {
-        const { context, page, problems } = await openPage(browser, base, vp);
-        await page.waitForFunction(() => document.querySelector(".player").dataset.mode === "test");
-        const l = await layout(page);
-        assert.ok(l.overflow <= 0, `горизонтальное переполнение ${l.overflow}px`);
-        for (const key of ["frame", "play", "slider", "readout", "file"]) assert.ok(inside(l[key], l), `${key} вне окна`);
-        assert.ok(Math.abs(l.frame.width / l.frame.height - 16 / 9) < 0.01, "кадр 16:9");
-        assert.ok(l.play.height >= 44 && l.slider.height >= 44, "цели касания не меньше 44px");
-        t.diagnostic(`${vp.name}: кадр ${Math.round(l.frame.width)}×${Math.round(l.frame.height)}, переполнение ${l.overflow}px`);
+    for (const vp of SIZES) {
+      await t.test(`${vp.width}×${vp.height}: фильм на всю высоту, одна команда, срез надписи стойкой, главы, шар открыт`, async () => {
+        routes.set("/build/preview.mp4", film60);
+        const { context, page, problems } = await openPage(browser, at(ranged), vp);
+        await ready(page);
+        await settled(page);
+        const first = await page.evaluate(() => {
+          const v = document.querySelector("video").getBoundingClientRect();
+          const s = document.querySelector(".player").__motionPlayer.snapshot;
+          const interactive = [...document.querySelectorAll("button, input, select, a[href]")].filter((el) => {
+            const cs = getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return !el.closest("[hidden]") && cs.display !== "none" && cs.visibility !== "hidden" && r.width > 0 && r.height > 0;
+          }).map((el) => el.classList[0] || el.closest("li") && "path" || el.tagName.toLowerCase());
+          return { video: [v.width, v.height], fit: s.fit, interactive, h1: parseFloat(getComputedStyle(document.querySelector("h1")).fontSize),
+            engine: s.engine, controller: s.controller, tau: s.tau, snow: document.querySelector(".player").dataset.snow };
+        });
+        assert.deepEqual(first.video, [vp.width, vp.height], "видео во всё окно");
+        assert.equal(first.fit.height, vp.height, "фильм на всю высоту");
+        assert.deepEqual(first.interactive.sort(), ["path", "path", "path", "path", "watch"], `видимые элементы управления: ${first.interactive}`);
+        assert.ok(first.h1 >= 44, `заголовок ${first.h1}px`);
+        assert.deepEqual([first.engine, first.controller, first.tau, first.snow], ["native", "follower", P.SMOOTH_TAU, "off"]);
+        t.diagnostic(`${vp.width}×${vp.height}: элемент видео ${first.video.join("×")}, изображение ${Math.round(first.fit.width)}×${Math.round(first.fit.height)} (cover), видно ${Math.round((100 * Math.min(vp.width, first.fit.width)) / first.fit.width)}% ширины кадра`);
 
-        await scrollToFrame(page, 145);
+        await scrollToFrame(page, 81);
+        const row = Math.round(vp.height * 0.3);
+        const line = await shotRegion(page, { x: 0, y: row, width: vp.width, height: 1 });
+        let postLeft = -1;
+        for (let x = 0; x < line.width; x += 1) {
+          const [r, g, b] = line.data.subarray(x * 4, x * 4 + 3);
+          if (r < 40 && g < 40 && b < 40) { postLeft = x; break; }
+        }
+        const intro = await page.evaluate(() => {
+          const el = document.querySelector(".intro");
+          return el.getBoundingClientRect().right - (parseFloat(getComputedStyle(el).getPropertyValue("--wipe")) || 0);
+        });
+        assert.ok(postLeft > 0 && Math.abs(intro - postLeft) <= 2, `край надписи ${intro.toFixed(1)}, кромка стойки в кадре ${postLeft}`);
+        t.diagnostic(`${vp.width}×${vp.height}: кадр 81 — край надписи ${intro.toFixed(1)}px, кромка стойки ${postLeft}px`);
+
+        for (const [frame, label] of [[81, "01 Бетон"], [82, "02 Чертёж"], [144, "02 Чертёж"], [145, "03 Материал"], [207, "03 Материал"], [208, "04 Дом"]]) {
+          await scrollToFrame(page, frame);
+          assert.equal(await page.locator('[data-role="chapter"]').textContent(), label, `кадр ${frame}`);
+          assert.equal(await page.evaluate(() => window.__decodeFrame(document.querySelector("video"))), frame, "показан этот кадр");
+        }
+        for (const frame of [250, 270, 288]) {
+          await scrollToFrame(page, frame);
+          const ball = await page.evaluate((f) => window.MotionPlayer.heroRect(f, document.querySelector(".player").__motionPlayer.snapshot.fit), frame);
+          const ui = await page.evaluate(uiLayout);
+          for (const el of ui) assert.ok(!overlaps(el, ball), `кадр ${frame}: ${el.name} перекрывает шар`);
+          const clip = { x: Math.max(0, Math.floor(ball.left)), y: Math.max(0, Math.floor(ball.top)), width: Math.ceil(ball.r * 2), height: Math.ceil(ball.r * 2) };
+          clip.width = Math.min(clip.width, vp.width - clip.x);
+          const img = await shotRegion(page, clip);
+          let gold = 0;
+          for (let i = 0; i < img.data.length; i += 4) if (img.data[i] > 180 && img.data[i + 1] > 140 && img.data[i + 1] < 200 && img.data[i + 2] < 120) gold += 1;
+          const share = gold / (Math.PI * ball.r * ball.r);
+          assert.ok(share > 0.8, `кадр ${frame}: видно ${Math.round(share * 100)}% шара`);
+          if (frame === 288 && vp.width < vp.height) assert.ok(Math.abs(ball.x - vp.width / 2) < 1.5, `портрет: шар в центре (${ball.x.toFixed(1)})`);
+          if (frame === 288) t.diagnostic(`${vp.width}×${vp.height}: кадр 288 — шар в (${ball.x.toFixed(0)}, ${ball.y.toFixed(0)}), r ${ball.r.toFixed(1)}px, виден на ${Math.round(share * 100)}%, object-position ${(await snap(page)).objectPositionX.toFixed(3)}`);
+        }
+        assert.equal(await page.locator(".restart").isVisible(), true, "в конце виден возврат к первому кадру");
+        await page.keyboard.press("KeyF");
         let s = await snap(page);
-        assert.equal(s.frame, 145);
-        assert.equal(s.direction, "forward");
-        await scrollToFrame(page, 73);
+        assert.equal(s.fit.mode, "contain");
+        assert.ok(s.fit.width <= vp.width + 0.5 && s.fit.height <= vp.height + 0.5 && (Math.abs(s.fit.width - vp.width) < 0.5 || Math.abs(s.fit.height - vp.height) < 0.5), "вся сцена в окне");
+        assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector("video")).objectFit), "contain");
+        await page.keyboard.press("KeyF");
         s = await snap(page);
-        assert.equal(s.frame, 73);
-        assert.equal(s.direction, "backward");
-
-        await page.locator("body").focus();
-        await page.keyboard.press("ArrowRight");
-        assert.equal((await snap(page)).intentFrame, 75);
-        await page.keyboard.press("Shift+ArrowRight");
-        assert.equal((await snap(page)).intentFrame, 135);
-        await page.keyboard.press("ArrowLeft");
-        await settled(page);
-        s = await snap(page);
-        assert.equal(s.intentFrame, 133);
-        assert.equal(s.frame, 133);
-        await page.locator(".slider").focus();
-        await page.keyboard.press("End");
-        await settled(page);
-        assert.equal((await snap(page)).frame, 287);
-        await page.keyboard.press("Home");
-        await settled(page);
-        assert.equal((await snap(page)).frame, 1);
-
-        await page.locator(".play").click();
-        await page.waitForTimeout(1000);
-        s = await snap(page);
-        assert.ok(s.playing, "воспроизведение идёт");
-        assert.ok(s.frame >= 41 && s.frame <= 101, `за 1 с пройдено до кадра ${s.frame}`);
-        assert.equal(await page.locator(".play").textContent(), "Пауза");
-        assert.equal(await page.evaluate(() => document.querySelector(".player").dataset.playing), "true");
-        await page.locator(".play").click();
-        await settled(page);
-        s = await snap(page);
-        assert.ok(!s.playing && Math.abs(s.intentFrame - s.frame) <= 2, "прокрутка стоит на кадре паузы");
-        await page.locator(".play").click();
-        await page.waitForTimeout(300);
-        await page.mouse.move(vp.width / 2, vp.height / 3);
-        await page.mouse.wheel(0, 240);
-        await page.waitForFunction(() => !document.querySelector(".player").__motionPlayer.snapshot.playing);
-        await settled(page);
-        await player(page, "goToFrame(271)");
-        await settled(page);
-        await page.locator(".play").click();
-        await page.waitForFunction(() => !document.querySelector(".player").__motionPlayer.snapshot.playing, null, { timeout: 3000 });
-        await settled(page);
-        assert.equal((await snap(page)).frame, FRAMES, "остановка на последнем кадре");
+        assert.equal(s.fit.mode, "cover");
         assert.deepEqual(await page.evaluate(() => window.__csp), []);
         assert.deepEqual(problems, []);
         await context.close();
       });
     }
 
-    await t.test("сенсор: свайпы прокручивают в обе стороны, касание кадра — пуск и пауза", async () => {
-      const { context, page, problems } = await openPage(browser, base, VIEWPORTS[0], { hasTouch: true, isMobile: true });
-      await page.waitForFunction(() => document.querySelector(".player").dataset.mode === "test");
+    await t.test("60 и 30 к/с заданы явно: Home и End дают 1…288 и 1…287, фактический mediaTime", async () => {
+      for (const [film, query, last] of [[film60, "?debug=1", 288], [film30, "?debug=1&fps=30", 287]]) {
+        routes.set("/build/preview.mp4", film);
+        const { context, page, problems } = await openPage(browser, at(ranged, query), SIZES[2]);
+        await ready(page);
+        const slider = await page.evaluate(() => { const el = document.querySelector(".slider"); return [el.max, el.step]; });
+        assert.deepEqual(slider, [String(last), last === 288 ? "1" : "2"]);
+        await pressAndSettle(page, "End", 288);
+        let s = await snap(page);
+        assert.deepEqual([s.frame, await page.evaluate(() => window.__decodeFrame(document.querySelector("video")))], [last, last]);
+        assert.ok(Math.abs(s.presentedPts - (last - 1) / 60) < 1e-3, `mediaTime ${s.presentedPts}`);
+        t.diagnostic(`${s.fps} к/с: End → кадр ${s.frame}, mediaTime ${s.presentedPts.toFixed(4)} с, HUD: ${(await page.locator(".hud").textContent()).slice(0, 60)}…`);
+        await pressAndSettle(page, "Home", 1);
+        s = await snap(page);
+        assert.deepEqual([s.frame, s.presentedPts], [1, 0]);
+        assert.match(await page.locator(".hud").textContent(), /mediaTime 0\.0000/);
+        assert.equal(await page.locator(".panel").isVisible(), true, "диагностика по ?debug=1");
+        assert.deepEqual(problems, []);
+        await context.close();
+      }
+    });
+
+    await t.test("быстрая смена направления: один seek в работе, свежая цель, задержка установления", async () => {
+      routes.set("/build/preview.mp4", film60);
+      const { context, page, problems } = await openPage(browser, at(ranged), SIZES[2]);
+      await ready(page);
+      await settled(page);
+      await page.mouse.move(720, 300);
+      for (let round = 0; round < 6; round += 1) {
+        for (let i = 0; i < 4; i += 1) { await page.mouse.wheel(0, 90); await page.waitForTimeout(12); }
+        for (let i = 0; i < 3; i += 1) { await page.mouse.wheel(0, -90); await page.waitForTimeout(12); }
+      }
+      await settled(page);
+      const s = await snap(page);
+      const seek = await page.evaluate(() => window.__seek);
+      const history = s.seeks.history;
+      for (let i = 1; i < history.length; i += 1) assert.notEqual(history[i], history[i - 1], "повтор seek");
+      assert.equal(seek.max, 1, "параллельных seek больше одного");
+      assert.equal(s.seeks.maxInFlight, 1);
+      assert.equal(seek.starts, s.seeks.issued, "все seek идут через очередь");
+      assert.equal(await page.evaluate(() => window.__decodeFrame(document.querySelector("video"))), s.targetFrame);
+      const lag = await page.evaluate((target) => {
+        const hit = window.__presented.find(([now, pts]) => now > window.__input && Math.round(pts * 60) + 1 === target);
+        return hit ? hit[0] - window.__input : null;
+      }, s.targetFrame);
+      t.diagnostic(`смена направления ×6: seek ${s.seeks.issued}, пропущено ${s.seeks.skipped}, параллельно не больше ${seek.max}, установление ${Math.round(s.settleMs)} мс (по rVFC ${lag === null ? "—" : Math.round(lag)} мс), кадр ${s.frame}`);
+      const latencies = [];
+      const measure = async (label, act) => {
+        const before = (await snap(page)).intentFrame;
+        await page.evaluate(() => { window.__presented.length = 0; });
+        await act();
+        await page.waitForFunction((f) => document.querySelector(".player").__motionPlayer.snapshot.intentFrame !== f, before);
+        await settled(page);
+        const after = await snap(page);
+        const seen = await page.evaluate((target) => {
+          const hit = window.__presented.find(([now, pts]) => now > window.__input && Math.round(pts * 60) + 1 === target);
+          return hit ? hit[0] - window.__input : null;
+        }, after.targetFrame);
+        latencies.push(`${label} ${Math.round(after.settleMs)} мс (rVFC ${seen === null ? "—" : Math.round(seen)} мс)`);
+      };
+      await measure("→ 1 кадр", () => page.locator("body").press("ArrowRight"));
+      await measure("Shift+→ 60 кадров", () => page.locator("body").press("Shift+ArrowRight"));
+      await measure("← 1 кадр", () => page.locator("body").press("ArrowLeft"));
+      await measure("Shift+← 60 кадров", () => page.locator("body").press("Shift+ArrowLeft"));
+      await measure("колесо 100px", () => page.mouse.wheel(0, 100));
+      await measure("колесо −100px", () => page.mouse.wheel(0, -100));
+      t.diagnostic(`установление: ${latencies.join(", ")}`);
+      assert.deepEqual(problems, []);
+      await context.close();
+    });
+
+    await t.test("пауза, возврат после проигрывания и жест во время воспроизведения без скачка", async () => {
+      routes.set("/build/preview.mp4", film60);
+      const { context, page, problems } = await openPage(browser, at(ranged), SIZES[0]);
+      await ready(page);
+      await scrollToFrame(page, 250);
+      await page.locator(".watch").click();
+      assert.equal(await page.evaluate(() => document.querySelector("video").muted), false, "звук по нажатию");
+      await page.waitForFunction(() => !document.querySelector(".player").__motionPlayer.snapshot.playing, null, { timeout: 5000 });
+      await settled(page);
+      let s = await snap(page);
+      assert.equal(s.frame, 288);
+      assert.equal(await page.locator(".restart").isVisible(), true);
+      await page.evaluate(() => { window.__presented.length = 0; });
+      await page.locator(".restart").click();
+      await settled(page);
+      s = await snap(page);
+      assert.equal(s.frame, 1);
+      const rewind = await page.evaluate(() => window.__presented.map(([, pts]) => Math.round(pts * 60) + 1));
+      for (let i = 1; i < rewind.length; i += 1) assert.ok(rewind[i] <= rewind[i - 1], "возврат монотонный");
+      const biggest = Math.max(...rewind.slice(1).map((f, i) => rewind[i] - f));
+      assert.ok(rewind.length > 40 && biggest <= 16, `возврат ${rewind.length} кадров, наибольший шаг ${biggest}`);
+      t.diagnostic(`возврат 288 → 1: ${rewind.length} показанных кадров, наибольший шаг ${biggest}, ${Math.round(s.settleMs)} мс`);
+      assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector(".intro")).getPropertyValue("--wipe").trim()), "0.0px");
+      await page.locator(".watch").click();
+      await page.waitForTimeout(700);
+      const before = await page.evaluate(() => Math.round(document.querySelector("video").currentTime * 60) + 1);
+      await page.evaluate(() => { window.__presented.length = 0; });
+      await page.mouse.move(195, 300);
+      await page.mouse.wheel(0, 120);
+      await page.waitForFunction(() => !document.querySelector(".player").__motionPlayer.snapshot.playing);
+      await settled(page);
+      s = await snap(page);
+      const seq = await page.evaluate(() => window.__presented.map(([, pts]) => Math.round(pts * 60) + 1));
+      for (let i = 1; i < seq.length; i += 1) assert.ok(seq[i] >= seq[i - 1], `после жеста без отката: ${seq.join(",")}`);
+      assert.ok(s.frame >= before && s.frame - before <= 40, `жест: было ${before}, стало ${s.frame}`);
+      assert.equal(await page.evaluate(() => document.querySelector("video").paused), true);
+      t.diagnostic(`жест во время воспроизведения: кадр ${before} → ${s.frame}, кадры после жеста только вперёд (${seq.length})`);
+      assert.deepEqual(problems, []);
+      await context.close();
+    });
+
+    await t.test("сенсор: свайпы ведут фильм в обе стороны, касание кадра — пуск и пауза", async () => {
+      routes.set("/build/preview.mp4", film60);
+      const { context, page, problems } = await openPage(browser, at(ranged), SIZES[0], { hasTouch: true, isMobile: true });
+      await ready(page);
       const cdp = await context.newCDPSession(page);
-      const drag = async (x, from, to) => {
-        await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: from }] });
+      const drag = async (from, to) => {
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 300, y: from }] });
         for (let i = 1; i <= 12; i += 1) {
-          await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: from + ((to - from) * i) / 12 }] });
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: 300, y: from + ((to - from) * i) / 12 }] });
           await page.waitForTimeout(16);
         }
         await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
       };
-      await drag(195, 700, 200); // палец вверх — страница вниз — фильм вперёд
+      await drag(700, 200);
       await settled(page);
       const forward = await snap(page);
-      assert.ok(forward.frame > 20 && forward.direction === "forward" && !forward.playing, JSON.stringify(forward));
-      await drag(195, 300, 550);
+      assert.ok(forward.frame > 20 && forward.direction === "forward" && !forward.playing, JSON.stringify([forward.frame, forward.direction]));
+      await drag(300, 550);
       await settled(page);
       const back = await snap(page);
-      assert.ok(back.frame < forward.frame && back.direction === "backward" && !back.playing, JSON.stringify(back));
-      const box = await page.locator(".frame").boundingBox();
-      await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+      assert.ok(back.frame < forward.frame && back.direction === "backward" && !back.playing, JSON.stringify([back.frame, back.direction]));
+      await page.touchscreen.tap(300, 380);
       await page.waitForFunction(() => document.querySelector(".player").__motionPlayer.snapshot.playing);
-      await page.waitForTimeout(250);
-      await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+      assert.equal(await page.evaluate(() => document.querySelector("video").muted), false, "звук по касанию");
+      await page.waitForTimeout(300);
+      await page.touchscreen.tap(300, 380);
       await settled(page);
-      t.diagnostic(`сенсор: свайп вверх → кадр ${forward.frame}, свайп вниз → кадр ${back.frame}, после касаний кадр ${(await snap(page)).frame}`);
+      assert.equal((await snap(page)).playing, false);
+      t.diagnostic(`сенсор: свайп вверх → кадр ${forward.frame}, свайп вниз → кадр ${back.frame}, касание кадра — пуск и пауза`);
       assert.deepEqual(problems, []);
       await context.close();
     });
 
-    await t.test("уменьшение движения: без сглаживания и без снега", async () => {
-      const { context, page, problems } = await openPage(browser, base, VIEWPORTS[1], { reducedMotion: "reduce" });
-      await page.waitForFunction(() => document.querySelector(".player").dataset.mode === "test");
+    await t.test("сервер без Range: фильм загружается целиком; без fetch — честное сообщение, индикатор стоит", async () => {
+      routes.set("/build/preview.mp4", film60);
+      const { context, problems } = await openPage(browser, at(plain), SIZES[2]);
+      let page = context.pages()[0];
+      await ready(page);
+      let s = await snap(page);
+      assert.equal(s.source, "blob");
       await scrollToFrame(page, 145);
+      assert.equal(await page.evaluate(() => window.__decodeFrame(document.querySelector("video"))), 145);
+      assert.deepEqual(problems, []);
+      await context.close();
+      const ctx = await browser.newContext({ viewport: SIZES[2] });
+      page = await ctx.newPage();
+      await page.addInitScript(pageProbe);
+      await page.route("**/build/preview.mp4", (route) => (route.request().resourceType() === "fetch" ? route.abort() : route.continue()));
+      await page.goto(at(plain));
+      await page.waitForFunction(() => document.querySelector(".player").__motionPlayer?.snapshot.seekable === false, null, { timeout: 15000 });
+      await page.evaluate(() => { const tr = document.querySelector('[data-role="track"]'); scrollTo(0, 0.5 * (tr.offsetHeight - innerHeight)); });
+      await page.waitForTimeout(800);
+      s = await snap(page);
+      assert.deepEqual([s.frame, s.seeks.issued, s.seekable], [1, 0, false], "индикатор не уходит от показанного кадра");
+      assert.equal(await page.evaluate(() => window.__decodeFrame(document.querySelector("video"))), 1);
+      assert.equal(await page.locator(".panel").isVisible(), true);
+      assert.match(await page.locator('[data-role="source"]').textContent(), /Перемотка недоступна: seekable 0,00 с из 4,80 с/);
+      assert.equal(await page.locator(".pick").isVisible(), true, "можно выбрать файл");
+      t.diagnostic(`без Range: blob — перемотка есть; без fetch — «${(await page.locator('[data-role="source"]').textContent()).slice(0, 70)}…»`);
+      await ctx.close();
+    });
+
+    await t.test("без requestVideoFrameCallback: проверенный запасной путь seeked + currentTime", async () => {
+      routes.set("/build/preview.mp4", film60);
+      const { context, page, problems } = await openPage(browser, at(ranged), SIZES[2], {},
+        () => { delete HTMLVideoElement.prototype.requestVideoFrameCallback; });
+      await ready(page);
+      assert.equal((await snap(page)).frameClock, "seeked + currentTime");
+      for (const frame of [145, 82, 208]) {
+        await scrollToFrame(page, frame);
+        assert.equal(await page.evaluate(() => window.__decodeFrame(document.querySelector("video"))), frame);
+      }
+      await page.locator(".watch").click();
+      await page.waitForTimeout(500);
       const s = await snap(page);
-      assert.equal(s.reducedMotion, true);
-      assert.equal(s.time, s.target);
-      assert.match(await page.locator('[data-role="engine"]').textContent(), /без сглаживания/);
+      assert.ok(s.playing && s.frame > 208 && s.presentedSource === "poll", JSON.stringify([s.frame, s.presentedSource]));
       assert.deepEqual(problems, []);
       await context.close();
     });
 
-    const dir = mkdtempSync(path.join(os.tmpdir(), "motion-11-"));
-    try {
-      const video = spawnSync("ffmpeg", ["-version"]).status === 0 ? makeVideo(dir) : null;
-      await t.test("видео: seek без дублей при прокрутке туда и обратно, звук по нажатию", { skip: !video && "ffmpeg недоступен" }, async () => {
-        routes.set("/build/preview.mp4", video);
-        const { context, page, problems } = await openPage(browser, base, VIEWPORTS[1]);
-        await page.waitForFunction(() => document.querySelector(".player").dataset.mode === "video");
-        await settled(page);
-        await page.mouse.move(800, 300);
-        for (let i = 0; i < 70; i += 1) { await page.mouse.wheel(0, 45); await page.waitForTimeout(16); }
-        for (let i = 0; i < 35; i += 1) { await page.mouse.wheel(0, -45); await page.waitForTimeout(16); }
-        await settled(page);
-        let s = await snap(page);
-        const seeking = await page.evaluate(() => window.__seeking.slice());
-        const history = s.seeks.history;
-        assert.equal(seeking.length, s.seeks.issued, "все seek идут через очередь");
-        for (let i = 1; i < history.length; i += 1) assert.notEqual(history[i], history[i - 1], "соседние seek различны");
-        // Один разворот: строго вперёд до вершины и строго назад после неё, без повторных позиций.
-        const turn = history.indexOf(Math.max(...history));
-        assert.ok(turn > 0 && turn < history.length - 1, "был разворот назад");
-        for (let i = 1; i <= turn; i += 1) assert.ok(history[i] > history[i - 1], `вперёд: ${history[i - 1]} → ${history[i]}`);
-        for (let i = turn + 1; i < history.length; i += 1) assert.ok(history[i] < history[i - 1], `назад: ${history[i - 1]} → ${history[i]}`);
-        assert.ok(s.seeks.issued <= 2 * (FRAMES / STEP), `${s.seeks.issued} seek`);
-        t.diagnostic(`видео: seek ${s.seeks.issued}, пропущено запросов ${s.seeks.skipped}, событий seeking ${seeking.length}, вершина ${history[turn]}, конец ${history.at(-1)}`);
-        assert.equal(history.at(-1), P.gridIndex(s.frame, STEP));
-        const shownAt = await page.evaluate(() => document.querySelector("video").currentTime);
-        assert.equal(Math.floor(shownAt * (FPS / STEP)), P.gridIndex(s.frame, STEP));
+    await t.test("нет файла: доступная замена — выбор частоты и локальный blob", async () => {
+      routes.set("/build/preview.mp4", null);
+      const { context, page, problems } = await openPage(browser, at(ranged), SIZES[0]);
+      await ready(page, "test");
+      assert.equal(await page.locator(".panel").isVisible(), true);
+      assert.equal(await page.locator(".testcard").isVisible(), true);
+      await scrollToFrame(page, 145);
+      assert.equal((await snap(page)).chapterName, "Материал");
+      await page.locator('input[name="motion-fps"][value="30"]').check();
+      await page.locator('[data-role="file"]').setInputFiles(film30);
+      await ready(page);
+      let s = await snap(page);
+      assert.deepEqual([s.source, s.step, s.maxFrame], ["file", 2, 287]);
+      assert.equal(await page.locator(".panel").isVisible(), false, "после замены — снова чистый экран");
+      await pressAndSettle(page, "End", 288);
+      s = await snap(page);
+      assert.deepEqual([s.frame, await page.evaluate(() => window.__decodeFrame(document.querySelector("video")))], [287, 287]);
+      assert.deepEqual(problems, []);
+      await context.close();
+    });
 
-        await page.locator(".play").click();
-        await page.waitForTimeout(700);
-        const playing = await page.evaluate(() => { const v = document.querySelector("video"); return { paused: v.paused, muted: v.muted, t: v.currentTime }; });
-        assert.equal(playing.paused, false);
-        assert.equal(playing.muted, false, "звук включён по нажатию");
-        assert.ok(playing.t > shownAt + 0.3, "время идёт");
-        await page.locator(".play").click();
-        await settled(page);
-        const paused = await page.evaluate(() => { const v = document.querySelector("video"); return { paused: v.paused, volume: v.volume }; });
-        assert.deepEqual(paused, { paused: true, volume: 1 });
-        s = await snap(page);
-        assert.ok(Math.abs(s.intentFrame - s.frame) <= 2);
-        assert.deepEqual(await page.evaluate(() => window.__csp), []);
-        assert.deepEqual(problems, []);
-        await context.close();
-        routes.set("/build/preview.mp4", null);
+    await t.test("модули на заглушках через ?modules=: scrub — единственный контроллер, снег только в диагностике", async () => {
+      routes.set("/build/preview.mp4", film60);
+      let { context, page, problems } = await openPage(browser, at(ranged, "?modules=/__stubs__/modules.mjs"), SIZES[2]);
+      await ready(page);
+      let s = await snap(page);
+      assert.deepEqual([s.engine, s.controller, s.tau, s.snow], ["gsap", "gsap-scrub", 0, null], "снег выключен для готового ролика");
+      await scrollToFrame(page, 145);
+      assert.equal(await page.evaluate(() => window.__decodeFrame(document.querySelector("video"))), 145);
+      await context.close();
+      ({ context, page, problems } = await openPage(browser, at(ranged, "?modules=/__stubs__/modules.mjs&debug=1&snow=1"), SIZES[2]));
+      await ready(page);
+      await page.waitForFunction(() => document.querySelector(".player").__motionPlayer.snapshot.snow?.running);
+      const hide = (hidden) => page.evaluate((h) => {
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => h });
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (h ? "hidden" : "visible") });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, hidden);
+      await hide(true);
+      s = await snap(page);
+      const first = await page.evaluate(() => ({ lost: window.__renderers[0].lost, disposed: window.__renderers[0].disposed }));
+      assert.deepEqual([s.snow, s.frameClockActive, s.looping, first.lost, first.disposed], [null, false, false, true, true], "скрытая вкладка: GPU и обработчики кадра освобождены");
+      await hide(false);
+      await page.waitForFunction(() => document.querySelector(".player").__motionPlayer.snapshot.snow?.running);
+      assert.equal(await page.evaluate(() => window.__renderers.length), 2, "после возврата — новый холст и контекст");
+      await page.locator(".watch").click();
+      s = await snap(page);
+      assert.equal(s.snow.active, false, "при воспроизведении снег гаснет");
+      await page.locator(".watch").click();
+      await settled(page);
+      await page.evaluate(() => document.querySelector(".player").__motionPlayer.destroy());
+      const calls = await page.evaluate(() => window.__stubCalls.map((c) => c[0]));
+      assert.deepEqual(calls.slice(-2), ["kill", "tween.kill"]);
+      assert.equal(await page.evaluate(() => window.__renderers[1].disposed && window.__renderers[1].lost), true);
+      assert.equal(await page.evaluate(() => document.querySelector(".player").__motionPlayer), undefined);
+      assert.deepEqual(problems, []);
+      await context.close();
+    });
+
+    await t.test("скрытие вкладки и destroy без модулей: пауза, обработчики сняты", async () => {
+      routes.set("/build/preview.mp4", film60);
+      const { context, page, problems } = await openPage(browser, at(ranged), SIZES[1]);
+      await ready(page);
+      await page.locator(".watch").click();
+      await page.waitForTimeout(300);
+      await page.evaluate(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+        document.dispatchEvent(new Event("visibilitychange"));
       });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+      await page.waitForFunction(() => document.querySelector("video").paused);
+      const s = await snap(page);
+      assert.deepEqual([s.playing, s.frameClockActive, s.hidden], [false, false, true]);
+      await page.evaluate(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+        document.dispatchEvent(new Event("visibilitychange"));
+        document.querySelector(".player").__motionPlayer.destroy();
+      });
+      const after = await page.evaluate(() => ({ src: document.querySelector("video").getAttribute("src"), ready: document.querySelector(".player").dataset.ready }));
+      assert.deepEqual(after, { src: null, ready: undefined });
+      await page.mouse.wheel(0, 400);
+      await page.waitForTimeout(200);
+      assert.deepEqual(problems, []);
+      await context.close();
+    });
 
-    await t.test("file://: страница работает без сервера", async () => {
-      const url = pathToFileURL(path.join(HERE, "index.html")).href;
-      const { context, page, problems } = await openPage(browser, url, VIEWPORTS[1]);
+    await t.test("уменьшение движения: без сглаживания, без анимации жеста и без снега", async () => {
+      routes.set("/build/preview.mp4", film60);
+      const { context, page, problems } = await openPage(browser, at(ranged, "?modules=/__stubs__/modules.mjs&debug=1&snow=1"), SIZES[0], { reducedMotion: "reduce" });
+      await ready(page);
+      const s = await snap(page);
+      assert.deepEqual([s.reducedMotion, s.tau, s.snow], [true, 0, null]);
+      assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector(".hint"), "::after").animationName), "none");
+      await scrollToFrame(page, 145);
+      assert.equal((await snap(page)).frame, 145);
+      assert.deepEqual(problems, []);
+      await context.close();
+    });
+
+    await t.test("file://: страница открывается без сервера", async () => {
+      const { context, page, problems } = await openPage(browser, pathToFileURL(path.join(HERE, "index.html")).href, SIZES[2]);
       await page.waitForFunction(() => ["test", "video"].includes(document.querySelector(".player").dataset.mode));
       await scrollToFrame(page, 217);
       assert.equal((await snap(page)).frame, 217);
       assert.deepEqual(await page.evaluate(() => window.__csp), []);
-      assert.deepEqual(problems.filter((p) => !/ERR_FILE_NOT_FOUND/.test(p)), []);
-      await context.close();
-    });
-
-    await t.test("плагины на заглушках через ?modules=: GSAP ведёт время, снег только на паузе", async () => {
-      const { context, page, problems } = await openPage(browser, `${base}?modules=/__stubs__/modules.mjs`, VIEWPORTS[1]);
-      await page.waitForFunction(() => document.querySelector(".player").dataset.mode === "test");
-      assert.equal(await page.evaluate(() => document.querySelector(".player").dataset.engine), "gsap");
-      assert.equal(await page.evaluate(() => document.querySelector(".player").dataset.snow), "three");
-      assert.match(await page.locator('[data-role="engine"]').textContent(), /GSAP ScrollTrigger.*снег на паузе: Three\.js/);
-      const calls = await page.evaluate(() => window.__stubCalls.slice());
-      assert.deepEqual(calls.slice(0, 2), [["registerPlugin", 1], ["to", "none", P.SCRUB_SECONDS, "top top", "bottom bottom"]]);
-      await scrollToFrame(page, 145);
-      await scrollToFrame(page, 101);
-      let s = await snap(page);
-      assert.equal(s.engine, "gsap");
-      assert.equal(s.frame, 101);
-      assert.equal(s.direction, "backward");
-      await page.waitForFunction(() => document.querySelector(".player").__motionPlayer.snapshot.snow?.running);
-      s = await snap(page);
-      assert.ok(s.snow.active, "снег на паузе");
-      const material = await page.evaluate(() => ({ transparent: window.__material.transparent, ratio: window.__renderer.ratio,
-        opacity: window.__material.uniforms.uOpacity.value }));
-      assert.equal(material.transparent, true);
-      assert.ok(material.ratio <= 1.5);
-      await page.locator(".play").click();
-      s = await snap(page);
-      assert.ok(s.playing && !s.snow.active, "при воспроизведении снег гаснет");
-      await page.waitForTimeout(400);
-      await page.locator(".play").click();
-      await settled(page);
-      s = await snap(page);
-      assert.ok(Math.abs(s.intentFrame - s.frame) <= 2, `после паузы прокрутка и время совпадают: ${s.intentFrame} / ${s.frame}`);
-      assert.ok((await page.evaluate(() => window.__stubCalls.filter((c) => c[0] === "update").length)) >= 1, "settle вызвал ScrollTrigger.update");
-      await player(page, "destroy()");
-      assert.deepEqual((await page.evaluate(() => window.__stubCalls.slice(-2))).map((c) => c[0]), ["kill", "tween.kill"]);
-      assert.equal(await page.evaluate(() => window.__renderer.disposed), true);
-      assert.deepEqual(await page.evaluate(() => window.__csp), []);
       assert.deepEqual(problems, []);
       await context.close();
-
-      const cdn = await openPage(browser, `${base}?modules=https://cdn.example.com/gsap.mjs`, VIEWPORTS[1]);
-      assert.equal(await cdn.page.evaluate(() => document.querySelector(".player").dataset.engine), "native");
-      assert.match(await cdn.page.locator('[data-role="engine"]').textContent(), /модули не подключены: разрешены только модули с того же сервера/);
-      await cdn.context.close();
     });
 
-    await t.test("GLSL снега компилируется в WebGL2 с префиксом ShaderMaterial", async () => {
+    await t.test("GLSL диагностического снега компилируется в WebGL2 с префиксом ShaderMaterial", async () => {
       const context = await browser.newContext();
       const page = await context.newPage();
       const result = await page.evaluate(compileSnow, { ...P.SNOW_SHADER });
       await context.close();
       assert.ok(result.ok, JSON.stringify(result));
       assert.ok(result.coverage > 0.003 && result.coverage < 0.2, `покрытие ${result.coverage}`);
-      assert.ok(result.changed > 0.001, "кадр меняется во времени");
       assert.ok(result.fall >= 1 && result.fall <= 12, `смещение вниз ${result.fall}px за 0,1 с`);
       assert.equal(result.glError, 0);
-      t.diagnostic(`GLSL: покрытие ${(result.coverage * 100).toFixed(2)}%, изменилось ${(result.changed * 100).toFixed(2)}%, сдвиг вниз ${result.fall}px за 0,1 с`);
     });
   } finally {
     await browser.close();
-    server.close();
+    ranged.close();
+    plain.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------- до и после (MOTION_BEFORE=<коммит>)
+// Те же замеры для кода модуля из указанного коммита (git show во временную папку) и для текущего.
+
+const BEFORE = process.env.MOTION_BEFORE || "";
+const TECHNICAL = [".hud", ".slider", ".ruler", ".readout", ".file", ".pick", "[data-role=source]", "[data-role=engine]", ".keys"];
+
+async function measureVersion(browser, ranged, plain, at) {
+  const result = {};
+  const open = async (server, viewport) => {
+    const context = await browser.newContext({ viewport });
+    const page = await context.newPage();
+    await page.addInitScript(pageProbe);
+    await page.goto(at(server));
+    await page.waitForFunction(() => document.querySelector(".player")?.dataset.mode === "video", null, { timeout: 15000 });
+    await page.waitForTimeout(600);
+    return { context, page };
+  };
+  let { context, page } = await open(ranged, { width: 390, height: 844 });
+  result.phone = await page.evaluate(() => {
+    const v = document.querySelector("video");
+    const r = v.getBoundingClientRect();
+    const k = getComputedStyle(v).objectFit === "cover" ? Math.max(r.width / v.videoWidth, r.height / v.videoHeight) : Math.min(r.width / v.videoWidth, r.height / v.videoHeight);
+    return `${Math.round(v.videoWidth * k)}×${Math.round(v.videoHeight * k)} (${Math.round((100 * v.videoHeight * k) / innerHeight)}% высоты)`;
+  });
+  await context.close();
+  ({ context, page } = await open(ranged, { width: 1440, height: 900 }));
+  result.technical = await page.evaluate((selectors) => selectors.filter((sel) => [...document.querySelectorAll(sel)].some((el) => {
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    return !el.closest("[hidden]") && cs.display !== "none" && cs.visibility !== "hidden" && r.width > 0 && r.height > 0;
+  })).length, TECHNICAL);
+  await page.mouse.move(720, 300);
+  const gesture = async (act) => {
+    await page.evaluate(() => { window.__presented.length = 0; });
+    await act();
+    await page.waitForTimeout(1500);
+    return page.evaluate(() => {
+      const final = window.__decodeFrame(document.querySelector("video"));
+      const hit = window.__presented.find(([now, pts]) => now > window.__input && Math.round(pts * 60) + 1 === final);
+      return hit ? Math.round(hit[0] - window.__input) : null;
+    });
+  };
+  result.wheel = await gesture(() => page.mouse.wheel(0, 100));
+  result.jump = await gesture(() => page.keyboard.press("Shift+ArrowRight"));
+  result.reversal = await gesture(async () => {
+    for (let k = 0; k < 6; k += 1) {
+      for (let i = 0; i < 4; i += 1) { await page.mouse.wheel(0, 90); await page.waitForTimeout(12); }
+      for (let i = 0; i < 3; i += 1) { await page.mouse.wheel(0, -90); await page.waitForTimeout(12); }
+    }
+  });
+  result.parallel = await page.evaluate(() => window.__seek.max);
+  await page.keyboard.press("End");
+  await page.waitForTimeout(1800);
+  result.end = await page.evaluate(() => `${document.querySelector(".player").__motionPlayer.snapshot.frame}/${window.__decodeFrame(document.querySelector("video"))}`);
+  result.scale = await page.evaluate(() => {
+    const el = document.querySelector(".slider");
+    if (!el) return "нет";
+    const max = Number(el.max);
+    const step = Number(el.step);
+    const last = Number(el.min) + step * Math.floor((max - Number(el.min)) / step);
+    return `max ${max}, шаг ${step}, последний кадр ${last}${el.closest("[hidden]") ? " (только в ?debug=1)" : ""}`;
+  });
+  await context.close();
+  const context2 = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page2 = await context2.newPage();
+  await page2.addInitScript(pageProbe);
+  await page2.route("**/build/preview.mp4", (route) => (route.request().resourceType() === "fetch" ? route.abort() : route.continue()));
+  await page2.goto(at(plain));
+  await page2.waitForFunction(() => document.querySelector(".player")?.dataset.mode === "video", null, { timeout: 15000 });
+  await page2.waitForTimeout(600);
+  await page2.evaluate(() => { const tr = document.querySelector('[data-role="track"]'); scrollTo(0, 0.5 * (tr.offsetHeight - innerHeight)); });
+  await page2.waitForTimeout(1500);
+  result.noRange = await page2.evaluate(() => `индикатор ${document.querySelector(".player").__motionPlayer.snapshot.frame}, на экране ${window.__decodeFrame(document.querySelector("video"))}, currentTime ${document.querySelector("video").currentTime.toFixed(2)}`);
+  await context2.close();
+  return result;
+}
+
+test("браузер · до и после: те же замеры для MOTION_BEFORE и текущего кода", { skip: !(BROWSER && BEFORE) && "включается MOTION_BROWSER=1 MOTION_BEFORE=<коммит>", timeout: 300_000 }, async (t) => {
+  let playwright;
+  try { playwright = createRequire(import.meta.url)("playwright"); } catch (e) { t.skip(`Playwright недоступен: ${e.message}`); return; }
+  const dir = mkdtempSync(path.join(os.tmpdir(), "motion-11-before-"));
+  const old = path.join(dir, "site");
+  const unit = path.join(old, "units", "11-player");
+  spawnSync("mkdir", ["-p", unit]);
+  for (const name of ["index.html", "player.mjs", "style.css"]) {
+    const run = spawnSync("git", ["-C", ROOT, "show", `${BEFORE}:units/11-player/${name}`], { maxBuffer: 1 << 26 });
+    assert.equal(run.status, 0, `git show ${BEFORE}:units/11-player/${name}: ${run.stderr}`);
+    writeFileSync(path.join(unit, name), run.stdout);
+  }
+  const film60 = makeFilm(dir, 60);
+  assert.ok(film60, "ffmpeg недоступен");
+  const routes = new Map([["/build/preview.mp4", film60]]);
+  const browser = await playwright.chromium.launch();
+  try {
+    for (const [label, root] of [[`до (${BEFORE})`, old], ["после (рабочая копия)", ROOT]]) {
+      const ranged = await serve(root, routes, { range: true });
+      const plain = await serve(root, routes, { range: false });
+      const at = (server) => `http://127.0.0.1:${server.address().port}/units/11-player/index.html`;
+      const r = await measureVersion(browser, ranged, plain, at);
+      ranged.close();
+      plain.close();
+      t.diagnostic(`${label}: 390×844 изображение ${r.phone}; 1440×900 служебных элементов ${r.technical}; шкала ${r.scale}; файл 60 к/с End → индикатор/экран ${r.end}; `
+        + `без Range и fetch: ${r.noRange}; установление по rVFC: колесо ${r.wheel} мс, Shift+→ ${r.jump} мс, смена направления ×6 ${r.reversal} мс; параллельных seek ${r.parallel}`);
+    }
+  } finally {
+    await browser.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

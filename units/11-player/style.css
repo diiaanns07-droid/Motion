@@ -1,18 +1,25 @@
-/* Motion · 11 · плеер. Без внешних шрифтов и ресурсов. */
+/* Motion · 11 · плеер. Молочный текст, холодный графит, один приглушённый золотой акцент.
+   Без внешних шрифтов и ресурсов. */
 :root {
   color-scheme: dark;
-  --bg: #0b0d10;
-  --ink: #f2e6d0;
-  --muted: #a8a093;
-  --accent: #f0b46a;
-  --line: rgba(242, 230, 208, 0.2);
-  --button: #1b2026;
-  --thumb: 22px;
-  --rail: 6px;
+  --graphite: #121519;
+  --graphite-2: #1b2026;
+  --milk: #eae3d7;
+  --milk-2: rgba(234, 227, 215, 0.7);
+  --milk-3: rgba(234, 227, 215, 0.3);
+  --gold: #b39257;
   --scroll-screens: 4.2; /* сколько высот окна прокручивается за 4,8 с фильма */
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  background: var(--bg);
-  color: var(--ink);
+  --safe-t: env(safe-area-inset-top, 0px);
+  --safe-r: env(safe-area-inset-right, 0px);
+  --safe-b: env(safe-area-inset-bottom, 0px);
+  --safe-l: env(safe-area-inset-left, 0px);
+  --edge: clamp(24px, 6vw, 96px);
+  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", "URW Palladio L", Georgia, serif;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-family: var(--sans);
+  background: var(--graphite);
+  color: var(--milk);
 }
 
 *,
@@ -23,11 +30,16 @@
 
 html {
   scroll-behavior: auto; /* программная прокрутка без анимации браузера */
+  background: var(--graphite);
 }
 
 body {
   margin: 0;
-  background: var(--bg);
+}
+
+:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 3px;
 }
 
 .track {
@@ -36,44 +48,22 @@ body {
   height: calc(100svh * (1 + var(--scroll-screens)));
 }
 
+/* Фильм на всю высоту окна, высота следует за панелью браузера (dvh). */
 .stage {
   position: sticky;
   top: 0;
   height: 100vh;
-  height: 100svh;
-  display: grid;
-  grid-template-rows: minmax(0, 1fr) auto auto auto;
-  gap: 8px;
-  padding:
-    max(8px, env(safe-area-inset-top))
-    max(12px, env(safe-area-inset-right))
-    max(8px, env(safe-area-inset-bottom))
-    max(12px, env(safe-area-inset-left));
-}
-
-.viewport {
-  container-type: size;
-  min-height: 0;
-  display: grid;
-  place-items: center;
+  height: 100dvh;
+  overflow: hidden;
+  isolation: isolate;
 }
 
 .frame {
-  position: relative;
-  width: 100%;
-  max-height: 100%;
-  aspect-ratio: 16 / 9;
-  overflow: hidden;
-  border-radius: 4px;
-  background: #000;
+  position: absolute;
+  inset: 0;
+  background: var(--graphite);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-}
-
-@supports (width: 1cqh) {
-  .frame {
-    width: min(100cqw, 100cqh * 16 / 9);
-  }
 }
 
 .frame > video,
@@ -86,8 +76,13 @@ body {
 }
 
 .frame > video {
+  object-fit: cover;
+  object-position: 50% 50%;
+  background: var(--graphite);
+}
+
+.player[data-fit="contain"] .frame > video {
   object-fit: contain;
-  background: #000;
 }
 
 .snow {
@@ -100,104 +95,304 @@ body {
   visibility: hidden;
 }
 
-.hud {
+/* Мягкое затемнение краёв под текст — не карточка и не рамка. Центр кадра с шаром открыт. */
+.stage::before,
+.stage::after {
+  content: "";
   position: absolute;
-  top: 8px;
-  left: 8px;
-  max-width: calc(100% - 16px);
-  margin: 0;
-  padding: 4px 8px;
-  border-radius: 3px;
-  background: rgba(0, 0, 0, 0.56);
-  font: 500 12px/1.35 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  right: 0;
+  left: 0;
+  z-index: 1;
   pointer-events: none;
+}
+
+.stage::before {
+  top: 0;
+  height: 20%;
+  background: linear-gradient(to bottom, rgba(10, 12, 15, 0.5), rgba(10, 12, 15, 0));
+}
+
+.stage::after {
+  bottom: 0;
+  height: 40%;
+  background: linear-gradient(to top, rgba(10, 12, 15, 0.7), rgba(10, 12, 15, 0));
+}
+
+.mark,
+.intro,
+.watch,
+.hint,
+.restart,
+.framing,
+.path,
+.panel {
+  position: absolute;
+  z-index: 2;
+}
+
+/* Знак: четыре проёма, линия света проходит сквозь них и прерывается стойками. */
+.mark {
+  top: calc(var(--safe-t) + 22px);
+  left: calc(var(--safe-l) + var(--edge));
+  width: 40px;
+  height: 28px;
+  color: var(--milk);
+}
+
+.mark-light {
+  fill: none;
+  stroke: var(--gold);
+  stroke-width: 1;
+}
+
+/* Надпись уходит за вертикальную кромку стойки: правую часть срезает --wipe из player.mjs. */
+.intro {
+  bottom: calc(var(--safe-b) + clamp(150px, 26vh, 260px));
+  left: calc(var(--safe-l) + var(--edge));
+  max-width: calc(100% - var(--edge) * 2);
+  margin: 0;
+  clip-path: inset(0 var(--wipe, 0px) 0 0);
+  pointer-events: none;
+}
+
+.intro h1 {
+  margin: 0;
+  color: var(--milk);
+  font-family: var(--serif);
+  font-size: clamp(44px, 8.4vw, 128px);
+  font-weight: 400;
+  line-height: 0.92;
+  letter-spacing: -0.015em;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
-.hud:empty,
-.player[data-mode="test"] .hud {
-  display: none; /* в тесте времени эти данные и направление рисует сама карточка */
+.intro p {
+  margin: 0.9em 0 0;
+  color: var(--milk-2);
+  font-size: clamp(15px, 1.35vw, 19px);
+  letter-spacing: 0.01em;
 }
 
-.player[data-direction="forward"] .hud::before {
-  content: "▶ ";
-  color: var(--accent);
-}
-
-.player[data-direction="backward"] .hud::before {
-  content: "◀ ";
-  color: var(--accent);
-}
-
-.controls {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
-  grid-template-areas: "play scale readout file";
-  align-items: center;
-  gap: 8px 14px;
-}
-
-.play {
-  grid-area: play;
-}
-
-.scale {
-  grid-area: scale;
-  position: relative;
-  padding-bottom: 28px;
-}
-
-.readout {
-  grid-area: readout;
-  min-width: 12ch;
-  font: 600 15px/1 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-  white-space: nowrap;
-}
-
-.file {
-  grid-area: file;
-  position: relative;
-}
-
-.play,
-.file span {
+.watch,
+.restart,
+.framing {
   display: inline-flex;
   align-items: center;
   min-height: 44px;
-  padding: 0 18px;
-  border: 1px solid var(--line);
-  border-radius: 22px;
-  background: var(--button);
-  color: var(--ink);
-  font: inherit;
-  font-size: 15px;
-  font-weight: 600;
-  white-space: nowrap;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  color: var(--milk);
+  font: 500 15px/1 var(--sans);
+  letter-spacing: 0.04em;
   cursor: pointer;
 }
 
-.play:hover,
-.file:hover span {
-  border-color: var(--accent);
+/* Единственная видимая команда первого экрана. Золотая черта — нить света. */
+.watch {
+  bottom: calc(var(--safe-b) + clamp(84px, 14vh, 140px));
+  left: calc(var(--safe-l) + var(--edge));
+  gap: 14px;
 }
 
-.player[data-playing="true"] .play {
-  background: var(--accent);
-  color: #1d1309;
+.watch::before {
+  content: "";
+  width: 28px;
+  height: 1px;
+  background: var(--gold);
+  transition: width 0.3s ease;
 }
 
-.play:focus-visible,
-.file:focus-within span,
-.slider:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
+.watch:hover::before,
+.watch:focus-visible::before {
+  width: 44px;
 }
 
-.file input {
+.player[data-playing="true"] .watch::before {
+  background: var(--milk);
+}
+
+/* Едва заметный жест прокрутки: гаснет с первыми кадрами и возвращается в начале. */
+.hint {
+  right: calc(var(--safe-r) + var(--edge));
+  bottom: calc(var(--safe-b) + clamp(88px, 14vh, 144px));
+  width: 1px;
+  height: 36px;
+  background: var(--milk-3);
+  opacity: var(--hint, 1);
+  pointer-events: none;
+}
+
+.hint::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -1px;
+  width: 3px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--milk);
+  animation: hint 2.6s cubic-bezier(0.6, 0, 0.4, 1) infinite;
+}
+
+@keyframes hint {
+  0% { opacity: 0; transform: translateY(0); }
+  25% { opacity: 1; }
+  80%,
+  100% { opacity: 0; transform: translateY(28px); }
+}
+
+.player[data-end="true"] .hint {
+  visibility: hidden;
+}
+
+/* Возврат в начало — в строке главы справа, не над шаром и не на месте команды. */
+.restart {
+  right: calc(var(--safe-r) + var(--edge));
+  bottom: calc(var(--safe-b) + 44px);
+  gap: 10px;
+  font-size: 14px;
+}
+
+.restart::before {
+  content: "↺";
+  color: var(--gold);
+  font-size: 17px;
+}
+
+.restart[hidden] {
+  display: none;
+}
+
+.framing {
+  top: calc(var(--safe-t) + 14px);
+  right: calc(var(--safe-r) + var(--edge));
+  color: var(--milk-2);
+  font-size: 13px;
+}
+
+.framing[aria-pressed="true"] {
+  color: var(--milk);
+}
+
+/* Первый экран: одна команда. Режим охвата появляется после начала движения (клавиша F — всегда). */
+.player[data-start="true"] .framing {
+  visibility: hidden;
+}
+
+/* Путь из четырёх отрезков: длины равны длительности глав, зазоры — стойки. */
+.path {
+  right: calc(var(--safe-r) + var(--edge));
+  bottom: calc(var(--safe-b) + 18px);
+  left: calc(var(--safe-l) + var(--edge));
+  max-width: 560px;
+}
+
+.chapter {
+  margin: 0 0 4px;
+  color: var(--milk-2);
+  font: 500 12px/1.2 var(--sans);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.path ol {
+  display: flex;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.path li:nth-child(1),
+.path li:nth-child(4) {
+  flex: 80.25 1 0;
+}
+
+.path li:nth-child(2),
+.path li:nth-child(3) {
+  flex: 63.25 1 0;
+}
+
+.path button {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.path button span {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  left: 0;
+  height: 1px;
+  background: var(--milk-3);
+}
+
+.path button span::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--milk);
+  transform: scaleX(var(--fill, 0));
+  transform-origin: left center;
+}
+
+.path button[aria-current="step"] span::after {
+  background: var(--gold);
+}
+
+/* Замена недоступного файла и диагностика: только в этих состояниях. */
+.panel {
+  top: calc(var(--safe-t) + 70px);
+  right: calc(var(--safe-r) + var(--edge));
+  width: min(440px, calc(100% - var(--edge) * 2));
+  color: var(--milk);
+  font-size: 13px;
+  line-height: 1.45;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
+}
+
+.panel[hidden] {
+  display: none;
+}
+
+.status {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0 0 10px;
+  color: var(--milk-2);
+}
+
+.status [data-role="source"] {
+  color: var(--milk);
+}
+
+.replace {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 18px;
+}
+
+.pick {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--milk-3);
+  border-radius: 22px;
+  cursor: pointer;
+}
+
+.pick input {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -206,175 +401,190 @@ body {
   cursor: pointer;
 }
 
+.pick:focus-within {
+  outline: 2px solid var(--gold);
+  outline-offset: 3px;
+}
+
+.rate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 14px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.rate legend {
+  float: left;
+  margin-right: 10px;
+  padding: 0;
+  color: var(--milk-2);
+}
+
+.rate label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+.rate input {
+  accent-color: var(--gold);
+}
+
+.player:not([data-debug="true"]) .diag {
+  display: none;
+}
+
+.diag {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: rgba(12, 14, 17, 0.78);
+  text-shadow: none;
+}
+
+.hud {
+  margin: 0 0 8px;
+  color: var(--milk-2);
+  font: 500 11px/1.45 var(--mono);
+}
+
+.scale {
+  position: relative;
+  padding-bottom: 26px;
+}
+
 .slider {
   display: block;
   width: 100%;
-  height: 44px;
+  height: 32px;
   margin: 0;
   background: transparent;
   cursor: pointer;
   appearance: none;
   -webkit-appearance: none;
-  touch-action: pan-y;
 }
 
 .slider::-webkit-slider-runnable-track {
-  height: var(--rail);
-  border-radius: calc(var(--rail) / 2);
-  background: linear-gradient(to right, var(--accent) calc(var(--fill, 0) * 100%), rgba(242, 230, 208, 0.22) 0);
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right, var(--gold) calc(var(--fill, 0) * 100%), var(--milk-3) 0);
 }
 
 .slider::-moz-range-track {
-  height: var(--rail);
-  border-radius: calc(var(--rail) / 2);
-  background: linear-gradient(to right, var(--accent) calc(var(--fill, 0) * 100%), rgba(242, 230, 208, 0.22) 0);
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right, var(--gold) calc(var(--fill, 0) * 100%), var(--milk-3) 0);
 }
 
 .slider::-webkit-slider-thumb {
-  width: var(--thumb);
-  height: var(--thumb);
-  margin-top: calc((var(--rail) - var(--thumb)) / 2);
-  border: 3px solid var(--bg);
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border: 0;
   border-radius: 50%;
-  background: var(--ink);
+  background: var(--milk);
   -webkit-appearance: none;
   appearance: none;
 }
 
 .slider::-moz-range-thumb {
-  width: var(--thumb);
-  height: var(--thumb);
-  border: 3px solid var(--bg);
+  width: 16px;
+  height: 16px;
+  border: 0;
   border-radius: 50%;
-  background: var(--ink);
+  background: var(--milk);
 }
 
 .ruler {
   position: absolute;
-  top: 36px;
-  right: calc(var(--thumb) / 2);
-  left: calc(var(--thumb) / 2);
-  height: 28px;
+  top: 28px;
+  right: 8px;
+  left: 8px;
+  height: 24px;
   pointer-events: none;
 }
 
 .ruler .band {
   position: absolute;
-  top: calc(var(--row) * 4px);
+  top: calc(var(--row) * 3px);
   left: calc(var(--from) * 100%);
   width: calc((var(--to) - var(--from)) * 100%);
-  height: 3px;
-  border-radius: 2px;
+  height: 2px;
+  background: var(--milk-3);
 }
-
-.band-shell { background: #8b9096; }
-.band-drawing { background: #7296bb; }
-.band-finish { background: #b88a5c; }
-.band-home { background: #e2a464; }
 
 .ruler .tick {
   position: absolute;
-  top: 18px;
+  top: 14px;
   left: calc(var(--at) * 100%);
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 1;
-  white-space: nowrap;
+  color: var(--milk-2);
+  font: 10px/1 var(--mono);
   transform: translateX(-50%);
 }
 
-.ruler .tick::before {
-  content: "";
-  position: absolute;
-  top: -18px;
-  left: 50%;
-  width: 1px;
-  height: 16px;
-  background: var(--line);
+.readout {
+  display: block;
+  margin: 4px 0 6px;
+  font: 600 12px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
 }
 
-.ruler .tick.major::before {
-  background: rgba(242, 230, 208, 0.5);
+.snow-toggle {
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--milk-3);
+  border-radius: 16px;
+  background: none;
+  color: var(--milk);
+  font: 12px var(--sans);
+  cursor: pointer;
 }
 
-.status,
-.keys,
+.snow-toggle[hidden] {
+  display: none;
+}
+
 .boot {
-  margin: 0;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.4;
+  padding: 24px;
+  color: var(--milk-2);
 }
 
-.status {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 16px;
-}
-
-.player[data-error="true"] .status {
-  color: #ff9a8a;
-}
-
-@media (max-width: 640px) {
-  .stage {
-    gap: 6px;
+/* Портрет: текст выше, путь во всю ширину. Кадрирование ведёт object-position из player.mjs. */
+@media (max-aspect-ratio: 3 / 4) {
+  .intro {
+    bottom: calc(var(--safe-b) + clamp(160px, 25vh, 280px));
   }
 
-  .controls {
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    grid-template-areas:
-      "play . file"
-      "scale scale scale"
-      "readout readout readout";
-  }
-
-  .play,
-  .file span {
-    padding: 0 14px;
-    font-size: 14px;
-  }
-
-  .readout {
-    min-width: 0;
-    margin-top: -8px;
-    font-size: 13px;
-    text-align: left;
-  }
-
-  .keys {
-    display: none;
+  .path {
+    max-width: none;
   }
 }
 
-/* Портрет: кадр и управление собраны по центру, а не разнесены по краям экрана. */
-@media (max-aspect-ratio: 1 / 1) {
-  .stage {
-    grid-template-rows: auto auto auto auto;
-    align-content: center;
+@media (max-height: 520px) and (min-aspect-ratio: 4 / 3) {
+  .intro {
+    bottom: calc(var(--safe-b) + 104px);
   }
 
-  .viewport {
-    container-type: inline-size;
+  .intro h1 {
+    font-size: clamp(36px, 7vh, 64px);
   }
 
-  .frame {
-    width: 100%;
-  }
-}
-
-@media (max-height: 460px) {
-  .keys {
-    display: none;
+  .watch,
+  .hint {
+    bottom: calc(var(--safe-b) + 54px);
   }
 
-  .scale {
-    padding-bottom: 22px;
+  .restart {
+    bottom: calc(var(--safe-b) + 28px);
   }
 
-  .ruler .tick {
-    top: 16px;
-    font-size: 10px;
+  .path {
+    bottom: calc(var(--safe-b) + 6px);
   }
 }
 
