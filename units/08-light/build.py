@@ -1,20 +1,27 @@
 """08 · Light and exposure.
 
-Motivated architectural lighting for one stage of the shot. Round 2 places every
-lamp against the real room of spec["continuity"] (soffit 2.80 up to the niche at
-y=5.20, niche open to 3.10) and keeps a compact reserve for bases without it.
+Motivated architectural lighting for one stage of the shot. Every lamp sits in the
+real room of spec["continuity"] (soffit 2.80 up to the niche at y=5.20, niche open
+to 3.10); a compact reserve covers bases without it. Round 3 opens the room
+volume in finish and home with soft light instead of a higher exposure.
 
-* ``08_fill_terrace`` one cold raking fill, the same object in every stage;
+* ``08_fill_terrace`` cold raking fill from the left end of the terrace (all
+  stages; dimmer in finish and home where the evening fill joins it);
+* ``08_fill_evening`` large cold soft fill from the facade, the evening outside,
+  kept cooler than the room and never seen in reflections (finish, home);
 * ``08_site_pendant_*`` two plain construction pendants in shell and drawing:
   ceiling mount, cord, socket, small warm bulb and a narrow soft downlight;
 * ``08_cove_niche`` hidden strip in the niche at continuity.cove_yz (finish, home);
 * ``08_spot_veneer`` soft scallop fading into the veneer (finish, home);
 * ``08_console_glow`` hidden strip under the built-in console of 06 (finish, home);
+* ``08_warm_return`` soft warm return of the room's own light (finish, home);
 * ``08_spot_table`` local pool on the coffee table (home);
-* ``08_lamp_glow`` source inside the floor-lamp diffuser of 06 (home);
+* ``08_lamp_glow`` dim source inside the floor-lamp diffuser of 06 (home);
 * ``08_relief_side`` soft side light along the relief of 06 (home);
-* ``08_tree_rim`` light rim from the curtain side that lifts the branches off the
-  wall (home).
+* ``08_fabric_soft`` soft warm light on the sofa fabric (home);
+* ``08_tree_key`` light on the front of the crown; the only lamp the gold ball
+  reflects as a bright point (home);
+* ``08_tree_rim`` back light from the curtain side separating the branches (home).
 
 ``build(ctx)`` creates only these lights and the pendant fixtures, links them to
 ``ctx["collection"]`` and never touches the camera, world, exposure, colour
@@ -54,8 +61,22 @@ SITE_PENDANTS = ((-4.05, 3.96, 2.04), (-1.70, 3.96, 2.04))
 
 # Power is Blender radiant watts for the listed colour (max channel = 1), chosen
 # from target radiance at the single assembly exposure, not from lamp ratings.
-FILL = dict(kelvin=12000.0, energy=125.0, center=(-5.40, 3.25), yaw=30.0, pitch=6.0,
-            width=2.2, height=2.30, spread=60.0)
+# Round 3 starts from the local probe of the review and keeps what reads better.
+FILL = dict(kelvin=12000.0, energy=125.0, warm_energy=69.0, center=(-5.40, 3.25), yaw=30.0,
+            pitch=6.0, width=2.2, height=2.30, spread=60.0)
+EVENING = dict(rgb=(0.49, 0.69, 1.0), kelvin=11300.0, energy=228.0, location=(0.0, 0.37, 1.38),
+               target=(0.0, 4.04, 0.83), width=8.72, height=2.27)
+# Warm return and fabric light keep to the floor and the seat (narrow spread) so the
+# far wall, the relief and the veneer scallop keep their own light.
+WARM_RETURN = dict(kelvin=2700.0, energy=63.0, location=(0.0, 1.30, 2.30), target=(0.0, 3.20, 0.0),
+                   width=3.0, height=1.0, spread=70.0)
+FABRIC = dict(kelvin=2700.0, energy=18.0, location=(0.90, 1.55, 1.75), target=(0.90, 3.60, 0.37),
+              width=1.6, height=0.9, spread=50.0)
+# The review probe used the harness lamp(), an area light: Cycles gives an area
+# 0.25 * P / A of radiance (on-axis intensity 0.25 * P) and a spot P / (4 * pi), so
+# its 83 W and 74 W equal spots of about 83 * pi and 74 * pi watts on the crown.
+TREE_KEY = dict(kelvin=3000.0, energy=260.0, location=(2.08, 1.54, 2.57), target=(3.65, 2.75, 1.35),
+                radius=0.08, cone=50.0, blend=0.8)
 SITE = dict(kelvin=2700.0, energy=130.0, cone=60.0, blend=0.9, radius=0.012,
             bulb_radius=0.03, bulb_strength=5.5, socket=(0.018, 0.055),
             cord_radius=0.0035, mount=(0.035, 0.02))
@@ -64,11 +85,13 @@ VENEER = dict(kelvin=2700.0, energy=335.0, radius=0.05, cone=50.0, blend=1.0, xy
 CONSOLE_GLOW = dict(kelvin=3000.0, energy=6.0, inset=0.06, back=0.08, drop=0.008,
                     width=0.025, tilt=15.0, spread=120.0)
 TABLE = dict(kelvin=2400.0, energy=177.0, radius=0.05, cone=40.0, blend=0.75)
-LAMP = dict(kelvin=2400.0, energy=55.0, radius=0.04)
-RELIEF_SIDE = dict(kelvin=2700.0, energy=40.0, location=(3.00, 5.12, 1.72), yaw=165.0,
-                   width=0.30, height=1.20, spread=80.0)
-TREE_RIM = dict(kelvin=3000.0, energy=120.0, location=(5.30, 3.00, 1.90),
-                target=(3.90, 3.05, 1.25), radius=0.06, cone=70.0, blend=0.9)
+LAMP = dict(kelvin=2400.0, energy=12.0, radius=0.04)
+# Raking along the relief from 2 m beyond its right end: the near end gets the
+# grazing edge of the beam, the far end its axis, so the gradient stays gentle.
+RELIEF_SIDE = dict(kelvin=2700.0, energy=120.0, location=(4.30, 5.00, 1.75), yaw=170.0,
+                   width=0.80, height=1.60, spread=60.0)
+TREE_RIM = dict(kelvin=3000.0, energy=330.0, location=(4.61, 3.61, 2.53),
+                target=(3.95, 2.70, 1.20), radius=0.12, cone=50.0, blend=0.85)   # right half of the crown
 MATERIALS = {
     "site_black": dict(base=(0.02, 0.02, 0.022), roughness=0.55),
     "site_bulb": dict(base=(0.9, 0.85, 0.75), roughness=0.2, kelvin=SITE["kelvin"],
@@ -197,13 +220,18 @@ def continuity(spec=None):
 
 def make_light(name, stages, kind, kelvin, energy, location, group, role, motivation,
                direction=None, target=None, x_hint=(1.0, 0.0, 0.0), size=None, spread=180.0,
-               radius=None, cone=None, blend=None, glossy=True, shadow=True, transmission=False):
-    """One light description. Angles in degrees; stored in radians like Blender."""
+               radius=None, cone=None, blend=None, glossy=True, shadow=True, transmission=False,
+               rgb=None):
+    """One light description. Angles in degrees; stored in radians like Blender.
+
+    ``rgb`` overrides the Planckian colour (the evening sky is off the locus);
+    ``kelvin`` then records its correlated colour temperature.
+    """
     if target is not None:
         direction = _norm(tuple(t - s for s, t in zip(location, target)))
     direction = _norm(direction or (0.0, 0.0, -1.0))
     item = dict(name=name, stages=tuple(stages), type=kind, kelvin=float(kelvin),
-                color=kelvin_rgb(kelvin), energy=float(energy), location=tuple(location),
+                color=tuple(rgb) if rgb else kelvin_rgb(kelvin), energy=float(energy), location=tuple(location),
                 direction=direction, x_hint=tuple(x_hint), quaternion=quaternion(direction, x_hint),
                 group=group, role=role, motivation=motivation, visible_glossy=glossy, use_shadow=shadow,
                 visible_transmission=transmission)
@@ -226,12 +254,17 @@ def light_configs(spec=None):
 
     d = heading(FILL["yaw"], FILL["pitch"])
     half = 0.5 * FILL["height"] * math.cos(math.radians(FILL["pitch"]))
+    for stages, energy in ((BARE_STAGES, FILL["energy"]), (WARM_STAGES, FILL["warm_energy"])):
+        lights.append(make_light(
+            "08_fill_terrace", stages, "AREA", FILL["kelvin"], energy,
+            (FILL["center"][0], FILL["center"][1], soffit - FILL_GAP - half), "08_fill",
+            "cold raking fill", "blue-hour light from the left end of the terrace glazing",
+            direction=d, x_hint=horizontal(FILL["yaw"]), size=(FILL["width"], FILL["height"]),
+            spread=FILL["spread"], glossy=False))
     lights.append(make_light(
-        "08_fill_terrace", STATES, "AREA", FILL["kelvin"], FILL["energy"],
-        (FILL["center"][0], FILL["center"][1], soffit - FILL_GAP - half), "08_fill",
-        "one cold raking fill", "blue-hour light from the left end of the terrace glazing",
-        direction=d, x_hint=horizontal(FILL["yaw"]), size=(FILL["width"], FILL["height"]),
-        spread=FILL["spread"], glossy=False))
+        "08_fill_evening", WARM_STAGES, "AREA", EVENING["kelvin"], EVENING["energy"], EVENING["location"],
+        "08_fill", "cold soft fill from the facade", "the evening sky through the glazing, cooler than the room",
+        target=EVENING["target"], size=(EVENING["width"], EVENING["height"]), glossy=False, rgb=EVENING["rgb"]))
 
     for tag, (x, y, z) in zip("ab", SITE_PENDANTS):
         lights.append(make_light(
@@ -266,6 +299,13 @@ def light_configs(spec=None):
         size=(CONSOLE["x"][1] - CONSOLE["x"][0] - 2 * CONSOLE_GLOW["inset"], CONSOLE_GLOW["width"]),
         spread=CONSOLE_GLOW["spread"]))
 
+    lights.append(make_light(
+        "08_warm_return", WARM_STAGES, "AREA", WARM_RETURN["kelvin"], WARM_RETURN["energy"],
+        WARM_RETURN["location"], "08_warm", "warm return", "the room's own warm light returned from "
+        "the ceiling onto the floor and the seat", target=WARM_RETURN["target"],
+        size=(WARM_RETURN["width"], WARM_RETURN["height"]),
+        spread=WARM_RETURN["spread"], glossy=False))
+
     tx, ty = c["table"]["center_xy"]
     lights.append(make_light(
         "08_spot_table", ("home",), "SPOT", TABLE["kelvin"], TABLE["energy"],
@@ -275,20 +315,33 @@ def light_configs(spec=None):
 
     lights.append(make_light(
         "08_lamp_glow", ("home",), "POINT", LAMP["kelvin"], LAMP["energy"], LAMP_GLOW, "08_warm",
-        "glow of the floor lamp", "bulb inside the milky diffuser of 06; shadows off so the "
+        "glow of the floor lamp", "dim bulb inside the milky diffuser of 06; shadows off so the "
         "diffuser does not trap it, seen only through the diffuser", radius=LAMP["radius"],
-        shadow=False, transmission=True))
+        shadow=False, transmission=True, glossy=False))
 
     lights.append(make_light(
         "08_relief_side", ("home",), "AREA", RELIEF_SIDE["kelvin"], RELIEF_SIDE["energy"],
         RELIEF_SIDE["location"], "08_warm", "soft side light on the relief",
-        "spill of the floor lamp raking along the wall", direction=heading(RELIEF_SIDE["yaw"]),
+        "concealed wash from the right end of the far wall, raking along the relief",
+        direction=heading(RELIEF_SIDE["yaw"]),
         x_hint=horizontal(RELIEF_SIDE["yaw"]), size=(RELIEF_SIDE["width"], RELIEF_SIDE["height"]),
         spread=RELIEF_SIDE["spread"], glossy=False))
 
     lights.append(make_light(
+        "08_fabric_soft", ("home",), "AREA", FABRIC["kelvin"], FABRIC["energy"], FABRIC["location"],
+        "08_warm", "soft light on the sofa fabric", "warm light of the room falling on the seat",
+        target=FABRIC["target"], size=(FABRIC["width"], FABRIC["height"]), spread=FABRIC["spread"],
+        glossy=False))
+
+    lights.append(make_light(
+        "08_tree_key", ("home",), "SPOT", TREE_KEY["kelvin"], TREE_KEY["energy"], TREE_KEY["location"],
+        "08_warm", "light on the front of the crown", "ceiling spot toward the tree; its reflection is "
+        "the one bright point on the gold ball", target=TREE_KEY["target"], radius=TREE_KEY["radius"],
+        cone=TREE_KEY["cone"], blend=TREE_KEY["blend"]))
+
+    lights.append(make_light(
         "08_tree_rim", ("home",), "SPOT", TREE_RIM["kelvin"], TREE_RIM["energy"],
-        TREE_RIM["location"], "08_warm", "light rim on the branches",
+        TREE_RIM["location"], "08_warm", "back light on the branches",
         "light from the curtain side separating branches from the wall", target=TREE_RIM["target"],
         radius=TREE_RIM["radius"], cone=TREE_RIM["cone"], blend=TREE_RIM["blend"], glossy=False))
     return lights

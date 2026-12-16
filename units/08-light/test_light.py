@@ -244,23 +244,33 @@ class PlanTests(unittest.TestCase):
     def test_stage_policy(self):
         by = {s: {i["name"]: i for i in light.plan(s, SPEC)} for s in STATES}
         fill = by["shell"]["08_fill_terrace"]
+        # Round 3 (review): the raking fill on the stone runs at 69 W in finish and home,
+        # where the evening fill joins it; same lamp, place and colour in every stage.
         for stage in STATES:
-            self.assertEqual(by[stage]["08_fill_terrace"], fill, "one cold fill, identical in every stage")
+            same = dict(by[stage]["08_fill_terrace"], energy=fill["energy"], stages=fill["stages"])
+            self.assertEqual(same, fill, "one cold raking fill in every stage")
+            want = light.FILL["energy"] if stage in light.BARE_STAGES else light.FILL["warm_energy"]
+            self.assertEqual(by[stage]["08_fill_terrace"]["energy"], want)
+        self.assertEqual((light.FILL["energy"], light.FILL["warm_energy"]), (125.0, 69.0))
         self.assertEqual(fill["kelvin"], light.FILL["kelvin"])
         self.assertGreaterEqual(fill["kelvin"], 6500)
         for stage in ("shell", "drawing"):
             self.assertEqual(sorted(by[stage]), ["08_fill_terrace", "08_site_pendant_a", "08_site_pendant_b"])
         self.assertEqual(light.fixtures("shell", SPEC), light.fixtures("drawing", SPEC))
-        self.assertEqual(sorted(by["finish"]), ["08_console_glow", "08_cove_niche", "08_fill_terrace",
-                                                "08_spot_veneer"])
+        self.assertEqual(sorted(by["finish"]), ["08_console_glow", "08_cove_niche", "08_fill_evening",
+                                                "08_fill_terrace", "08_spot_veneer", "08_warm_return"])
         self.assertEqual(sorted(set(by["home"]) - set(by["finish"])),
-                         ["08_lamp_glow", "08_relief_side", "08_spot_table", "08_tree_rim"])
-        for name in ("08_cove_niche", "08_spot_veneer", "08_console_glow"):
+                         ["08_fabric_soft", "08_lamp_glow", "08_relief_side", "08_spot_table", "08_tree_key",
+                          "08_tree_rim"])
+        for name in ("08_cove_niche", "08_spot_veneer", "08_console_glow", "08_fill_evening", "08_warm_return"):
             self.assertEqual(by["finish"][name], by["home"][name])
+        evening = by["home"]["08_fill_evening"]
+        self.assertEqual(evening["color"], light.EVENING["rgb"])
+        self.assertGreater(evening["kelvin"], 10000, "the evening outside stays colder than the room")
         lo, hi = light.WARM_KELVIN
         for stage in STATES:
             for item in by[stage].values():
-                if item["name"] != "08_fill_terrace":
+                if item["name"] not in ("08_fill_terrace", "08_fill_evening"):
                     self.assertTrue(lo <= item["kelvin"] <= hi, item["name"])
 
     def test_review_start_probe(self):
@@ -284,10 +294,14 @@ class PlanTests(unittest.TestCase):
         self.assertAlmostEqual(spot["location"][2], 2.70 - light.CLEARANCE - spot["radius"])
 
     def test_lamps_stay_under_the_soffit_and_out_of_geometry(self):
-        for row in check.path_report("r2"):
-            self.assertTrue(row["under_soffit"], row)
-            self.assertEqual(row["inside"], 0.0, row)
-            self.assertEqual(row["blocked"], 0.0, row)
+        for plan in ("r2", check.CURRENT):
+            for row in check.path_report(plan):
+                self.assertTrue(row["under_soffit"], row)
+                self.assertEqual(row["inside"], 0.0, row)
+                self.assertEqual(row["blocked"], 0.0, row)
+                if row["name"] in ("08_tree_key", "08_tree_rim", "08_fill_evening", "08_warm_return",
+                                   "08_fabric_soft"):
+                    self.assertGreater(row["pairs"], 0, row["name"])
         for stage in light.BARE_STAGES:
             for part in light.fixtures(stage, SPEC):
                 self.assertLess(max(v[2] for v in part["vertices"]), SOFFIT, part["name"])
@@ -302,7 +316,7 @@ class PlanTests(unittest.TestCase):
         self.assertGreater(fill["top"], SOFFIT)
 
     def test_console_and_lamp_hold_no_hidden_occlusion(self):
-        rows = {(r["stage"], r["name"]): r for r in check.path_report("r2")}
+        rows = {(r["stage"], r["name"]): r for r in check.path_report(check.CURRENT)}
         for stage in light.WARM_STAGES:
             row = rows[(stage, "08_console_glow")]
             self.assertEqual((row["inside"], row["blocked"], row["shaded"]), (0.0, 0.0, 0.0))
@@ -328,7 +342,12 @@ class PlanTests(unittest.TestCase):
             if item["type"] == "POINT":
                 self.assertLess(check.glazing_share(item), 0.10)   # omnidirectional bulb in the diffuser
                 continue
-            self.assertGreaterEqual(item["direction"][1], 0.0, item["name"])
+            if item["name"] == "08_tree_rim":
+                # Round 3: the review's back light stands behind the tree, so its axis runs
+                # toward the facade; it must still land on the floor and spare the glazing.
+                self.assertEqual(check.first_boundary(item["location"], item["direction"]), "floor")
+            else:
+                self.assertGreaterEqual(item["direction"][1], 0.0, item["name"])
             self.assertNotEqual(check.first_boundary(item["location"], item["direction"]), "glazing")
             self.assertLess(check.glazing_share(item), 0.05, item["name"])
         for item in light.light_configs(SPEC):
@@ -487,11 +506,15 @@ class ExposureTests(unittest.TestCase):
 
 class HighlightTests(unittest.TestCase):
     def test_single_bright_point_on_the_ball(self):
+        # Round 3: the crown key makes the one point (also the response at 352); the lamp bulb
+        # drops to 12 W so the 06 diffuser does not clip, and the ball reflects that diffuser.
         points = [h["name"] for h in check.ball_highlights() if h["point"]]
-        self.assertEqual(points, ["08_lamp_glow"])
+        self.assertEqual(points, ["08_tree_key"])
         for h in check.ball_highlights():
-            if h["name"] == "08_lamp_glow":
+            if h["name"] == "08_tree_key":
                 self.assertTrue(h["frames"], "the highlight must face the camera in home frames")
+            if h["name"] == "08_lamp_glow":
+                self.assertFalse(h["glossy"])
 
     def test_glossy_planes_stay_soft(self):
         for h in check.plane_highlights():
@@ -524,6 +547,194 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(rows[(279, "table")]["stage"], "home")
         for f in (173, 250, 279):
             self.assertGreater(rows[(f, "wall")]["r2_grey"], rows[(f, "wall")]["r1_grey"], "veneer spot restored")
+            self.assertGreater(rows[(f, "wall")]["r3_grey"], rows[(f, "wall")]["r2_grey"])
+        for f in (250, 279):
+            for patch in ("seat", "table"):
+                self.assertGreater(rows[(f, patch)]["r3_grey"], 1.5 * rows[(f, patch)]["r2_grey"], (f, patch))
+
+
+# ---------------------------------------------------------------- round 3
+
+def write_png(path, rows):
+    """8-bit RGB PNG with the five row filters in turn (exercises the stdlib reader)."""
+    import struct
+    import zlib
+
+    def paeth(a, b, c):
+        p = a + b - c
+        pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+        return a if pa <= pb and pa <= pc else b if pb <= pc else c
+
+    raw, prev = bytearray(), bytearray(len(rows[0]) * 3)
+    for y, row in enumerate(rows):
+        line = bytearray(c for px in row for c in px)
+        f = y % 5
+        out = bytearray()
+        for i, v in enumerate(line):
+            a = line[i - 3] if i >= 3 else 0
+            b = prev[i]
+            c = prev[i - 3] if i >= 3 else 0
+            pred = (0, a, b, (a + b) // 2, paeth(a, b, c))[f]
+            out.append((v - pred) & 255)
+        raw += bytes([f]) + out
+        prev = line
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+    header = struct.pack(">IIBBBBB", len(rows[0]), len(rows), 8, 2, 0, 0, 0)
+    Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(raw)))
+                           + chunk(b"IEND", b""))
+
+
+class Round3Tests(unittest.TestCase):
+    """Calculated checks of the round-3 review (frame-279 regions, continuation, plafond)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.regions = {plan: check.region_proxies(plan, tree_step=8, ball_step=3) for plan in ("r2", "probe", "r3")}
+
+    def test_probe_lamps_are_built_in_without_more_exposure(self):
+        by = {i["name"]: i for i in light.plan("home", SPEC)}
+        self.assertEqual(by["08_tree_key"]["location"], (2.08, 1.54, 2.57))
+        self.assertEqual(by["08_tree_rim"]["location"], (4.61, 3.61, 2.53))
+        evening = by["08_fill_evening"]
+        self.assertEqual((evening["location"], evening["size"], evening["energy"]),
+                         ((0.0, 0.37, 1.38), (8.72, 2.27), 228.0))
+        self.assertFalse(evening["visible_glossy"], "no softbox reflection")
+        # The probe's area lamps (core/proof.py lamp()) give 0.25 * P of on-axis intensity, a
+        # Blender spot P / (4 * pi): the spots carry about pi times the probe's watts.
+        for name, area_watts in (("08_tree_key", 83.0), ("08_tree_rim", 74.0)):
+            ratio = by[name]["energy"] / area_watts
+            self.assertTrue(math.pi * 0.95 <= ratio <= math.pi * 1.5, (name, ratio))
+        self.assertEqual(check.EXPOSURE, -1.05)
+
+    def test_frame_279_regions_open_up_and_keep_a_dark_side(self):
+        r2, probe, r3 = (self.regions[k] for k in ("r2", "probe", "r3"))
+        for key in ("tree_median", "sofa_median", "ball_median"):
+            self.assertGreater(r3[key], 3.0 * r2[key], key)                       # more than 1.6 EV up
+            self.assertLess(abs(math.log2(r3[key] / probe[key])), 0.5, key)       # close to the probe
+        self.assertLessEqual(r3["tree_median"], probe["tree_median"], "the crown stays a little darker")
+        self.assertGreaterEqual(r3["tree_deep"], probe["tree_deep"])
+        self.assertLess(r3["tree_deep"], 0.5 * r2["tree_deep"])
+        self.assertGreater(r2["tree_deep"], 0.6, "the model reproduces the dark round-2 crown")
+
+    def test_two_soft_light_combinations(self):
+        v = check.soft_light_variants(tree_step=8)
+        s1, s2, both = (v[k] for k in ("S1 evening front + raking 69 W", "S2 raking 69 W + warm return",
+                                       "S1+S2 (chosen)"))
+        self.assertGreater(s1["ball_median"], 3 * s2["ball_median"], "only the evening light opens the ball")
+        self.assertGreater(both["sofa_median"], max(s1["sofa_median"], s2["sofa_median"]))
+        self.assertLess(both["tree_deep"], s2["tree_deep"])
+        self.assertGreater(both["warm_finish"], 0.5)
+        self.assertGreater(both["warm_home"], 0.5)
+        self.assertGreater(both["stone_rake"], 0.5, "raking light still leads on the stone")
+
+    def test_frames_keep_shadows_without_clipping_or_hidden_lamps(self):
+        for row in check.frame_audit(plan=check.CURRENT, stride=4):
+            self.assertGreater(row["n"], 20, row["frame"])
+            self.assertEqual(row["clipped"], 0.0, row["frame"])
+            self.assertLess(row["brightest"], check.LIMIT_DESIGN)
+            self.assertEqual(row["facing_lens"], [], row["frame"])
+            self.assertEqual(row["paths_cut"], {}, row["frame"])
+            if row["frame"] > check.CLOSEUP["hold"]:
+                self.assertEqual(row["stages"], ["home"])
+
+    def test_continuation_reflection_shows_the_city_and_one_point(self):
+        audit = {r["frame"]: r for r in check.closeup_audit(frames=(342, 352, 432))}
+        for f, row in audit.items():
+            self.assertEqual(row["lamps"], {}, f"no lamp panel in the ball at {f}")
+            self.assertGreater(row["window"], 0.05, "the window (city) stays in the reflection")
+            self.assertLess(row["brightest"], check.AGX_WHITE_LOW)
+        hero = tuple(CONT["hero"]["center"])
+        for f in (342, 352, 432):
+            (name, u, v), = check.key_highlight(f)
+            self.assertEqual(name, "08_tree_key")
+            cx, cy = check.project_px(f, hero)
+            self.assertLess(math.hypot(u * check.WIDTH - cx, v * check.HEIGHT - cy), audit[f]["disc_px"])
+        size = check.highlight_size(432)
+        self.assertLess(size["08_tree_key"], 6.0, "one local highlight, not a panel")
+        (_, u, v), = check.key_highlight(432)
+        self.assertGreater(math.hypot((u - check.LOCAL_ACCENT[0]) * check.WIDTH,
+                                      (v - check.LOCAL_ACCENT[1]) * check.HEIGHT), 60.0)
+
+    def test_continuation_camera(self):
+        x, y, z, shift = check.contract.pose(288)
+        eye, forward, s, lens = check.closeup_fallback(288)
+        self.assertEqual((eye, forward, s, lens), ((x, y, z), (0.0, 1.0, 0.0), shift, 32.0))
+        eye, forward, s, lens = check.closeup_fallback(432)
+        for a, b in zip(eye, (3.465, 1.842, 1.36)):
+            self.assertAlmostEqual(a, b, places=9)
+        self.assertAlmostEqual(lens, 51.0)
+        self.assertAlmostEqual(s, 0.0)
+        u, v = check.project_px(432, tuple(CONT["hero"]["center"]))
+        self.assertAlmostEqual(u, check.WIDTH / 2, places=6)
+        self.assertAlmostEqual(v, check.HEIGHT / 2, places=6)
+        if check.EXTENSION is not None:
+            for f in (289, 320, 342, 343, 352, 400, 432):
+                eye, forward, s, lens, _ = check.EXTENSION.camera_at(f)
+                ref = check.closeup_fallback(f)
+                for a, b in zip(eye + forward, ref[0] + ref[1]):
+                    self.assertAlmostEqual(a, b, places=6)
+                self.assertAlmostEqual(lens, ref[3], places=6)
+                self.assertAlmostEqual(s, ref[2], places=6)
+
+    def test_plafond_and_relief(self):
+        self.assertLess(check.plafond_luminance(), 0.5 * check.AGX_WHITE_LOW, "the diffuser glows, unclipped")
+        self.assertGreater(check.plafond_luminance(), 0.5)
+        self.assertGreater(check.plafond_luminance(plan="r2"), check.AGX_WHITE_LOW, "round 2 clipped it")
+        self.assertLess(check.relief_hotspot(), 0.8 * check.relief_hotspot("r2"))
+
+    def test_png_score_matches_known_regions(self):
+        import tempfile
+        w, h = check.WIDTH, check.HEIGHT
+        rows = [[(40, 40, 40)] * w for _ in range(h)]
+        x0, x1, y0, y1 = check.REGIONS_279["tree"]
+        for y in range(y0, y1 + 1):
+            for x in range(x0, x1 + 1):
+                rows[y][x] = (5, 5, 5) if (x + y) % 4 else (90, 90, 90)          # 75 % below 12
+        cx, cy, r = check.REGIONS_279["ball"]
+        for y in range(cy - r, cy + r + 1):
+            for x in range(cx - r, cx + r + 1):
+                if (x - cx) ** 2 + (y - cy) ** 2 <= r * r:
+                    rows[y][x] = (200, 150, 60)
+        x0, x1, y0, y1 = check.REGIONS_279["sofa"]
+        for y in range(y0, y1 + 1):
+            for x in range(x0, x1 + 1):
+                rows[y][x] = (127, 127, 127)
+        rows[0][0] = (255, 255, 255)
+        x0, x1, y0, y1 = check.REGIONS_279["tree"]
+        tree = [check.grey(rows[y][x]) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)]
+        expected = sum(g < 12 for g in tree) / len(tree)
+        self.assertTrue(0.7 < expected < 0.75, "the ball overlaps the tree region, as in the review")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "0279.png"
+            write_png(path, rows)
+            width, height, back = check.read_png(path)
+            self.assertEqual((width, height), (w, h))
+            self.assertEqual(back[cy][cx], (200, 150, 60))
+            score = check.score_frame(path)
+            self.assertAlmostEqual(score["tree_below_12"], expected, places=12)
+            self.assertEqual(score["ball_median"], check.grey((200, 150, 60)))
+            self.assertEqual(score["sofa_median"], 127)
+            self.assertEqual(score["ball_clipped"], 0.0)
+            self.assertAlmostEqual(score["frame_clipped"], 1 / (w * h))
+            done = subprocess.run([sys.executable, str(UNIT / "lightcheck.py"), "--score", str(path)],
+                                  capture_output=True, text=True, cwd=ROOT)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("tree_below_12", done.stdout)
+            small = Path(tmp) / "small.png"
+            write_png(small, [[(0, 0, 0)] * 4 for _ in range(3)])
+            with self.assertRaises(ValueError):
+                check.score_frame(small)
+        self.assertEqual(check.grey((255, 255, 255)), 255)
+        self.assertEqual(sorted(check.frame_regions(432)), ["ball"])
+
+    def test_render_commands_fix_seed_and_size(self):
+        cmds = check.render_commands()
+        self.assertTrue(any("--units 5 6 7 8 9" in c and "--width 960" in c and "--closeup" not in c for c in cmds))
+        self.assertTrue(any("--closeup --frames 342 352 432" in c for c in cmds))
+        self.assertTrue(all("seed = 1729" in c for c in cmds if c.startswith("blender") and ".blend " in c))
+        self.assertEqual(SPEC.get("seed"), 1729)
 
 
 # ---------------------------------------------------------------- Blender interface

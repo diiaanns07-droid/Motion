@@ -514,7 +514,69 @@ def legacy_plan(stage, spec=None):
     return [i for i in items if stage in i["stages"]]
 
 
-PLANS = {"r1": legacy_plan, "r2": light.plan}
+def round2_plan(stage, spec=None):
+    """Round-2 plan (commit 2b4b3ac): the darker home the round-3 review measured."""
+    if stage not in STATES:
+        raise ValueError(stage)
+    keep = ("08_site_pendant_a", "08_site_pendant_b", "08_cove_niche", "08_spot_veneer",
+            "08_console_glow", "08_spot_table")
+    items = [i for i in light.light_configs(SPEC) if i["name"] in keep]
+    d = light.heading(30.0, 6.0)
+    items.append(light.make_light(
+        "08_fill_terrace", STATES, "AREA", 12000, 125, (-5.40, 3.25, SOFFIT - 0.10 - 1.15 * math.cos(math.radians(6.0))),
+        "08_fill", "raking fill", "round 2", direction=d, x_hint=light.horizontal(30.0), size=(2.2, 2.3),
+        spread=60.0, glossy=False))
+    items.append(light.make_light(
+        "08_lamp_glow", ("home",), "POINT", 2400, 55, light.LAMP_GLOW, "08_warm", "lamp", "round 2",
+        radius=0.04, shadow=False, transmission=True))
+    items.append(light.make_light(
+        "08_relief_side", ("home",), "AREA", 2700, 40, (3.00, 5.12, 1.72), "08_warm", "relief", "round 2",
+        direction=light.heading(165.0), x_hint=light.horizontal(165.0), size=(0.30, 1.20), spread=80.0,
+        glossy=False))
+    items.append(light.make_light(
+        "08_tree_rim", ("home",), "SPOT", 3000, 120, (5.30, 3.00, 1.90), "08_warm", "rim", "round 2",
+        target=(3.90, 3.05, 1.25), radius=0.06, cone=70.0, blend=0.9, glossy=False))
+    return [i for i in items if stage in i["stages"]]
+
+
+PROBE_WARM = (1.0, 0.52, 0.215)        # WARM colour of core/proof.py
+
+
+def _harness_area(name, stages, loc, at, power, rgb, width, height=None, glossy=True):
+    """An area lamp as core/proof.py lamp() makes it; a disk becomes an equal-area square."""
+    if height is None:
+        width = height = width * math.sqrt(math.pi) / 2
+    return light.make_light(name, stages, "AREA", 2700.0, power, loc, "probe", "temporary lamp",
+                            "review probe", target=at, size=(width, height), glossy=glossy, rgb=rgb)
+
+
+def probe_plan(stage, spec=None):
+    """Reconstruction of the round-3 review probe: round 2 plus its temporary lamps, made
+    the way the harness lamp() makes lights (area, spread 180 degrees). Powers, the
+    evening rectangle and the key and rim positions are from the brief; the disk sizes
+    follow the pilot tree lamps and the fabric light the pilot reading light; the raking
+    and warm-return geometry is an assumption. Independent of the current plan."""
+    items = round2_plan(stage, spec)
+    if stage in light.WARM_STAGES:
+        items.append(_harness_area("probe_evening", light.WARM_STAGES, (0.0, 0.37, 1.38), (0.0, 4.04, 0.83), 228.0,
+                                   (0.49, 0.69, 1.0), 8.72, 2.27, glossy=False))
+        rake = dict(next(i for i in round2_plan(stage, spec) if i["name"] == "08_fill_terrace"))
+        rake.update(name="probe_stone_rake", energy=69.0)
+        items.append(rake)
+        items.append(_harness_area("probe_warm_return", light.WARM_STAGES, (0.0, 1.30, 2.30), (0.0, 3.60, 0.60),
+                                   63.0, PROBE_WARM, 4.0, 1.0))
+    if stage == "home":
+        items.append(_harness_area("probe_fabric", ("home",), (0.93, 1.45, 2.2), (0.81, 3.42, 0.25), 61.0,
+                                   PROBE_WARM, 1.65))
+        items.append(_harness_area("probe_tree_key", ("home",), (2.08, 1.54, 2.57), (3.65, 2.76, 1.2), 83.0,
+                                   PROBE_WARM, 0.75))
+        items.append(_harness_area("probe_tree_rim", ("home",), (4.61, 3.61, 2.53), (3.65, 2.76, 1.2), 74.0,
+                                   PROBE_WARM, 0.55))
+    return items
+
+
+CURRENT = "r3"
+PLANS = {"r1": legacy_plan, "r2": round2_plan, "r3": light.plan, "probe": probe_plan}
 
 
 def bounce(stage, srcs, palette="harness", norm="kernel"):
@@ -541,7 +603,7 @@ def visible_samples(stage):
     return _VISIBLE[stage]
 
 
-def unit_table(stage, plan="r2", samples=None):
+def unit_table(stage, plan=CURRENT, samples=None):
     """(sources, rows of (group, point, unit irradiance per source))."""
     key = (stage, plan)
     if samples is None and key in _TABLES:
@@ -555,7 +617,7 @@ def unit_table(stage, plan="r2", samples=None):
     return srcs, rows
 
 
-def estimate(stage, plan="r2", norm="kernel", palette="harness", card=None, samples=None):
+def estimate(stage, plan=CURRENT, norm="kernel", palette="harness", card=None, samples=None):
     """Scene-linear RGB at exposure 0: [(group, surface, point, rgb)]."""
     key = (stage, plan, norm, palette, card)
     if samples is None and key in _ROWS:
@@ -593,7 +655,7 @@ def max_channel(stage, exposure=EXPOSURE, **kwargs):
     return max(max(r[3]) for r in estimate(stage, **kwargs)) * 2.0 ** exposure
 
 
-def warm_share(stage, group="far wall", plan="r2"):
+def warm_share(stage, group="far wall", plan=CURRENT):
     """Share of direct luminous irradiance from sources at or below 3000 K."""
     srcs, table = unit_table(stage, plan)
     scale = [s.radiance() if isinstance(s, Area) else 1.0 for s in srcs]
@@ -608,7 +670,7 @@ def warm_share(stage, group="far wall", plan="r2"):
     return warm / total if total else 0.0
 
 
-def probe(stage, point, normal, plan="r2", palette="harness", card=None):
+def probe(stage, point, normal, plan=CURRENT, palette="harness", card=None):
     """Luminance after exposure at one point of a surface."""
     rgb = estimate(stage, plan, palette=palette, card=card, samples=[("probe", point, normal)])[0][3]
     return light.luminance(rgb) * 2.0 ** EXPOSURE
@@ -701,14 +763,30 @@ def targets(item, stage):
     if name == "08_relief_side":
         r = light.RELIEF
         return [(x, y1 - 0.06, z) for x in (r["x"][0] + 0.1, 1.3, r["x"][1] - 0.1) for z in (1.1, 1.7, 2.3)]
-    if name == "08_tree_rim":
+    if name in ("08_tree_rim", "08_tree_key"):
         (cx, cy, _), h, rad = c["tree"]["center"], c["tree"]["height"], c["tree"]["radius"]
-        return [(cx + rad * (1 - z / h) * math.cos(a), cy + rad * (1 - z / h) * math.sin(a), z)
-                for z in (0.6, 1.2, 1.8) for a in (0.0, 0.6)]
+        lx, ly, _ = item["location"]
+        facing = math.atan2(ly - cy, lx - cx)                 # side of the crown that faces the lamp
+        return [(cx + rad * (1 - z / h) * math.cos(facing + a), cy + rad * (1 - z / h) * math.sin(facing + a), z)
+                for z in (0.6, 1.2, 1.8) for a in (-0.5, 0.0, 0.5)] + \
+               ([tuple(c["hero"]["center"])] if name == "08_tree_key" else [])
+    if name == "08_fill_evening":
+        s, t = c["sofa"], c["tree"]
+        return [(x, y, 0.0) for x in (-4.0, -1.5, 1.0, 3.0) for y in (1.0, 2.5)] + \
+               [(x, s["y"][0] + 0.3, s["seat_z"]) for x in (0.0, 1.0, 2.0)] + \
+               [(t["center"][0] - 0.3, t["center"][1] - 0.4, z) for z in (0.8, 1.4)] + \
+               [(x, c["island"]["y"][0], 0.6) for x in (-3.0, -1.5)]
+    if name in ("08_warm_return", "08_fabric_soft"):
+        s = c["sofa"]
+        tx, ty = c["table"]["center_xy"]
+        seat = [(x, y, s["seat_z"]) for x in (s["x"][0] + 0.3, 0.9, s["x"][1] - 0.3) for y in (3.3, 3.8)]
+        back = [(x, s["y"][1] - 0.30, s["seat_z"] + 0.2) for x in (0.0, 0.9, 1.8)]
+        return seat + back + ([(tx + dx, ty, c["table"]["top_z"]) for dx in (-0.3, 0.3)]
+                              if name == "08_warm_return" else [])
     return []
 
 
-def path_report(plan="r2"):
+def path_report(plan=CURRENT):
     """Per stage and lamp: emitter samples inside geometry, top clearance and blocked share."""
     out = []
     for stage in STATES:
@@ -808,7 +886,7 @@ GLOSSY = {  # surface: (stages, plane axis, plane coordinate, bounds, GGX roughn
 }
 
 
-def plane_highlights(plan="r2"):
+def plane_highlights(plan=CURRENT):
     """Peak specular luminance after exposure that each lamp throws to the lens via a
     glossy plane (GGX peak estimate, capped by the mirror limit)."""
     out = []
@@ -889,7 +967,7 @@ def frame_comparison():
             row = dict(frame=f, patch=name, stage=stage)
             if stage:
                 present = stage == "home" or name == "wall"
-                for plan in ("r1", "r2"):
+                for plan in ("r1", "r2", "r3"):
                     row[plan + "_grey"] = probe(stage, p, n, plan, card=GREY_CARD)
                     if present:
                         key = surface if stage in light.WARM_STAGES else "far wall"
@@ -935,7 +1013,7 @@ def fill_variants(stage="shell", palette="harness", rib=0.09):
     return out
 
 
-def contributions(stage, point, normal, card, plan="r2", palette="harness"):
+def contributions(stage, point, normal, card, plan=CURRENT, palette="harness"):
     """Luminance after exposure at one point, split by lamp (direct) plus bounce."""
     srcs = [source(item) for item in PLANS[plan](stage, SPEC)]
     occ = boxes(stage)
@@ -974,26 +1052,751 @@ def spot_variants():
     return out
 
 
+# ---------------------------------------------------------------- round 3: camera 1-432
+
+CLOSEUP = dict(start=(3.98, -1.86, 1.43), end=(3.465, 1.842, 1.36), arc=(-0.30, 0.09), lens_end=51.0,
+               hold=288, last=432)                      # brief fallback when core/extension.py is absent
+REGIONS_279 = dict(tree=(560, 657, 238, 429), ball=(554, 289, 14), sofa=(101, 352, 396, 467))
+DEEP = 0.005          # scene-linear luminance after exposure treated as a deep shadow (proxy of grey < 12)
+WIDTH, HEIGHT = 960, 540
+DUSK = (0.12 * 0.31, 0.24 * 0.31, 0.49 * 0.31)       # proof world "Dusk": colour x strength
+LOCAL_ACCENT = (0.47, 0.47)                          # area kept free in the 432 reflection
+
+
+def _extension():
+    path = ROOT / "core" / "extension.py"
+    if not path.exists():
+        return None
+    sys.path.insert(0, str(ROOT / "core"))
+    try:
+        return _load("extension_08", path)
+    except (ImportError, KeyError):
+        return None
+    finally:
+        sys.path.remove(str(ROOT / "core"))
+
+
+EXTENSION = _extension()
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def closeup_fallback(frame):
+    """Camera of the continuation from the round-3 brief: eye, forward, shift, lens."""
+    c, hero = CLOSEUP, tuple(CONT["hero"]["center"])
+    x, y, z, shift0 = contract.pose(c["hold"])
+    start = (x, y, z)
+    t = (frame - c["hold"]) / (c["last"] - c["hold"])
+    u = t ** 3 * (10 - 15 * t + 6 * t * t)
+    d0, d1 = math.dist(start, hero), math.dist(c["end"], hero)
+    p = (d0 - d0 * (d1 / d0) ** u) / (d0 - d1)
+    bend = math.sin(math.pi * p) ** 2
+    base = tuple(a + (b - a) * p for a, b in zip(start, c["end"]))
+    eye = (base[0] + c["arc"][0] * bend, base[1], base[2] + c["arc"][1] * bend)
+    k = 1 - (1 - u) ** 4
+    to_hero = norm(sub(hero, eye))
+    forward = norm(tuple((1 - k) * a + k * b for a, b in zip((0.0, 1.0, 0.0), to_hero)))
+    return eye, forward, shift0 * (1 - k), CAM["lens"] + (c["lens_end"] - CAM["lens"]) * u
+
+
+def camera_any(frame):
+    """(eye, forward, right, up, shift, lens) for frames 1-432 of the film."""
+    if frame <= CLOSEUP["hold"]:
+        x, y, z, shift = contract.pose(frame)
+        return (x, y, z), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), shift, CAM["lens"]
+    if EXTENSION is not None:
+        eye, forward, shift, lens, _ = EXTENSION.camera_at(frame)
+    else:
+        eye, forward, shift, lens = closeup_fallback(frame)
+    right = norm(_cross(forward, (0.0, 0.0, 1.0)))
+    return eye, forward, right, _cross(right, forward), shift, lens
+
+
+def project_px(frame, p):
+    """Pixel position (960x540, from the top left) of a world point, or None behind the lens."""
+    eye, forward, right, up, shift, lens = camera_any(frame)
+    d = sub(p, eye)
+    depth = dot(forward, d)
+    if depth <= 1e-6:
+        return None
+    scale = lens / (CAM["sensor"] * depth)
+    return ((0.5 - shift + dot(right, d) * scale) * WIDTH, (0.5 - dot(up, d) * scale * 16 / 9) * HEIGHT)
+
+
+def pixel_ray(frame, px, py):
+    """Unit view ray through the centre of a pixel."""
+    eye, forward, right, up, shift, lens = camera_any(frame)
+    u, v = (px + 0.5) / WIDTH, (py + 0.5) / HEIGHT
+    s = CAM["sensor"] / lens
+    return eye, norm(tuple(f + s * ((u - 0.5 + shift) * r + (0.5 - v) * w * 9 / 16)
+                           for f, r, w in zip(forward, right, up)))
+
+
+def sphere_hit(origin, d, centre, radius):
+    off = sub(origin, centre)
+    b = dot(d, off)
+    disc = b * b - dot(off, off) + radius * radius
+    if disc < 0:
+        return None
+    t = -b - math.sqrt(disc)
+    return t if t > 1e-9 else None
+
+
+def _cone_hit(origin, d):
+    """First hit of a ray with the solid cone standing for the crown (home)."""
+    tr = CONT["tree"]
+    (cx, cy, _), h, r = tr["center"], tr["height"], tr["radius"]
+    best = None
+    for i in range(1, 400):
+        t = i * 0.02
+        p = tuple(origin[k] + t * d[k] for k in range(3))
+        if 0.25 < p[2] < h and math.hypot(p[0] - cx, p[1] - cy) < r * (1 - p[2] / h):
+            best = t
+            break
+    if best is None:
+        return None
+    p = tuple(origin[k] + best * d[k] for k in range(3))
+    a = math.atan2(p[1] - cy, p[0] - cx)
+    return best, p, norm((math.cos(a), math.sin(a), r / h))
+
+
+def trace_room(stage, origin, d):
+    """(kind, point, normal, surface) of the first surface a ray meets in the room model."""
+    (x0, x1), (y0, y1) = ROOM["x"], ROOM["y"]
+    hits = []
+    for axis, plane, n, kind in ((0, x0, (1, 0, 0), "side wall"), (0, x1, (-1, 0, 0), "side wall"),
+                                 (1, y1, (0, -1, 0), "far wall"), (2, 0.0, (0, 0, 1), "floor"),
+                                 (1, y0, (0, 1, 0), "glazing")):
+        if abs(d[axis]) > 1e-12:
+            t = (plane - origin[axis]) / d[axis]
+            if t > 1e-6:
+                hits.append((t, kind, n))
+    if d[2] > 1e-12:
+        t = (SOFFIT - origin[2]) / d[2]
+        p = tuple(origin[k] + t * d[k] for k in range(3))
+        if p[1] < COVE_Y:
+            hits.append((t, "ceiling", (0, 0, -1)))
+        else:
+            hits.append(((ROOM_TOP - origin[2]) / d[2], "ceiling", (0, 0, -1)))
+    for name, lo, hi in boxes(stage)[1:]:
+        t0, t1, n0 = 0.0, 1e9, None
+        for k in range(3):
+            if abs(d[k]) < 1e-12:
+                if not lo[k] < origin[k] < hi[k]:
+                    t0 = 2e9
+                continue
+            a, b = (lo[k] - origin[k]) / d[k], (hi[k] - origin[k]) / d[k]
+            n = tuple((-1.0 if d[k] > 0 else 1.0) if i == k else 0.0 for i in range(3))
+            if a > b:
+                a, b = b, a
+            if a > t0:
+                t0, n0 = a, n
+            t1 = min(t1, b)
+        if n0 and t0 < t1 and t0 > 1e-6:
+            hits.append((t0, name, n0))
+    if stage == "home":
+        cone = _cone_hit(origin, d)
+        if cone:
+            hits.append((cone[0], "tree", cone[2]))
+    t, kind, n = min(hits)
+    p = tuple(origin[k] + t * d[k] for k in range(3))
+    if kind == "glazing":
+        edges = SPEC["panes"]["edges"]
+        if edges[0] <= p[0] <= edges[-1] and 0.0 < p[2] < SOFFIT:
+            return "window", p, n, None
+        kind = "side wall"
+    surface = {"sofa seat": "seat", "sofa back": "seat", "table top": "table", "console": "console",
+               "island": "island", "tree": "tree"}.get(kind, kind)
+    return kind, p, n, surface
+
+
+_SEEN = {}
+
+
+def seen_luminance(stage, kind, p, n, surface, plan=CURRENT, palette="harness"):
+    """Luminance after exposure of what a reflected ray meets (cached on an 8 cm grid)."""
+    if kind == "window":
+        return light.luminance(DUSK) * 2.0 ** EXPOSURE
+    key = (stage, plan, palette, kind, tuple(round(c / 0.08) for c in p))
+    if key not in _SEEN:
+        if surface == "far wall" and stage in light.WARM_STAGES and p[0] >= CONT["stone_x"][1]:
+            surface = "veneer"
+        albedo = ALBEDO[palette][stage].get(surface, ALBEDO[palette][stage]["side wall"])
+        _SEEN[key] = probe(stage, p, n, plan, palette, card=albedo)
+    return _SEEN[key]
+
+
+def mirror_sources(stage, origin, d, plan=CURRENT):
+    """Lamps a reflected ray meets directly (only those visible to glossy rays)."""
+    out = []
+    for item in PLANS[plan](stage, SPEC):
+        if not item["visible_glossy"]:
+            continue
+        src = source(item)
+        if isinstance(src, Bulb):
+            t = sphere_hit(origin, d, src.c, src.r)
+            if t is not None and src.emits_to(origin):
+                out.append((t, item["name"], src.radiance() * src.mask(dot(norm(sub(origin, src.c)), src.axis))))
+        else:
+            denom = dot(d, src.n)
+            if abs(denom) < 1e-9:
+                continue
+            t = dot(sub(src.c, origin), src.n) / denom
+            if t <= 0:
+                continue
+            p = tuple(origin[k] + t * d[k] for k in range(3))
+            rel = sub(p, src.c)
+            if abs(dot(rel, src.ex)) <= src.sx / 2 and abs(dot(rel, src.ey)) <= src.sy / 2 and denom < 0:
+                out.append((t, item["name"], src.radiance()))
+    return out
+
+
+def ball_view(frame, plan=CURRENT, palette="harness", step=1, radius_px=None):
+    """Mirror-ball pixels of one frame: [(px, py, luminance, what, lamp)] after exposure."""
+    hero = tuple(CONT["hero"]["center"])
+    r = CONT["hero"]["radius"]
+    centre = project_px(frame, hero)
+    edge = project_px(frame, tuple(hero[i] + (r if i == 2 else 0.0) for i in range(3)))
+    disc = abs(centre[1] - edge[1])
+    reach = radius_px if radius_px is not None else disc
+    gold = light.luminance(GOLD_F0)
+    out = []
+    for py in range(int(centre[1] - reach), int(centre[1] + reach) + 1, step):
+        for px in range(int(centre[0] - reach), int(centre[0] + reach) + 1, step):
+            if (px - centre[0]) ** 2 + (py - centre[1]) ** 2 > reach * reach:
+                continue
+            eye, d = pixel_ray(frame, px, py)
+            t = sphere_hit(eye, d, hero, r)
+            if t is None:
+                continue
+            hit = tuple(eye[k] + t * d[k] for k in range(3))
+            n = norm(sub(hit, hero))
+            refl = norm(tuple(d[k] - 2 * dot(d, n) * n[k] for k in range(3)))
+            kind, p, sn, surface = trace_room("home", hit, refl)
+            lamps = [m for m in mirror_sources("home", hit, refl, plan) if m[0] < math.dist(hit, p)]
+            if lamps:
+                t_l, name, l_e = min(lamps)
+                out.append((px, py, gold * l_e * 2.0 ** EXPOSURE, "lamp", name))
+            else:
+                out.append((px, py, gold * seen_luminance("home", kind, p, sn, surface, plan, palette),
+                            kind, None))
+    return out
+
+
+CROWN_SIGMA = 3.0       # extinction of the needle cloud (1/m), chosen a priori, not fitted
+CROWN_LOW = 0.25        # lowest branches
+
+
+def _inside_crown(p):
+    tr = CONT["tree"]
+    (cx, cy, _), h, r = tr["center"], tr["height"], tr["radius"]
+    return CROWN_LOW < p[2] < h and math.hypot(p[0] - cx, p[1] - cy) < r * (1 - p[2] / h)
+
+
+def _crown_span(origin, d, step=0.01):
+    """First (entry, exit) distances of a ray inside the crown, by marching its bounding cylinder."""
+    tr = CONT["tree"]
+    (cx, cy, _), h, r = tr["center"], tr["height"], tr["radius"]
+    ox, oy = origin[0] - cx, origin[1] - cy
+    a = d[0] ** 2 + d[1] ** 2
+    if a < 1e-12:
+        return None
+    b = 2 * (ox * d[0] + oy * d[1])
+    c = ox * ox + oy * oy - r * r
+    disc = b * b - 4 * a * c
+    if disc <= 0:
+        return None
+    t0, t1 = max(0.0, (-b - math.sqrt(disc)) / (2 * a)), (-b + math.sqrt(disc)) / (2 * a)
+    entry = None
+    t = t0
+    while t <= t1:
+        inside = _inside_crown(tuple(origin[k] + t * d[k] for k in range(3)))
+        if inside and entry is None:
+            entry = t
+        elif not inside and entry is not None:
+            return entry, t
+        t += step
+    return (entry, t1) if entry is not None else None
+
+
+def _crown_path(p, target, step=0.02):
+    """Length of the segment p -> target that runs inside the crown."""
+    d = sub(target, p)
+    length = math.sqrt(dot(d, d))
+    d = tuple(c / length for c in d)
+    inside, t = 0.0, step / 2
+    while t < length:
+        if _inside_crown(tuple(p[k] + t * d[k] for k in range(3))):
+            inside += step
+        elif t > 2.0:
+            break
+        t += step
+    return inside
+
+
+def needle_luminance(p, plan=CURRENT, palette="harness", toward=None):
+    """Luminance after exposure of a needle at p inside the crown: every lamp attenuated by the
+    needle cloud on its way in, random needle orientation (mean cosine 0.5)."""
+    srcs = [source(item) for item in PLANS[plan]("home", SPEC)]
+    albedo = ALBEDO[palette]["home"]["tree"]
+    occ = boxes("home")[:1]
+    rgb = [0.0, 0.0, 0.0]
+    for s in srcs:
+        to = sub(s.c, p)
+        n = norm(to)
+        e = s.irradiance(p, n, occ)
+        if e <= 0:
+            continue
+        e *= 0.5 * math.exp(-CROWN_SIGMA * _crown_path(p, s.c))
+        for i in range(3):
+            rgb[i] += e * s.item["color"][i]
+    ind = bounce("home", srcs, palette)
+    depth = 0.0 if toward is None else _crown_path(p, toward)
+    rgb = [albedo[i] * (rgb[i] + ind[i] * math.exp(-CROWN_SIGMA * depth)) / math.pi for i in range(3)]
+    return light.luminance(rgb) * 2.0 ** EXPOSURE
+
+
+def crown_view(frame=279, plan=CURRENT, palette="harness", step=4, region=None):
+    """Pixels of the tree region: each ray meets a needle at a stratified exponential depth
+    or passes through a gap to the room behind (deterministic, no random seed needed)."""
+    x0, x1, y0, y1 = region or REGIONS_279["tree"]
+    hero = tuple(CONT["hero"]["center"])
+    golden = (math.sqrt(5) - 1) / 2
+    out, i = [], 0
+    for py in range(y0, y1 + 1, step):
+        for px in range(x0, x1 + 1, step):
+            i += 1
+            eye, d = pixel_ray(frame, px, py)
+            if sphere_hit(eye, d, hero, CONT["hero"]["radius"]) is not None:
+                continue                                      # the ball is measured on its own
+            span = _crown_span(eye, d)
+            q = (i * golden) % 1.0
+            depth = -math.log(1.0 - q) / CROWN_SIGMA
+            if span and depth < span[1] - span[0]:
+                p = tuple(eye[k] + (span[0] + depth) * d[k] for k in range(3))
+                out.append(needle_luminance(p, plan, palette, toward=eye))
+            else:
+                start = tuple(eye[k] + ((span[1] + 0.01) if span else 0.0) * d[k] for k in range(3))
+                kind, hit, n, surface = trace_room("home", start, d)
+                if kind == "tree":
+                    kind, hit, n, surface = "side wall", hit, n, "side wall"
+                out.append(seen_luminance("home", kind, hit, n, surface, plan, palette))
+    return out
+
+
+def region_proxies(plan=CURRENT, palette="harness", frame=279, tree_step=4, ball_step=2):
+    """Calculated stand-ins for the three review regions of frame 279 (not pixels)."""
+    occ_tree = crown_view(frame, plan, palette, step=tree_step)
+    s = CONT["sofa"]
+    sx0, sx1, sy0, sy1 = REGIONS_279["sofa"]
+    sofa = []
+    for i in range(25):
+        x = s["x"][0] + (s["x"][1] - s["x"][0]) * (i + 0.5) / 25
+        for j in range(6):
+            for p, n in (((x, s["y"][0] + 0.05 + j * 0.15, s["seat_z"]), (0.0, 0.0, 1.0)),
+                         ((x, s["y"][0], 0.05 + j * 0.06), (0.0, -1.0, 0.0)),
+                         ((x, s["y"][1] - 0.30, s["seat_z"] + 0.03 + j * 0.05), (0.0, -1.0, 0.0))):
+                pix = project_px(frame, p)
+                if pix and sx0 <= pix[0] <= sx1 and sy0 <= pix[1] <= sy1:
+                    sofa.append(probe("home", p, n, plan, palette, card=ALBEDO[palette]["home"]["seat"]))
+    bx, by, br = REGIONS_279["ball"]
+    ball = sorted(v[2] for v in ball_view(frame, plan, palette, step=ball_step, radius_px=br))
+    occ_tree.sort()
+    sofa.sort()
+    return dict(tree_deep=sum(v < DEEP for v in occ_tree) / len(occ_tree), tree_median=occ_tree[len(occ_tree) // 2],
+                tree_n=len(occ_tree), sofa_median=sofa[len(sofa) // 2], sofa_n=len(sofa),
+                ball_median=ball[len(ball) // 2], ball_n=len(ball))
+
+
+def closeup_audit(frames=(279, 288, 342, 352, 432), plan=CURRENT, step=None):
+    """What the gold ball shows: share of window, lamps seen and their size, after exposure."""
+    out = []
+    for f in frames:
+        hero = tuple(CONT["hero"]["center"])
+        centre = project_px(f, hero)
+        edge = project_px(f, tuple(hero[i] + (CONT["hero"]["radius"] if i == 2 else 0.0) for i in range(3)))
+        disc = abs(centre[1] - edge[1])
+        pix = ball_view(f, plan, step=step or max(1, int(disc / 6)))
+        lamps = {}
+        for px, py, lum, what, name in pix:
+            if what == "lamp":
+                lamps.setdefault(name, []).append((px, py, lum))
+        area = (step or max(1, int(disc / 6))) ** 2
+        out.append(dict(frame=f, disc_px=disc, centre=centre, samples=len(pix),
+                        window=sum(1 for p in pix if p[3] == "window") / len(pix),
+                        lamps={k: dict(px=len(v) * area, peak=max(x[2] for x in v),
+                                       at=(sum(x[0] for x in v) / len(v) / WIDTH, sum(x[1] for x in v) / len(v) / HEIGHT))
+                               for k, v in lamps.items()},
+                        brightest=max(p[2] for p in pix)))
+    return out
+
+
+def key_highlight(frame, plan=CURRENT):
+    """Analytic mirror highlight of every glossy-visible point lamp on the ball: (name, u, v)."""
+    hero = tuple(CONT["hero"]["center"])
+    r = CONT["hero"]["radius"]
+    eye = camera_any(frame)[0]
+    out = []
+    for item in PLANS[plan]("home", SPEC):
+        if not item["visible_glossy"] or item["type"] == "AREA":
+            continue
+        src = source(item)
+        if not src.emits_to(hero) or blocked(src.c, hero, boxes("home")[:1]):
+            continue
+        h = norm(tuple(a + b for a, b in zip(norm(sub(src.c, hero)), norm(sub(eye, hero)))))
+        pix = project_px(frame, tuple(hero[i] + r * h[i] for i in range(3)))
+        out.append((item["name"], pix[0] / WIDTH, pix[1] / HEIGHT))
+    return out
+
+
+AUDIT_FRAMES = (115, 173, 279, 342, 352, 432)
+
+
+def frame_audit(frames=AUDIT_FRAMES, plan=CURRENT, stride=1):
+    """Per frame: deep-shadow and clipped shares of the visible matte samples, lamps the
+    soffit hides from the lens, lamps facing the lens (before ray-visibility flags) and
+    light paths cut by the soffit or niche (path_report)."""
+    paths = {(r["stage"], r["name"]): r for r in path_report(plan)}
+    out = []
+    for f in frames:
+        if f <= CLOSEUP["hold"]:
+            spans = contract.spans(f)
+        else:
+            spans = {"home": (0.0, 1.0)}
+        rows, hidden, seen, cuts = [], {}, {}, {}
+        for stage, (a, b) in spans.items():
+            occ = boxes(stage)
+            eye = camera_any(f)[0]
+            for g, p, n in receivers(stage)[::stride]:
+                pix = project_px(f, p)
+                if not pix or not (a * WIDTH <= pix[0] < b * WIDTH and 0 <= pix[1] <= HEIGHT):
+                    continue
+                if dot(n, sub(eye, p)) <= 0 or blocked(eye, p, occ):
+                    continue
+                rows.append(probe(stage, p, n, plan, card=ALBEDO["harness"][stage][surface_of(stage, g, p)]))
+            for item in PLANS[plan](stage, SPEC):
+                src = source(item)
+                cover = item["name"] == "08_lamp_glow"             # inside the 06 diffuser
+                pts = [q for q in src.samples() if (lambda px: px and 0 <= px[0] <= WIDTH and 0 <= px[1] <= HEIGHT)(project_px(f, q))]
+                if pts:
+                    hidden[item["name"]] = all(blocked(eye, q, occ[:1]) for q in pts)
+                    seen[item["name"]] = any(src.emits_to(eye, q) and not blocked(eye, q, occ) and
+                                             not (cover and hits_sphere(eye, q, light.LAMP_GLOW, DIFFUSER_RADIUS))
+                                             for q in pts)
+                cut = paths.get((stage, item["name"]))
+                if cut and cut["blocked"] > 0:
+                    cuts[item["name"]] = cut["blocked"]
+        out.append(dict(frame=f, stages=list(spans), n=len(rows),
+                        deep=sum(v < DEEP for v in rows) / max(1, len(rows)),
+                        clipped=sum(v > AGX_WHITE_LOW for v in rows) / max(1, len(rows)),
+                        median=sorted(rows)[len(rows) // 2] if rows else None,
+                        brightest=max(rows) if rows else None,
+                        soffit_hidden=sorted(k for k, v in hidden.items() if v),
+                        facing_lens=sorted(k for k, v in seen.items() if v),
+                        paths_cut=cuts))
+    return out
+
+
+def plafond_luminance(transmission=0.5, plan=CURRENT):
+    """Luminance after exposure of the 06 diffuser lit by the lamp bulb inside it."""
+    item = next((i for i in PLANS[plan]("home", SPEC) if i["name"] == "08_lamp_glow"), None)
+    if item is None:
+        return 0.0
+    area = 4 * math.pi * DIFFUSER_RADIUS ** 2
+    return transmission * item["energy"] / (math.pi * area) * light.luminance(item["color"]) * 2.0 ** EXPOSURE
+
+
+def relief_hotspot(plan=CURRENT):
+    """Peak over median of the relief luminance (proof palette): how hot the side light is."""
+    st = stats(estimate("home", plan), "relief")
+    return st["max"] / st["median"]
+
+
+_GLAZING = {}
+
+
+def flux_table(plan=CURRENT):
+    """Per stage and lamp: power, emitted flux, share leaving free of geometry, share that
+    reaches the glazing first and share of light paths the soffit or niche cuts."""
+    paths = {(r["stage"], r["name"]): r for r in path_report(plan)}
+    out = []
+    for stage in STATES:
+        occ = boxes(stage)
+        for item in PLANS[plan](stage, SPEC):
+            src = source(item)
+            key = (item["name"], item["location"], item["direction"], item["type"])
+            if key not in _GLAZING:
+                _GLAZING[key] = glazing_share(item, samples=2000)
+            free = 1.0 - sum(any(inside_box(p, lo, hi) for _, lo, hi in occ) for p in src.samples()) / len(src.samples())
+            out.append(dict(stage=stage, name=item["name"], type=item["type"], energy=item["energy"],
+                            kelvin=item["kelvin"], flux=src.flux(), luminous=src.flux() * light.luminance(item["color"]),
+                            free=free, glazing=_GLAZING[key], cut=paths[(stage, item["name"])]["blocked"]))
+    return out
+
+
+def highlight_size(frame, plan=CURRENT):
+    """Radius in pixels of each glossy point lamp's mirror image on the ball (R * r / 2D)."""
+    hero = tuple(CONT["hero"]["center"])
+    r = CONT["hero"]["radius"]
+    centre = project_px(frame, hero)
+    edge = project_px(frame, tuple(hero[i] + (r if i == 2 else 0.0) for i in range(3)))
+    disc = abs(centre[1] - edge[1])
+    seen = {name for name, _, _ in key_highlight(frame, plan)}
+    return {item["name"]: disc * item["radius"] / (2 * math.dist(item["location"], hero))
+            for item in PLANS[plan]("home", SPEC) if item["name"] in seen}
+
+
+SOFT_COMBOS = {                     # label: lamps of the current plan left out (None: round 2)
+    "S0 round 2": None,
+    "S1 evening front + raking 69 W": ("08_warm_return",),
+    "S2 raking 69 W + warm return": ("08_fill_evening",),
+    "S1+S2 (chosen)": (),
+}
+STONE_PROBE = ((-2.0, ROOM["y"][1], 1.4), (0.0, -1.0, 0.0))   # stone wall seen in finish (173)
+
+
+def soft_light_variants(tree_step=6):
+    """The review's two soft-light combinations on the frame-279 regions, the warm share
+    of the far wall and the raking share on the stone of finish (calculated)."""
+    out = {}
+    for label, drop in SOFT_COMBOS.items():
+        name = "r2"
+        if drop is not None:
+            name = "soft:" + ",".join(drop)
+            PLANS[name] = lambda stage, spec=None, drop=drop: [i for i in light.plan(stage, spec)
+                                                               if i["name"] not in drop]
+        row = region_proxies(name, tree_step=tree_step)
+        row.update(warm_finish=warm_share("finish", plan=name), warm_home=warm_share("home", plan=name))
+        part = contributions("finish", *STONE_PROBE, ALBEDO["harness"]["finish"]["far wall"], plan=name)
+        row.update(stone=sum(part.values()), stone_rake=part.get("08_fill_terrace", 0.0) / sum(part.values()))
+        out[label] = row
+    return out
+
+
+# ---------------------------------------------------------------- round 3: rendered frame score
+
+def read_png(path):
+    """(width, height, rows of RGB tuples) of an 8-bit RGB or RGBA PNG, standard library only."""
+    import struct
+    import zlib
+    data = Path(path).read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG file")
+    pos, chunks, header = 8, [], None
+    while pos < len(data):
+        size, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + size]
+        pos += 12 + size
+        if kind == b"IHDR":
+            header = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            chunks.append(body)
+        elif kind == b"IEND":
+            break
+    width, height, depth, colour, _, _, interlace = header
+    if depth != 8 or colour not in (2, 6) or interlace:
+        raise ValueError("only 8-bit RGB/RGBA non-interlaced PNG is supported")
+    bpp = 3 if colour == 2 else 4
+    raw = zlib.decompress(b"".join(chunks))
+    stride = width * bpp
+    prev = bytearray(stride)
+    rows = []
+    for y in range(height):
+        f = raw[y * (stride + 1)]
+        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            a = line[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if f == 1:
+                line[i] = (line[i] + a) & 255
+            elif f == 2:
+                line[i] = (line[i] + b) & 255
+            elif f == 3:
+                line[i] = (line[i] + (a + b) // 2) & 255
+            elif f == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append([tuple(line[x * bpp:x * bpp + 3]) for x in range(width)])
+        prev = line
+    return width, height, rows
+
+
+def grey(rgb):
+    """8-bit grey as an image library's L conversion computes it (ITU-R 601 weights)."""
+    r, g, b = rgb
+    return (r * 19595 + g * 38470 + b * 7471 + 0x8000) >> 16
+
+
+def frame_regions(frame):
+    """Review regions of frame 279; for any other frame the inner 80 % of the projected ball."""
+    if frame == 279:
+        return dict(REGIONS_279)
+    hero = tuple(CONT["hero"]["center"])
+    r = CONT["hero"]["radius"]
+    centre = project_px(frame, hero)
+    edge = project_px(frame, tuple(hero[i] + (r if i == 2 else 0.0) for i in range(3)))
+    if centre is None or edge is None:
+        return {}
+    return dict(ball=(round(centre[0]), round(centre[1]), max(1, int(0.8 * abs(centre[1] - edge[1])))))
+
+
+def score_frame(path, regions=None, frame=None):
+    """Measure a rendered 960x540 frame: the review regions (tree share of grey < 12, ball
+    and sofa medians), clipped share inside the ball and over the frame."""
+    if regions is None:
+        if frame is None:
+            digits = "".join(ch for ch in Path(path).stem if ch.isdigit())
+            frame = int(digits) if digits else 279
+        regions = frame_regions(frame)
+    width, height, rows = read_png(path)
+    if (width, height) != (WIDTH, HEIGHT):
+        raise ValueError(f"expected {WIDTH}x{HEIGHT}, got {width}x{height}")
+    out = {}
+    if "tree" in regions:
+        x0, x1, y0, y1 = regions["tree"]
+        tree = [grey(rows[y][x]) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)]
+        out["tree_below_12"] = sum(v < 12 for v in tree) / len(tree)
+    if "ball" in regions:
+        cx, cy, r = regions["ball"]
+        ball = sorted(grey(rows[y][x]) for y in range(max(0, cy - r), min(height, cy + r + 1))
+                      for x in range(max(0, cx - r), min(width, cx + r + 1)) if (x - cx) ** 2 + (y - cy) ** 2 <= r * r)
+        out.update(ball_median=ball[len(ball) // 2], ball_clipped=sum(v >= 250 for v in ball) / len(ball))
+    if "sofa" in regions:
+        x0, x1, y0, y1 = regions["sofa"]
+        sofa = sorted(grey(rows[y][x]) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1))
+        out["sofa_median"] = sofa[len(sofa) // 2]
+    every = [grey(px) for row in rows for px in row]
+    out.update(frame_below_12=sum(v < 12 for v in every) / len(every),
+               frame_clipped=sum(v >= 250 for v in every) / len(every))
+    return out
+
+
 # ---------------------------------------------------------------- report
 
 def _fmt(v):
     return "—" if v is None else f"{v:.3f}"
 
 
+REVIEW_PNG = {   # the coordinator's measurements of their renders (not runs of this tool)
+    "r2": dict(tree_below_12=0.801, ball_median=21, sofa_median=28),
+    "probe": dict(tree_below_12=0.44, ball_median=68, sofa_median=127),
+}
+BLENDER = ("blender -b --factory-startup --disable-autoexec --python-exit-code 1 -P core/proof.py -- "
+           "--device CPU --units 5 6 7 8 9 --width 960 --samples 8")
+
+
+def render_commands(out="build/round3-08", seed=None):
+    """Exact commands: build and save the assembly, render it at the spec seed, score frame 279."""
+    seed = SPEC.get("seed", 1729) if seed is None else seed
+    expr = f'"import bpy; bpy.context.scene.cycles.seed = {seed}"'
+    render = "blender -b --factory-startup --disable-autoexec --python-exit-code 1"
+    return [
+        f"{BLENDER} --frames 115 173 279 --out {out} --save --skip-render",
+        f"{BLENDER} --closeup --frames 342 352 432 --out {out} --save --skip-render",
+        f"{render} {out}/drawing.blend --python-expr {expr} -o //seed{seed}/#### -F PNG -f 115",
+        f"{render} {out}/finish.blend --python-expr {expr} -o //seed{seed}/#### -F PNG -f 173",
+        f"{render} {out}/home.blend --python-expr {expr} -o //seed{seed}/#### -F PNG -f 279",
+        f"{render} {out}/closeup.blend --python-expr {expr} -o //seed{seed}/#### -F PNG -f 342 -f 352 -f 432",
+        f"python units/08-light/lightcheck.py --score {out}/seed{seed}/0279.png {out}/seed{seed}/0342.png "
+        f"{out}/seed{seed}/0352.png {out}/seed{seed}/0432.png",
+    ]
+
+
+def round3_report(lines):
+    lines.append("## Round 3 · frame-279 regions (calculated proxies at the single exposure, not pixels)")
+    lines.append(f"Tree: share of crown rays below {DEEP} (proxy of grey < 12) and median; sofa and ball "
+                 "(r = 14 px) medians; ΔEV against the reconstruction of the review probe.")
+    lines.append("| plan | tree deep | tree median | sofa median | ball median | ΔEV tree / sofa / ball vs probe |")
+    lines.append("|---|---|---|---|---|---|")
+    rows = {plan: region_proxies(plan, tree_step=6) for plan in ("r2", "probe", "r3")}
+    ref = rows["probe"]
+    for plan, r in rows.items():
+        d = [math.log2(r[k] / ref[k]) for k in ("tree_median", "sofa_median", "ball_median")]
+        lines.append(f"| {plan} | {r['tree_deep']:.1%} | {r['tree_median']:.4f} | {r['sofa_median']:.3f} | "
+                     f"{r['ball_median']:.4f} | {d[0]:+.2f} / {d[1]:+.2f} / {d[2]:+.2f} |")
+    lines.append("")
+    lines.append("Review PNG measurements (their renders at 960×540, quoted, not run here): " + "; ".join(
+        f"{k}: tree <12 {v['tree_below_12']:.1%}, ball {v['ball_median']}, sofa {v['sofa_median']}"
+        for k, v in REVIEW_PNG.items()) + ".")
+    lines.append("")
+    lines.append("## Round 3 · the two soft-light combinations (calculated)")
+    lines.append("| combination | tree deep | tree median | sofa | ball | warm share finish / home | "
+                 "stone (finish) | raking share on stone |")
+    lines.append("|---|---|---|---|---|---|---|---|")
+    for label, r in soft_light_variants().items():
+        lines.append(f"| {label} | {r['tree_deep']:.1%} | {r['tree_median']:.4f} | {r['sofa_median']:.3f} | "
+                     f"{r['ball_median']:.4f} | {r['warm_finish']:.0%} / {r['warm_home']:.0%} | {r['stone']:.3f} | "
+                     f"{r['stone_rake']:.0%} |")
+    lines.append("")
+    lines.append(f"## Round 3 · frames {', '.join(map(str, AUDIT_FRAMES))} (calculated, matte samples in view)")
+    lines.append("| plan | frame | stages | samples | deep share | clipped share | median | brightest | "
+                 "hidden by soffit | facing lens | paths cut by soffit/niche |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
+    for plan in ("r2", "r3"):
+        for r in frame_audit(plan=plan):
+            cut = ", ".join(f"{k} {v:.0%}" for k, v in r["paths_cut"].items()) or "none"
+            lines.append(f"| {plan} | {r['frame']} | {', '.join(r['stages'])} | {r['n']} | {r['deep']:.1%} | "
+                         f"{r['clipped']:.1%} | {_fmt(r['median'])} | {_fmt(r['brightest'])} | "
+                         f"{', '.join(r['soffit_hidden']) or 'none'} | {', '.join(r['facing_lens']) or 'none'} | {cut} |")
+    lines.append("")
+    lines.append("## Round 3 · the gold ball in the continuation (calculated mirror reflection)")
+    lines.append("| plan | frame | disc px | window share | lamps reflected | brightest matte | "
+                 "point highlight (u, v) | highlight radius px |")
+    lines.append("|---|---|---|---|---|---|---|---|")
+    for plan in ("r2", "r3"):
+        for r in closeup_audit(plan=plan):
+            keys = key_highlight(r["frame"], plan)
+            size = highlight_size(r["frame"], plan)
+            hl = "; ".join(f"{n} ({u:.3f}, {v:.3f})" for n, u, v in keys) or "none"
+            sz = "; ".join(f"{n} {s:.1f}" for n, s in size.items()) or "—"
+            lamps = ", ".join(f"{k} {v['px']} px" for k, v in r["lamps"].items()) or "none"
+            lines.append(f"| {plan} | {r['frame']} | {r['disc_px']:.0f} | {r['window']:.0%} | {lamps} | "
+                         f"{r['brightest']:.3f} | {hl} | {sz} |")
+    for n, u, v in key_highlight(CLOSEUP["last"]):
+        lines.append(f"- frame 432: {n} sits {math.hypot((u - LOCAL_ACCENT[0]) * WIDTH, (v - LOCAL_ACCENT[1]) * HEIGHT):.0f}"
+                     f" px from the free accent area at {LOCAL_ACCENT}.")
+    lines.append(f"- camera for 289-432: {'core/extension.py' if EXTENSION else 'brief fallback (no core/extension.py)'}.")
+    lines.append("")
+    lines.append("## Round 3 · plafond and relief (calculated)")
+    for plan in ("r2", "r3"):
+        lines.append(f"- {plan}: 06 diffuser luminance {plafond_luminance(plan=plan):.2f} after exposure "
+                     f"(AgX white {AGX_WHITE_LOW:.2f} conservative); relief peak/median {relief_hotspot(plan):.2f}")
+    lines.append("")
+    lines.append("## Round 3 · flux per lamp (calculated; area kernel 0.25·P/A, spot and point P/4π per sr)")
+    lines.append("| stage | lamp | type | K | power W | emitted flux W | luminous share | free of geometry | "
+                 "to glazing first | paths cut by soffit |")
+    lines.append("|---|---|---|---|---|---|---|---|---|---|")
+    for r in flux_table():
+        lines.append(f"| {r['stage']} | {r['name']} | {r['type']} | {r['kelvin']:.0f} | {r['energy']:.0f} | "
+                     f"{r['flux']:.1f} | {r['luminous']:.1f} | {r['free']:.0%} | {r['glazing']:.1%} | {r['cut']:.0%} |")
+    lines.append("")
+    lines.append("## Round 3 · commands for a real render")
+    lines.append("core/proof.py keeps the animated seed off but leaves the Cycles seed at its default; spec "
+                 f"seed is {SPEC.get('seed')}. Save the scene, then render it with that seed:")
+    for cmd in render_commands():
+        lines.append(f"- `{cmd}`")
+    lines.append("")
+
+
 def report():
     lines = [f"## Assembly: exposure {EXPOSURE:+.2f} EV for every stage; proof look {HARNESS['look']}; "
              f"palette from {HARNESS['source']} (units exposure in proof.py: {HARNESS['units_exposure']})", ""]
+    round3_report(lines)
     lines.append("## Lamp paths against the soffit, niche and furniture (calculated)")
     lines.append("| plan | stage | lamp | top z | under soffit | samples inside geometry | "
                  "blocked by soffit/niche | shaded by furniture |")
     lines.append("|---|---|---|---|---|---|---|---|")
-    for plan in ("r1", "r2"):
+    for plan in ("r1", "r2", "r3"):
         for row in path_report(plan):
             extra = f" (closed diffuser would trap {row['diffuser']:.0%}; shadows off)" if row["diffuser"] else ""
             lines.append(f"| {plan} | {row['stage']} | {row['name']} | {row['top']:.3f} | {row['under_soffit']} | "
                          f"{row['inside']:.0%} | {row['blocked']:.0%}{extra} | {row['shaded']:.0%} |")
     lines.append("")
-    lines.append("## Sources (round 2)")
+    lines.append("## Sources (current plan)")
     lines.append("| name | type | stages | K | energy W | size / cone | location | aim | glossy | shadow |")
     lines.append("|---|---|---|---|---|---|---|---|---|---|")
     for item in light.light_configs(SPEC):
@@ -1022,10 +1825,10 @@ def report():
     lines.append("")
     for palette, title in (("harness", "proof palette"), ("light", "light finishes")):
         lines.append(f"## Matte luminance after {EXPOSURE:+.2f} EV, {title} (calculated, kernel area norm)")
-        lines.append("| stage | surface | n | mean | p95 | max | max channel | R/B | mean EV | r1 mean |")
+        lines.append("| stage | surface | n | mean | p95 | max | max channel | R/B | mean EV | r2 mean |")
         lines.append("|---|---|---|---|---|---|---|---|---|---|")
         for stage in STATES:
-            rows, old = estimate(stage, "r2", palette=palette), estimate(stage, "r1", palette=palette)
+            rows, old = estimate(stage, "r3", palette=palette), estimate(stage, "r2", palette=palette)
             for surface in ("far wall", "veneer", "floor", "ceiling", "side wall", "island", "console",
                             "seat", "table", "relief", "tree", None):
                 st = stats(rows, surface)
@@ -1058,13 +1861,13 @@ def report():
         lines.append(f"- {name} · {palette}: 335/177 W → {a:.3f}; 650/300 W → {b:.3f}")
     lines.append("")
     lines.append("## Same patches in frames 115, 173, 250, 279 (calculated luminance after exposure)")
-    lines.append("| frame | patch | stage | grey card r1 → r2 | proof palette r1 → r2 | light finishes r1 → r2 |")
+    lines.append("| frame | patch | stage | grey card r1 → r2 → r3 | proof palette r1 → r2 → r3 | "
+                 "light finishes r1 → r2 → r3 |")
     lines.append("|---|---|---|---|---|---|")
     for row in frame_comparison():
-        lines.append("| %d | %s | %s | %s → %s | %s → %s | %s → %s |" % (
-            row["frame"], row["patch"], row["stage"] or "out of frame",
-            _fmt(row.get("r1_grey")), _fmt(row.get("r2_grey")), _fmt(row.get("r1_proof")),
-            _fmt(row.get("r2_proof")), _fmt(row.get("r1_light")), _fmt(row.get("r2_light"))))
+        cells = [" → ".join(_fmt(row.get(f"{plan}_{kind}")) for plan in ("r1", "r2", "r3"))
+                 for kind in ("grey", "proof", "light")]
+        lines.append(f"| {row['frame']} | {row['patch']} | {row['stage'] or 'out of frame'} | " + " | ".join(cells) + " |")
     lines.append("")
     lines.append(f"## Clipping margins (max matte channel; AgX white {AGX_WHITE_LOW:.2f} conservative, "
                  f"{AGX_WHITE:.1f} assumed)")
@@ -1075,5 +1878,19 @@ def report():
     return "\n".join(lines)
 
 
-if __name__ == "__main__":
+def main(argv):
+    if argv[:1] == ["--score"]:
+        if len(argv) < 2:
+            print("usage: lightcheck.py --score FRAME.png [FRAME.png ...]")
+            return 2
+        for path in argv[1:]:
+            score = score_frame(path)
+            print(path + ": " + ", ".join(f"{k} {v:.1%}" if isinstance(v, float) else f"{k} {v}"
+                                          for k, v in score.items()))
+        return 0
     print(report())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
