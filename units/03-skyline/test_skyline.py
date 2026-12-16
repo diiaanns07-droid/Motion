@@ -51,6 +51,33 @@ TEN = [
 ]
 
 
+def wide_layout(seed=7):
+    """About 70 lots in six rows at the scale described for unit 01: street wall at y=-58,
+    cross streets, rows as wide as the reflected view, low front row and rare towers."""
+    import random
+    r = random.Random(seed)
+    lots, front = [], -58.0
+    for row in range(6):
+        depth = r.choice((26, 30, 34))
+        reach = 4 + 0.69 * (abs(front - depth) + 1.86) * 1.125 * 1.15 + 12
+        x = -reach
+        while x < reach:
+            end = min(reach, x + r.choice((64, 72, 80, 88)))
+            while x < end - 10 - 2 * row:
+                w = min(r.uniform(10 + 2 * row, 26 + 4 * row), end - x)
+                if w < 8:
+                    break
+                tall = r.random() < (0.0, 0.06, 0.1, 0.14, 0.16, 0.12)[row]
+                h = r.uniform(62, 104) if tall else (15, 22, 30, 38, 46, 54)[row] * r.uniform(0.7, 1.3)
+                d = depth * r.uniform(0.55, 1.0)
+                lots.append(dict(id=10000 * (row + 1) + len(lots), x=round(x + w / 2, 1), y=front - d / 2,
+                                 width=round(w), depth=round(d), height=round(h)))
+                x += w + r.uniform(1, 3)
+            x = end + r.choice((14, 16, 18))
+        front -= depth + r.choice((16, 20, 24))
+    return lots
+
+
 # ------------------------------------------------------------------ fake bpy
 SOCKETS = {  # inputs, outputs as named in Blender 4.x / 5.x
     "ShaderNodeOutputMaterial": (("Surface", "Volume", "Displacement", "Thickness"), ()),
@@ -439,6 +466,17 @@ class Massing(unittest.TestCase):
             m = sky.building_mesh(b)
             self.assertTrue(all(n == 1 for n in directed_edges(
                 [f for f, r in zip(m.faces, m.roles) if r != "glass"]).values()))
+
+    def test_layout_01_scale(self):
+        lots = wide_layout()
+        city = plan(lots)
+        self.assertGreater(len(lots), 60)
+        self.assertEqual(len(city.buildings), len(lots))
+        self.assertEqual({b.family for b in city.buildings}, set(sky.FAMILIES))
+        self.assertLessEqual(sum(1 + len(b.roof) for b in city.buildings), 20 * len(lots))
+        self.assertLessEqual(city.faces, sky.FACE_BUDGET)
+        front_row = [b for b in city.buildings if b.origin[1] + b.volumes[0].y1 > -59]
+        self.assertTrue(front_row and all(b.roof for b in front_row))
 
     def test_hidden_sides_are_blank(self):
         for b in CITY.buildings:
