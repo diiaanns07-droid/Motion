@@ -1,0 +1,152 @@
+{
+  "roles": {
+    "01-layout": [
+      "blender-environment-kits",
+      "blender-scene-setup"
+    ],
+    "02-facade": [
+      "blender-hardsurface-modeling",
+      "blender-camera-framing"
+    ],
+    "03-skyline": [
+      "blender-environment-kits",
+      "blender-geometry-nodes"
+    ],
+    "04-street": [
+      "blender-animation",
+      "blender-lighting-lookdev"
+    ],
+    "05-shell": [
+      "blender-hardsurface-modeling",
+      "blender-scene-setup"
+    ],
+    "06-furniture": [
+      "blender-hardsurface-modeling",
+      "blender-pbr-materials"
+    ],
+    "07-materials": [
+      "blender-pbr-materials",
+      "blender-rendering"
+    ],
+    "08-light": [
+      "blender-lighting-lookdev",
+      "blender-rendering"
+    ],
+    "09-winter": [
+      "blender-weather-fx",
+      "blender-geometry-nodes"
+    ],
+    "10-drawing": [
+      "blender-geometry-nodes",
+      "blender-camera-framing"
+    ],
+    "11-player": [
+      "gsap-scrolltrigger",
+      "gsap-performance",
+      "threejs-performance",
+      "threejs-shaders",
+      "shader-art-coding"
+    ],
+    "12-sound": [
+      "hyperframes-sound"
+    ]
+  },
+  "sources": {
+    "blender-scene-setup": {
+      "repository": "EL4CTEO/blender-skills",
+      "revision": "1c54784c5d8fa96e542fa0d570c0db1124cf7073",
+      "guide": "skills/blender-scene-setup/SKILL.md",
+      "license": "EL4CTEO"
+    },
+    "blender-hardsurface-modeling": {
+      "repository": "EL4CTEO/blender-skills",
+      "revision": "1c54784c5d8fa96e542fa0d570c0db1124cf7073",
+      "guide": "skills/blender-hardsurface-modeling/SKILL.md",
+      "license": "EL4CTEO"
+    },
+    "blender-environment-kits": {
+      "repository": "EL4CTEO/blender-skills",
+      "revision": "1c54784c5d8fa96e542fa0d570c0db1124cf7073",
+      "guide": "skills/blender-environment-kits/SKILL.md",
+      "license": "EL4CTEO"
+    },
+    "blender-animation": {
+      "repository": "EL4CTEO/blender-skills",
+      "revision": "1c54784c5d8fa96e542fa0d570c0db1124cf7073",
+      "guide": "skills/blender-animation/SKILL.md",
+      "license": "EL4CTEO"
+    },
+    "blender-pbr-materials": {
+      "repository": "EL4CTEO/blender-skills",
+      "revision": "1c54784c5d8fa96e542fa0d570c0db1124cf7073",
+      "guide": "skills/blender-pbr-materials/SKILL.md",
+      "license": "EL4CTEO"
+    },
+    "blender-lighting-lookdev": {
+      "repository": "EL4CTEO/blender-skills",
+      "revision": "1c54784c5d8fa96e542fa0d570c0db1124cf7073",
+      "guide": "skills/blender-lighting-lookdev/SKILL.md",
+      "license": "EL4CTEO"
+    },
+    "blender-weather-fx": {
+      "repository": "EL4CTEO/blender-skills",
+      "revision": "1c54784c5d8fa96e542fa0d570c0db1124cf7073",
+      "guide": "skills/blender-weather-fx/SKILL.md",
+      "license": "EL4CTEO"
+    },
+    "blender-geometry-nodes": {
+      "repository": "EL4CTEO/blender-skills",
+      "revision": "1c54784c5d8fa96e542fa0d570c0db1124cf7073",
+      "guide": "skills/blender-geometry-nodes/SKILL.md",
+      "license": "EL4CTEO"
+    },
+    "blender-camera-framing": {
+      "repository": "EL4CTEO/blender-skills",
+      "revision": "1c54784c5d8fa96e542fa0d570c0db1124cf7073",
+      "guide": "skills/blender-camera-framing/SKILL.md",
+      "license": "EL4CTEO"
+    },
+    "blender-rendering": {
+      "repository": "EL4CTEO/blender-skills",
+      "revision": "1c54784c5d8fa96e542fa0d570c0db1124cf7073",
+      "guide": "skills/blender-rendering/SKILL.md",
+      "license": "EL4CTEO"
+    },
+    "threejs-performance": {
+      "repository": "cloudai-x/threejs-skills",
+      "revision": "0e181866f095b5f06d005133876e926515390d95",
+      "guide": "skills/threejs-performance/SKILL.md",
+      "license": "cloudai-x"
+    },
+    "threejs-shaders": {
+      "repository": "cloudai-x/threejs-skills",
+      "revision": "0e181866f095b5f06d005133876e926515390d95",
+      "guide": "skills/threejs-shaders/SKILL.md",
+      "license": "cloudai-x"
+    },
+    "gsap-scrolltrigger": {
+      "repository": "greensock/gsap-skills",
+      "revision": "aed9cfd3277740755f6bfc1155c7aa645403b760",
+      "guide": "skills/gsap-scrolltrigger/SKILL.md",
+      "license": "greensock"
+    },
+    "gsap-performance": {
+      "repository": "greensock/gsap-skills",
+      "revision": "aed9cfd3277740755f6bfc1155c7aa645403b760",
+      "guide": "skills/gsap-performance/SKILL.md",
+      "license": "greensock"
+    },
+    "shader-art-coding": {
+      "repository": "gokayfem/shader-skills",
+      "revision": "6b5b79a60355a65126fede68501b22306bfc43be",
+      "guide": "skills/shader-art-coding/SKILL.md",
+      "license": "gokayfem"
+    },
+    "hyperframes-sound": {
+      "repository": "heygen-com/hyperframes",
+      "revision": "82582ad196179a5fc0fd9d0d3ef0a7b6ac213b99",
+      "guide": "skills/hyperframes/references/sound.md",
+      "license": "heygen-com"
+    }
+  }
+}

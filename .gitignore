@@ -17,6 +17,9 @@
 !/units/*/*.html
 !/units/*/*.css
 !/tests/*.py
+!/.claude/skills/motion-unit/SKILL.md
+!/.claude/skills/motion-unit/references/*.md
+!/.claude/skills/motion-unit/licenses/*.txt
 # Local outputs and private inputs are never tracked.
 /build/
 /private/
