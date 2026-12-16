@@ -93,7 +93,7 @@ def _matmul(a, b):
 
 
 # ---------------------------------------------------------------- 2D profiles (h, z)
-def fillet_profile(points, radii):
+def fillet_profile(points, radii, distance=CLOSEUP):
     """Open polyline in the (h, z) half plane, solid on the left of the travel direction.
 
     Interior corners receive tangent fillets of the given radius. A fillet that does not
@@ -131,7 +131,7 @@ def fillet_profile(points, radii):
         t1 = (px - d1[0] * tangent[i], pz - d1[1] * tangent[i])
         centre = (t1[0] - d1[1] * r * side, t1[1] + d1[0] * r * side)
         a0 = math.atan2(t1[1] - centre[1], t1[0] - centre[0])
-        k = max(2, arc_segments(r, abs(th)))
+        k = max(2, arc_segments(r, abs(th), distance))
         for j in range(k + 1):
             a = a0 + th * j / k
             ca, sa = math.cos(a), math.sin(a)
@@ -210,32 +210,51 @@ def ring_points(spine, template, h, z):
     return pts, dirs
 
 
-def sweep(spine, profile, m=None, q=(0, 0)):
+def sweep(spine, profile, m=None, q=(0, 0), displace=None, closed=False, distance=CLOSEUP):
     """Sweep an (h, z, nh, nz) profile around a rounded rectangle.
 
     The profile runs from the bottom axis outward, up and back to the top axis, so the
-    surface closes on the collapsed spine segment without n-gons. Returns welded
-    vertices, faces and analytic vertex normals.
+    surface closes on the collapsed spine segment without n-gons. A closed profile that
+    never reaches the axis gives a ring-shaped solid (an open tube with rounded rims).
+    displace(r, j, point, plan_dir) may move the vertex of profile sample r and ring
+    position j. Returns welded vertices, faces and analytic vertex normals.
     """
     if m is None:
-        m = max(2, arc_segments(max(max(p[0] for p in profile), 1e-4), 0.5 * math.pi))
+        m = max(2, arc_segments(max(max(p[0] for p in profile), 1e-4), 0.5 * math.pi, distance))
     template = ring_template(spine, m, q)
     k = len(template)
     verts, normals, faces = [], [], []
-    for h, z, nh, nz in profile:
+    for r, (h, z, nh, nz) in enumerate(profile):
         pts, dirs = ring_points(spine, template, h, z)
+        if displace:
+            pts = [displace(r, j, p, d) for j, (p, d) in enumerate(zip(pts, dirs))]
         verts.extend(pts)
         normals.extend((nh * d[0], nh * d[1], nz) for d in dirs)
-    for r in range(len(profile) - 1):
-        a, b = r * k, (r + 1) * k
+    rows = len(profile) if closed else len(profile) - 1
+    for r in range(rows):
+        a, b = r * k, ((r + 1) % len(profile)) * k
         for j in range(k):
             jn = (j + 1) % k
             faces.append((a + j, a + jn, b + jn, b + j))
     return weld(verts, faces, normals)
 
 
+def ring_lengths(spine, template, h):
+    """Cumulative arc length of each template position along the ring at offset h."""
+    pts, _ = ring_points(spine, template, h, 0.0)
+    acc, out = 0.0, []
+    for i, p in enumerate(pts):
+        if i:
+            acc += math.dist(p, pts[i - 1])
+        out.append(acc)
+    return out, acc + math.dist(pts[0], pts[-1])
+
+
 def tube(path, hints, radius, sides, closed=True):
-    """Circular tube along a path; hints give the frame's normal direction per point."""
+    """Tube along a path; hints give the frame's normal direction per point.
+
+    radius is a number, an (along hint, across) pair for an elliptical strap, or a
+    function of the path index returning either form (tapered roots)."""
     count = len(path)
     verts, normals, faces = [], [], []
     for i, p in enumerate(path):
@@ -247,11 +266,13 @@ def tube(path, hints, radius, sides, closed=True):
         h = hints[i]
         nrm = _unit(_sub(h, _mul(t, _dot(h, t))))
         bin_ = _cross(t, nrm)
+        r = radius(i) if callable(radius) else radius
+        ra, rb = (r, r) if isinstance(r, (int, float)) else r
         for j in range(sides):
             a_ = 2.0 * math.pi * j / sides
-            d = _add(_mul(nrm, math.cos(a_)), _mul(bin_, math.sin(a_)))
-            verts.append(_add(p, _mul(d, radius)))
-            normals.append(d)
+            ca, sa = math.cos(a_), math.sin(a_)
+            verts.append(_add(p, _add(_mul(nrm, ra * ca), _mul(bin_, rb * sa))))
+            normals.append(_unit(_add(_mul(nrm, ca / ra), _mul(bin_, sa / rb))))
     rings = count if closed else count - 1
     for i in range(rings):
         a, b = i * sides, ((i + 1) % count) * sides
@@ -368,7 +389,7 @@ def cushion_section(rho, e_max, height, seam_bottom=True, seam_top=True, bulge=0
 def pillow_section(rho, e_max, thickness, softness=0.055, rings=12):
     """Knife-edge scatter cushion: two crowned panels meeting at one welted seam (h = rho).
 
-    Rings are packed toward the seam where the panels rise steeply; pillow_panels then
+    Rings are packed toward the seam where the panels rise steeply; pillow_shape then
     replaces the heights with a smooth function of (x, y)."""
     depth = rho + e_max
     norm = 1.0 - math.exp(-depth / softness)
@@ -388,14 +409,32 @@ def bump_height(bump, x, y):
     return bump["crown"] * (1.0 - u ** bump["power"]) * (1.0 - w ** bump["power"])
 
 
-def pillow_panels(half, thickness, power=2.6, soft=0.5):
-    """Panel height ((1-|u|^p)(1-|w|^p))^soft: steep at the seam, flat in the middle."""
+def pillow_shape(half, thickness, rng, style="stuffed", chop=0.0):
+    """Round 2 scatter cushion. 'dome' only rounds the panels; 'stuffed' also pulls the
+    sides in between the corners (the fill tightens the cover), gives every corner its
+    own reach and curl, and can add one soft chop dent in the middle of the upper edge."""
+    corners = [(rng.uniform(-0.012, 0.016), rng.uniform(-0.018, 0.018)) for _ in range(4)]
+    pull = 0.075 if style == "stuffed" else 0.0
+
     def warp(v):
-        if abs(v[2]) < 1e-12:
-            return v
-        u, w = min(1.0, abs(v[0]) / half), min(1.0, abs(v[1]) / half)
-        g = ((1.0 - u ** power) * (1.0 - w ** power)) ** soft
-        return (v[0], v[1], math.copysign(0.5 * thickness * g, v[2]))
+        x, y, z = v
+        u, w = x / half, y / half
+        au, aw = min(1.0, abs(u)), min(1.0, abs(w))
+        g = ((1.0 - au ** 2.2) * (1.0 - aw ** 2.2)) ** 0.62
+        nz = 0.0 if abs(z) < 1e-12 else math.copysign(0.5 * thickness * g, z)
+        if style == "stuffed":
+            x -= math.copysign(pull * half * (1.0 - aw * aw) * au ** 3, x)
+            y -= math.copysign(pull * half * (1.0 - au * au) * aw ** 3, y)
+            reach, curl = corners[(0 if x >= 0 else 1) + (0 if y >= 0 else 2)]
+            c = (au * aw) ** 3
+            x += math.copysign(reach * c, x)
+            y += math.copysign(reach * c, y)
+            nz += curl * c
+            if chop:
+                k = math.exp(-(u / 0.2) ** 2) * min(1.0, max(0.0, (w - 0.25) / 0.75)) ** 2
+                y -= chop * half * k
+                nz *= 1.0 - 0.45 * k
+        return (x, y, nz)
     return warp
 
 
@@ -405,9 +444,43 @@ def solid_info(spine, section, rot=None, loc=(0.0, 0.0, 0.0), pre=(0.0, 0.0, 0.0
 
 
 def soft_block(spine, section, seams, plan_m, q, rot=None, loc=(0.0, 0.0, 0.0),
-               pre=(0.0, 0.0, 0.0), welt=0.0042, warp=None, bump=None):
-    """Sweep a soft section; returns (body mesh, welt meshes, solid description)."""
-    body = sweep(spine, with_normals(section), m=plan_m, q=q)
+               pre=(0.0, 0.0, 0.0), welt=0.0042, warp=None, bump=None, pucker=None):
+    """Sweep a soft section; returns (body mesh, welt meshes, solid description).
+
+    pucker = dict(amp, wave, width, phase) gathers the cloth along every seam: a row of
+    shallow dimples whose spacing divides the seam length, fading within `width` of the
+    seam in the section, so the welt reads as sewn under slight tension."""
+    template = ring_template(spine, plan_m, q)
+    seams_info = []
+    for s in seams:
+        h, z = section[s]
+        a, b = section[s - 1], section[s + 1]
+        n1 = _unit2(h - a[0], z - a[1])
+        n2 = _unit2(h - b[0], z - b[1])
+        # The cord sits proud along the bisector of the seam kink.
+        bis = _unit2(n1[0] + n2[0], n1[1] + n2[1])
+        lengths, total = ring_lengths(spine, template, h)
+        seams_info.append((h, z, bis, lengths, total))
+
+    def gather(info, j):
+        if not pucker:
+            return 0.0
+        waves = max(3, round(info[4] / pucker["wave"]))
+        return pucker["amp"] * (0.5 + 0.5 * math.cos(2.0 * math.pi * waves * info[3][j] / info[4]
+                                                     + pucker["phase"]))
+
+    def displace(r, j, p, d):
+        h, z = section[r]
+        out = p
+        for info in seams_info:
+            dist = math.hypot(h - info[0], z - info[1])
+            if dist < 3.0 * pucker["width"]:
+                a = -gather(info, j) * math.exp(-(dist / pucker["width"]) ** 2)
+                out = _add(out, (a * info[2][0] * d[0], a * info[2][0] * d[1], a * info[2][1]))
+        return out
+
+    body = sweep(spine, with_normals(section), m=plan_m, q=q,
+                 displace=displace if pucker and seams_info else None)
     if bump:
         bump = dict(bump, a=spine[0] + bump["edge"], b=spine[1] + bump["edge"])
         level = bump["level"] - 1e-9
@@ -417,16 +490,12 @@ def soft_block(spine, section, seams, plan_m, q, rot=None, loc=(0.0, 0.0, 0.0),
     if warp:
         body = ([warp(v) for v in body[0]], body[1], None)
     welts = []
-    for s in seams:
-        h, z = section[s]
-        a, b = section[s - 1], section[s + 1]
-        n1 = _unit2(h - a[0], z - a[1])
-        n2 = _unit2(h - b[0], z - b[1])
-        # Push the cord out along the bisector of the seam kink so it sits proud.
-        bis = _unit2(n1[0] + n2[0], n1[1] + n2[1])
+    for info in seams_info:
+        h, z, bis, _, _ = info
         off = 0.55 * welt
-        template = ring_template(spine, plan_m, q)
         pts, dirs = ring_points(spine, template, h + bis[0] * off, z + bis[1] * off)
+        pts = [_add(p, _mul((bis[0] * d[0], bis[0] * d[1], bis[1]), -gather(info, j)))
+               for j, (p, d) in enumerate(zip(pts, dirs))]
         pts = [warp(p) for p in pts] if warp else pts
         hints = [(d[0], d[1], 0.0) for d in dirs]
         path, keep = [], []
@@ -581,6 +650,12 @@ SOFA = dict(x=(-0.58, 2.38), y=(3.02, 4.40), plinth=0.07, plinth_set=0.045, arm_
 TABLE = dict(centre=TABLE_TARGET, half=(0.58, 0.34), plan_r=0.24, top=0.40, thick=0.04,
              legs=(0.40, 0.17), leg_r=(0.017, 0.022), foot_r=0.020, foot_h=0.014)
 
+# Visible front edge of the coffee table: round 1 (A) against round 2 (B), see NOTES Round 2.
+# (arris radius, undercut height); B keeps 40 mm but shows a 19 mm vertical band, not 7 mm.
+TABLE_EDGE = {"A": (0.010, 0.022), "B": (0.005, 0.016)}
+TABLE_EDGE_STYLE = "B"
+HIDDEN = 3.4  # m, nearest camera distance to parts that stay under the table top
+
 
 def _density(spine, rho, spacing=0.045):
     m = max(4, arc_segments(rho + 0.01, 0.5 * math.pi))
@@ -640,21 +715,94 @@ def _seat_dent(cx, cy, depth, sigma, seam_z, height):
     return warp
 
 
+def _sag(depth, a, b, height):
+    """Compress one seat: the top sinks most at the front middle, the base stays flat."""
+    def warp(v):
+        across = max(0.0, 1.0 - (v[0] / a) ** 2)
+        front = min(1.0, max(0.25, 0.55 - 0.45 * v[1] / b))
+        return (v[0], v[1], v[2] - depth * across * front * max(0.0, v[2]) / height)
+    return warp
+
+
+def _slump(sag, belly, a, half_h, thick):
+    """Under-filled back cushion: the top edge drops in the middle, the face bellies out."""
+    def warp(v):
+        across = max(0.0, 1.0 - (v[0] / a) ** 2)
+        t = min(1.0, max(0.0, (v[1] + half_h) / (2.0 * half_h)))
+        return (v[0], v[1] - sag * across * t ** 3,
+                v[2] + belly * across * math.sin(math.pi * t) * max(0.0, v[2]) / thick)
+    return warp
+
+
+def _chain(*warps):
+    warps = [w for w in warps if w]
+    if not warps:
+        return None
+
+    def warp(v):
+        for w in warps:
+            v = w(v)
+        return v
+    return warp
+
+
+PUCKER = dict(amp=0.0022, wave=0.075, width=0.018, phase=0.0)
+
+
 def _soft(parts, name, lo, hi, rho, seams, material="textile", support=None, obj=None, warp=None,
-          rot=None, **section):
+          rot=None, spacing=0.045, pucker=PUCKER, **section):
     """Axis-aligned soft block between lo and hi (before bulge and crown)."""
     spine = (0.5 * (hi[0] - lo[0]) - rho, 0.5 * (hi[1] - lo[1]) - rho)
     sec, idx, bump = cushion_section(rho, min(spine), hi[2] - lo[2], seam_bottom=seams[0],
                                      seam_top=seams[1], **section)
-    m, q = _density(spine, rho)
+    m, q = _density(spine, rho, spacing)
     centre = (0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), lo[2])
-    body, welts, solid = soft_block(spine, sec, idx, m, q, rot=rot, loc=centre, warp=warp, bump=bump)
+    body, welts, solid = soft_block(spine, sec, idx, m, q, rot=rot, loc=centre, warp=warp, bump=bump,
+                                    pucker=pucker)
     rec = _part(parts, name, "sofa", material, body, soft=True, solid=solid, support=support,
                 obj=obj or name)
     if welts:
         _part(parts, name + "_welt", "sofa", material, merge(welts), soft=True, welt=True,
               mount=rec["name"])
     return rec
+
+
+def press(mesh, solid, allowance=0.008, keep=0.15):
+    """Flatten a soft part onto the seat below: whatever sinks deeper than allowance is
+    squeezed to a contact patch, so a leaning cushion compresses instead of clipping."""
+    out = []
+    for v in mesh[0]:
+        top = top_height(solid, v[0], v[1])
+        if top is not None and v[2] < top - allowance:
+            floor = top - allowance
+            v = (v[0], v[1], floor + (v[2] - floor) * keep)
+        out.append(v)
+    return out, mesh[1], mesh[2]
+
+
+def slide(meshes, solid, target, direction=(0.0, 1.0, 0.0), reach=0.08):
+    """Shift soft meshes along direction until they press target metres into solid."""
+    probe = [v for m in meshes for v in m[0][::3]]
+
+    def depth(t):
+        return max(inside(solid, _add(v, _mul(direction, t))) for v in probe)
+
+    lo, hi = -reach, reach
+    if depth(lo) > target or depth(hi) < target:
+        raise ValueError("contact bracket does not contain the target depth")
+    for _ in range(30):
+        mid = 0.5 * (lo + hi)
+        if depth(mid) < target:
+            lo = mid
+        else:
+            hi = mid
+    return _mul(direction, hi)
+
+
+# Round 2: one silhouette, uneven filling. L back is over-stuffed, R back is softer, leans
+# further and slumps; the left seat section has sunk where somebody usually sits.
+BACKS = {"L": dict(tilt=13.0, crown=0.026, bulge=0.012, roll_top=(0.05, 0.034), sag=0.0, belly=0.0),
+         "R": dict(tilt=15.5, crown=0.011, bulge=0.006, roll_top=(0.045, 0.026), sag=0.014, belly=0.006)}
 
 
 def sofa_parts(parts):
@@ -667,43 +815,60 @@ def sofa_parts(parts):
     aw = d["arm_w"]
     for side, (a0, a1) in (("L", (x0, x0 + aw)), ("R", (x1 - aw, x1))):
         _soft(parts, "sofa_arm_" + side, (a0, y0, base), (a1, y1, d["arm_top"]), 0.05, (False, True),
-              support=plinth, bulge=0.006, roll_bottom=(0.022, 0.02), roll_top=(0.035, 0.022), crown=0.010)
+              support=plinth, bulge=0.010, roll_bottom=(0.024, 0.022), roll_top=(0.042, 0.026),
+              crown=0.014, pucker=dict(PUCKER, phase=1.3 if side == "L" else 0.4))
     ix0, ix1 = x0 + aw + 0.004, x1 - aw - 0.004
+    # Deck and rail are almost hidden: coarser rings, same silhouette.
     _soft(parts, "sofa_deck", (ix0, y0, base), (ix1, d["rail_front"] - 0.004, d["deck_top"]), 0.03,
           (False, True), support=plinth, bulge=0.004, roll_bottom=(0.015, 0.012),
-          roll_top=(0.025, 0.012), crown=0.006)
+          roll_top=(0.025, 0.012), crown=0.006, spacing=0.07)
     _soft(parts, "sofa_back_rail", (ix0, d["rail_front"], base), (ix1, y1, d["rail_top"]), 0.03,
           (False, False), support=plinth, bulge=0.004, roll_bottom=(0.015, 0.012),
-          roll_top=(0.04, 0.03), crown=0.008)
+          roll_top=(0.04, 0.03), crown=0.008, spacing=0.09, pucker=None)
     width = 0.5 * (ix1 - ix0 - d["cushion_gap"])
     seat_lo = d["deck_top"] - 0.004
-    section = dict(bulge=0.008, roll_bottom=(0.026, 0.018), roll_top=(0.05, 0.03), crown=0.012)
+    # Fuller edges: more boxing bulge and a deeper bottom roll that tucks into the deck,
+    # which leaves a shadowed wedge at the contact instead of a ruled line.
+    section = dict(bulge=0.013, roll_bottom=(0.034, 0.022), roll_top=(0.056, 0.034), crown=0.016)
     seam_z = d["seat_t"] - section["crown"] - section["roll_top"][1]
     seats = {}
     for side, (a0, a1) in (("L", (ix0, ix0 + width)), ("R", (ix1 - width, ix1))):
-        warp = rot = None
+        rot = None
         lo, hi = (a0, y0, seat_lo), (a1, d["seat_back"], seat_lo + d["seat_t"])
+        a, b = 0.5 * (a1 - a0), 0.5 * (hi[1] - lo[1])
         if side == "L":
-            # Lived-in: a shallow sitting hollow toward the front of the left seat.
-            warp = _seat_dent(-0.15, -0.16, 0.011, 0.17, seam_z, d["seat_t"])
+            # The section somebody uses: a sitting hollow and a sunk front middle.
+            warp = _chain(_seat_dent(-0.15, -0.16, 0.016, 0.17, seam_z, d["seat_t"]),
+                          _sag(0.012, a, b, d["seat_t"]))
         else:
             # The right seat has been pulled forward a few millimetres and turned slightly.
-            lo, hi = (a0, y0 - 0.004, seat_lo), (a1, d["seat_back"] - 0.004, seat_lo + d["seat_t"])
-            rot = rotation(rz=math.radians(0.5))
+            lo, hi = (a0, y0 - 0.002, seat_lo), (a1, d["seat_back"] - 0.002, seat_lo + d["seat_t"])
+            rot = rotation(rz=math.radians(0.35))
+            warp = None
         seats[side] = _soft(parts, "sofa_seat_" + side, lo, hi, 0.06, (True, True),
-                            support=PREFIX + "sofa_deck", warp=warp, rot=rot, **section)
-    tilt = math.radians(90.0 - d["back_tilt"])
-    rot = rotation(rx=tilt)
+                            support=PREFIX + "sofa_deck", warp=warp, rot=rot,
+                            pucker=dict(PUCKER, phase=2.1 if side == "L" else 0.0), **section)
+    rail = next(p for p in parts if p["name"] == PREFIX + "sofa_back_rail")["solid"]
     t, h, rho = d["back_t"], d["back_h"], 0.06
     backs = {}
     for side, (a0, a1) in (("L", (ix0, ix0 + width)), ("R", (ix1 - width, ix1))):
+        cfg = BACKS[side]
+        rot = rotation(rx=math.radians(90.0 - cfg["tilt"]))
         spine = (0.5 * (a1 - a0) - rho, 0.5 * h - rho)
-        sec, idx, bump = cushion_section(rho, min(spine), t, bulge=0.006, roll_bottom=(0.03, 0.02),
-                                         roll_top=(0.045, 0.028), crown=0.012)
+        sec, idx, bump = cushion_section(rho, min(spine), t, bulge=cfg["bulge"], roll_bottom=(0.03, 0.02),
+                                         roll_top=cfg["roll_top"], crown=cfg["crown"])
         m, q = _density(spine, rho)
-        loc = (0.5 * (a0 + a1), d["back_front"], d["back_base"])
+        warp = _slump(cfg["sag"], cfg["belly"], spine[0] + rho, 0.5 * h, t) if cfg["sag"] else None
+        loc = (0.5 * (a0 + a1), d["back_front"], d["back_base"] - 0.005)
         body, welts, solid = soft_block(spine, sec, idx, m, q, rot=rot, loc=loc, pre=(0.0, 0.5 * h, -t),
-                                        bump=bump)
+                                        bump=bump, warp=warp, pucker=dict(PUCKER, phase=0.7 * len(backs)))
+        # Each back is slid onto the rail until it presses 6 mm into it, then its lower
+        # edge is squeezed onto the seat it stands on.
+        shift = slide([body] + welts, rail, 0.006)
+        seat = seats[side]["solid"]
+        body = press(_translate(body, shift), seat)
+        welts = [press(_translate(w, shift), seat) for w in welts]
+        solid["loc"] = _add(solid["loc"], shift)
         rec = _part(parts, "sofa_back_" + side, "sofa", "textile", body, soft=True, solid=solid,
                     leans=[seats[side]["name"], PREFIX + "sofa_back_rail"])
         _part(parts, "sofa_back_%s_welt" % side, "sofa", "textile", merge(welts), soft=True,
@@ -719,10 +884,11 @@ def table_parts(parts):
     top, z0 = d["top"], d["top"] - d["thick"]
     spine = (hx - pr, hy - pr)
     e = min(spine)
-    # Eased top arris, a short vertical band and a 22 mm undercut that makes the slab
-    # read thin from the camera height; every corner is filleted so highlights stay soft.
-    sec = fillet_profile([(-e, z0), (pr - 0.022, z0), (pr, z0 + 0.022), (pr, top), (-e, top)],
-                         [0.0, 0.0015, 0.0015, 0.010, 0.0])
+    # Eased top arris over a vertical band; the undercut below makes the slab read thin
+    # from the camera height. Every corner is filleted so highlights stay soft.
+    arris, under = TABLE_EDGE[TABLE_EDGE_STYLE]
+    sec = fillet_profile([(-e, z0), (pr - under, z0), (pr, z0 + under), (pr, top), (-e, top)],
+                         [0.0, 0.0015, 0.0015, arris, 0.0])
     mesh = transform(sweep(spine, sec), loc=(cx, cy, 0.0))
     legs = []
     (lx, ly), (r0, r1) = d["legs"], d["leg_r"]
@@ -730,11 +896,13 @@ def table_parts(parts):
     for i, (sx, sy) in enumerate(((-1, -1), (1, -1), (1, 1), (-1, 1)), 1):
         p = (cx + sx * lx, cy + sy * ly, 0.0)
         leg = fillet_profile([(0.0, 0.006), (r0, 0.006), (r1, z0 + OVERLAP), (0.0, z0 + OVERLAP)],
-                             [0.0, 0.002, 0.003, 0.0])
-        foot = fillet_profile([(0.0, 0.0), (fr, 0.0), (fr, fh), (0.0, fh)], [0.0, 0.002, 0.0015, 0.0])
-        _part(parts, "table_foot_%d" % i, "table", "aluminum", transform(sweep((0.0, 0.0), foot), loc=p),
+                             [0.0, 0.002, 0.003, 0.0], HIDDEN)
+        foot = fillet_profile([(0.0, 0.0), (fr, 0.0), (fr, fh), (0.0, fh)], [0.0, 0.002, 0.0015, 0.0], HIDDEN)
+        _part(parts, "table_foot_%d" % i, "table", "aluminum",
+              transform(sweep((0.0, 0.0), foot, distance=HIDDEN), loc=p),
               obj="table_legs", floor=True, solid=solid_info((0.0, 0.0), foot, loc=p))
-        rec = _part(parts, "table_leg_%d" % i, "table", "oak", transform(sweep((0.0, 0.0), leg), loc=p),
+        rec = _part(parts, "table_leg_%d" % i, "table", "oak",
+                    transform(sweep((0.0, 0.0), leg, distance=HIDDEN), loc=p),
                     obj="table_legs", mount=PREFIX + "table_foot_%d" % i,
                     solid=solid_info((0.0, 0.0), leg, loc=p))
         legs.append(rec["name"])
@@ -766,17 +934,37 @@ def top_height(solid, x, y):
 
 
 class Folds:
-    """Outward cloth displacement for the throw: conform to the seat, gravity folds below."""
+    """Outward cloth displacement for the throw: conform to the seat, gravity folds below.
 
-    def __init__(self, rng, seat, seat_z, s_corner, hem, start_slant):
-        self.seat, self.seat_z = seat, seat_z
+    style "waves" is the round 1 sine (five equal folds); "gravity" gathers the hanging part
+    into three folds of different width that start at the welt and open toward the hem, and
+    lifts the hem where a fold takes up cloth."""
+
+    def __init__(self, rng, seat, seat_z, s_corner, hem, start_slant, width, style="gravity"):
+        self.seat, self.seat_z, self.style, self.width = seat, seat_z, style, width
         self.s_corner, self.hem, self.start_slant = s_corner, hem, start_slant
         self.phase = rng.uniform(0.0, 2.0 * math.pi)
         self.phase2 = rng.uniform(0.0, 2.0 * math.pi)
         self.wave = rng.uniform(0.115, 0.135)
+        # (centre as share of the width, half width m, depth m)
+        self.folds = [(0.15 + rng.uniform(-0.02, 0.02), 0.045, 0.015),
+                      (0.45 + rng.uniform(-0.03, 0.03), 0.080, 0.024),
+                      (0.78 + rng.uniform(-0.02, 0.02), 0.110, 0.031)]
+
+    def gathered(self, y, hang):
+        out = 0.0
+        for share, half, depth in self.folds:
+            t = (y - share * self.width) / (half * (0.6 + 0.4 * hang))
+            if abs(t) < 1.0:
+                out += depth * hang ** 1.2 * (1.0 - t * t) ** 2
+        return out
 
     def ends(self, frac, total):
-        return self.start_slant * frac, total - self.hem(frac)
+        end = total - self.hem(frac)
+        if self.style == "gravity":
+            # A fold uses cloth: the hem rises by about the depth of the fold above it.
+            end -= 1.2 * self.gathered(frac * self.width, 1.0)
+        return self.start_slant * frac, end
 
     def __call__(self, s, y, frac, x, z, nz):
         lift = 0.0
@@ -785,37 +973,82 @@ class Folds:
             if surf is not None:
                 lift = max(0.0, surf - self.seat_z)
         ripple = 0.003 * 0.5 * (1.0 + math.sin(2.0 * math.pi * y / 0.19 + self.phase2))
-        hang = min(1.0, max(0.0, (s - self.s_corner) / 0.32)) ** 1.4
-        fold = 0.5 * (1.0 + math.sin(2.0 * math.pi * y / self.wave + self.phase + 2.6 * (s - self.s_corner)))
-        return lift + (1.0 - hang) * ripple + (0.0015 + 0.021 * hang) * fold
+        hang = min(1.0, max(0.0, (s - self.s_corner) / 0.30))
+        if self.style == "waves":
+            fold = 0.5 * (1.0 + math.sin(2.0 * math.pi * y / self.wave + self.phase
+                                         + 2.6 * (s - self.s_corner)))
+            return lift + (1.0 - hang ** 1.4) * ripple + (0.0015 + 0.021 * hang ** 1.4) * fold
+        return lift + (1.0 - hang) * ripple + self.gathered(frac * self.width, hang)
+
+
+def wrap_corner(p_in, centre, radius, p_out):
+    """Corner point whose fillet of `radius` coincides with a circle (welt cord) that lies on
+    the right of the path p_in -> corner -> p_out, so the cloth rolls over the cord."""
+    def tangent(p, sign):
+        dx, dy = centre[0] - p[0], centre[1] - p[1]
+        d = math.hypot(dx, dy)
+        a = math.atan2(dy, dx) + sign * math.asin(radius / d)
+        return math.cos(a), math.sin(a)
+
+    u1 = tangent(p_in, 1.0)
+    u3 = tangent(p_out, -1.0)
+    det = u1[0] * (-u3[1]) + u3[0] * u1[1]
+    t = ((p_out[0] - p_in[0]) * (-u3[1]) + u3[0] * (p_out[1] - p_in[1])) / det
+    return (p_in[0] + u1[0] * t, p_in[1] + u1[1] * t)
+
+
+def _welt_centre(parts, name, side, y_range):
+    """Outermost centre-line point (x, z) of a welt cord on one side of an arm."""
+    v = next(p for p in parts if p["name"] == name)["verts"]
+    rings = [[sum(v[i + j][k] for j in range(10)) / 10 for k in range(3)] for i in range(0, len(v), 10)]
+    near = [c for c in rings if y_range[0] <= c[1] <= y_range[1]]
+    pick = max(near, key=lambda c: c[0]) if side > 0 else min(near, key=lambda c: c[0])
+    return (pick[0], max(c[2] for c in near))
+
+
+THROW_STYLE = "gravity"  # "waves" reproduces round 1 for the comparison in NOTES Round 2
 
 
 def throw_parts(parts, seed, sofa):
-    """Folded throw over the right arm: front fold edge slanted on the seat, uneven hem."""
+    """Folded throw over the right arm: it rests on the crown, rolls over both welt cords,
+    touches the bulging boxing and gathers into three uneven folds on the outer face."""
     d = SOFA
     rng = _rng(seed, "throw")
     a0, a1 = d["x"][1] - d["arm_w"], d["x"][1]
     seat = sofa["seats"]["R"]["solid"]
+    arm = next(p for p in parts if p["name"] == PREFIX + "sofa_arm_R")["solid"]
+    y_range = (3.16, 3.78)
     seat_z = 0.356
-    thickness, clear = 0.016, 0.004
-    # Lies on the seat (lifted onto its crown by Folds), turns up close to the inner face of
-    # the arm, over the rolled top and down the outer face; 4 mm air under the inner layer.
-    # Each top corner is two bends: clear of the welt cord, then along the rolled top panel.
-    inner, outer, top, shoulder = a0 - 0.007, a1 + 0.009, d["arm_top"] + 0.001, 0.497
-    silhouette = [(1.66, seat_z), (inner, seat_z), (inner, shoulder), (a0 + 0.04, top),
-                  (a1 - 0.04, top), (outer, shoulder), (outer, 0.08)]
-    radii = [0.0, 0.018, 0.008, 0.03, 0.03, 0.008, 0.0]
-    # Arc length where the silhouette turns down the outer face of the arm.
+    thickness, clear, cord = 0.016, 0.0015, 0.0042
+    welt_in = _welt_centre(parts, PREFIX + "sofa_arm_R_welt", -1, y_range)
+    welt_out = _welt_centre(parts, PREFIX + "sofa_arm_R_welt", 1, y_range)
+    sx, rho = arm["spine"][0], d["arm_w"] / 2 - arm["spine"][0]
+    bulge = 0.010
+    face_in, face_out = arm["loc"][0] - sx - rho - bulge, arm["loc"][0] + sx + rho + bulge
+    mid_z = arm["loc"][2] + 0.5 * (d["arm_top"] - d["plinth"])
+    top = d["arm_top"]
+    rise = (face_in + 0.0012, seat_z)
+    shoulder_in = (a0 + 0.045, top)
+    shoulder_out = (a1 - 0.045, top)
+    contact = (face_out, mid_z)
+    silhouette = [(1.66, seat_z), rise, wrap_corner(rise, welt_in, cord, shoulder_in), shoulder_in,
+                  shoulder_out, wrap_corner(shoulder_out, welt_out, cord, contact), contact,
+                  (face_out, 0.06)]
+    radii = [0.0, 0.016, cord, 0.025, 0.025, cord, 0.05, 0.0]
     base = fillet_profile(silhouette, radii)
     acc, s_corner = 0.0, 0.0
     for a, b in zip(base, base[1:]):
         acc += math.hypot(b[0] - a[0], b[1] - a[1])
-        if b[0] >= outer - 1e-9 and s_corner == 0.0:
+        # The hanging part starts where the path has rolled over the outer cord.
+        if b[0] > arm["loc"][0] and b[1] <= welt_out[1] + 0.002 and s_corner == 0.0:
             s_corner = acc
-    folds = Folds(rng, seat, seat_z, s_corner, lambda f: 0.20 + 0.07 * f - 0.08, 0.06)
-    mesh = drape(silhouette, radii, 0.5 * thickness + clear, (3.16, 3.78), thickness, folds)
+    width = y_range[1] - y_range[0]
+    folds = Folds(rng, seat, seat_z, s_corner, lambda f: 0.20 + 0.07 * f - 0.06, 0.06, width,
+                  THROW_STYLE)
+    mesh = drape(silhouette, radii, 0.5 * thickness + clear, y_range, thickness, folds)
+    rows = len(mesh[0]) // 2 // 49
     _part(parts, "throw", "detail", PREFIX + "fabric", mesh, soft=True, color=(0.20, 0.068, 0.036, 1.0),
-          drapes=[sofa["seats"]["R"]["name"], PREFIX + "sofa_arm_R"])
+          drapes=[sofa["seats"]["R"]["name"], PREFIX + "sofa_arm_R"], grid=(rows, 48))
 
 
 def _book(parts, name, size, centre, yaw, z, cover):
@@ -833,7 +1066,52 @@ def _book(parts, name, size, centre, yaw, z, cover):
     block = transform(block, rot, (centre[0], centre[1], z))
     rec = _part(parts, name, "detail", PREFIX + "fabric", cover_mesh, color=cover, obj=name)
     _part(parts, name + "_pages", "detail", PREFIX + "paper", block, obj=name, mount=rec["name"])
+    rec["frame"] = (rot, (centre[0], centre[1], z), size)
     return rec
+
+
+def _book_point(book, u, v, w):
+    rot, loc, _ = book["frame"]
+    return _add(_apply(rot, (u, v, w)), loc)
+
+
+def bookmark(parts, top_book, under_book, table_z):
+    """Ribbon marker: leaves the tail of the top book between the pages, drops over the
+    edge of the book below and lies on the table toward the camera, slightly curled."""
+    w2, d2, h2 = top_book["frame"][2]
+    exit_ = _book_point(top_book, 0.03, -0.5 * d2 - 0.0012, 0.5 * h2)
+    inside_ = _book_point(top_book, 0.03, -0.5 * d2 + 0.02, 0.5 * h2)
+    rot1, loc1, (w1, d1, h1) = under_book["frame"]
+    # Front edge of the lower book under the ribbon: solve its local u for this world x.
+    u = (exit_[0] - loc1[0] + 0.5 * d1 * rot1[0][1]) / rot1[0][0]
+    edge = _book_point(under_book, u, -0.5 * d1, h1)
+    lip = (exit_[0], edge[1] - 0.0007, edge[2] + 0.0003)
+    foot = (exit_[0] - 0.002, edge[1] - 0.0009, table_z + 0.0003)
+    path2 = [(inside_[1], inside_[2]), (exit_[1], exit_[2]), (lip[1], lip[2] + 0.004), (lip[1], foot[2]),
+             (foot[1] - 0.045, foot[2])]
+    prof = fillet_profile(path2, [0.0, 0.004, 0.003, 0.004, 0.0], 0.6)
+    # Only the run lying on the table curls sideways, so the strap stays flat on the
+    # surfaces and on the vertical drop (its wide side faces the camera there).
+    run = [p for p in prof if abs(p[1] - foot[2]) < 1e-9]
+    start = run[0][0] if run else prof[-1][0]
+    pts = []
+    for yy, zz, _, _ in prof:
+        f = max(0.0, (start - yy) / 0.045) if abs(zz - foot[2]) < 1e-9 else 0.0
+        pts.append((exit_[0] - 0.004 * f - 0.010 * f * f, yy, zz))
+    extra = [(pts[-1][0] - 0.010 * (k / 4.0) ** 2, pts[-1][1] - 0.006 * k, foot[2]) for k in range(1, 3)]
+    pts += extra
+    ribbon = tube(pts, [(1.0, 0.0, 0.0)] * len(pts), (0.003, 0.0002), 8, closed=False)
+    return _part(parts, "bookmark", "detail", PREFIX + "fabric", (ribbon[0], ribbon[1], None),
+                 color=(0.20, 0.022, 0.018, 1.0), soft=True, mount=top_book["name"])
+
+
+def _handle_radius(count):
+    """Flat ceramic strap, 12.4 x 7.6 mm, thickening toward both roots in the wall."""
+    def radius(i):
+        f = i / (count - 1)
+        grow = 1.0 + 0.35 * max(0.0, 1.0 - min(f, 1.0 - f) / 0.18) ** 2
+        return (0.0062 * grow, 0.0038 * grow)
+    return radius
 
 
 def books_and_mug(parts, table):
@@ -844,16 +1122,18 @@ def books_and_mug(parts, table):
     b2 = _book(parts, "book_2", (0.235, 0.165, 0.022), (1.43, 2.07), -6.5, top + 0.030 - 0.0006,
                (0.34, 0.20, 0.07, 1.0))
     b2["support"] = b1["name"]
+    bookmark(parts, b2, b1, top)
     # Turned mug: recessed foot ring, rounded rim, inner fillet; the handle roots in the wall.
     body = fillet_profile([(0.0, 0.002), (0.031, 0.002), (0.034, 0.0), (0.039, 0.0), (0.041, 0.006),
                            (0.041, 0.094), (0.0365, 0.094), (0.0365, 0.009), (0.0, 0.009)],
                           [0.0, 0.001, 0.0008, 0.0008, 0.002, 0.0018, 0.0018, 0.006, 0.0])
-    # Both ends start mid-wall (wall 36.5..41 mm) so the capped tube never shows inside.
-    loop = fillet_profile([(0.0385, 0.073), (0.060, 0.080), (0.074, 0.062), (0.073, 0.036),
-                           (0.058, 0.024), (0.0385, 0.022)], [0.0, 0.012, 0.012, 0.012, 0.012, 0.0])
+    # Round 2 handle: an open D with a thumb rest, a flat strap section and swollen roots,
+    # turned so its opening faces the camera. Both ends start mid-wall (36.5..41 mm).
+    loop = fillet_profile([(0.0385, 0.075), (0.059, 0.083), (0.072, 0.071), (0.073, 0.041),
+                           (0.061, 0.026), (0.0385, 0.022)], [0.0, 0.010, 0.014, 0.014, 0.010, 0.0])
     path = [(p[0], 0.0, p[1]) for p in loop]
-    handle = tube(path, [(0.0, 1.0, 0.0)] * len(path), 0.0055, 12, closed=False)
-    rot = rotation(rz=math.radians(-35.0))
+    handle = tube(path, [(0.0, 1.0, 0.0)] * len(path), _handle_radius(len(path)), 14, closed=False)
+    rot = rotation(rz=math.radians(-12.0))
     loc = (1.60, 1.84, top - 0.0003)
     mug = merge([sweep((0.0, 0.0), body), handle])
     _part(parts, "mug", "detail", PREFIX + "glaze", transform(mug, rot, loc), support=table["name"],
@@ -881,6 +1161,9 @@ def settle(verts, floor_z, solid, squish, y_free=-0.4, y_deep=0.4):
     return (0.0, hi, tz)
 
 
+PILLOW_STYLE = "stuffed"  # "dome" is the compared alternative, see NOTES Round 2
+
+
 def pillow_parts(parts, seed, sofa):
     """Two scatter cushions of different size, turned and leaning unevenly."""
     rng = _rng(seed, "pillows")
@@ -893,8 +1176,10 @@ def pillow_parts(parts, seed, sofa):
         m, q = _density(spine, rho, spacing=0.04)
         rot = _matmul(rotation(rz=math.radians(yaw + rng.uniform(-0.5, 0.5))),
                       _matmul(rotation(rx=math.radians(90.0 - lean)), rotation(rz=math.radians(roll))))
-        body, welts, _ = soft_block(spine, sec, idx, m, q, rot=rot, loc=(x, 3.9, 0.6),
-                                    warp=pillow_panels(0.5 * size, thick))
+        shape = pillow_shape(0.5 * size, thick, _rng(seed, name + "_shape"), PILLOW_STYLE,
+                             chop=0.12 if name == "pillow_B" and PILLOW_STYLE == "stuffed" else 0.0)
+        body, welts, _ = soft_block(spine, sec, idx, m, q, rot=rot, loc=(x, 3.9, 0.6), warp=shape,
+                                    pucker=dict(PUCKER, amp=0.0012, wave=0.06, phase=1.0))
         back = sofa["backs"][side]
         seat_z = top_height(sofa["seats"][side]["solid"], x, 3.9)
         every = merge([body] + [(w[0], w[1], None) for w in welts])
@@ -907,20 +1192,132 @@ def pillow_parts(parts, seed, sofa):
               color=colour, mount=rec["name"], obj=name)
 
 
+# ---------------------------------------------------------------- round 2: console, relief, lamp
+WALL_Y = 5.60
+CONSOLE = dict(x=(0.12, 3.18), y=(5.02, 5.58), z=(0.22, 0.56), plan_r=0.018, edge_r=0.003,
+               groove=(0.07, 0.006, 0.008), chamfer=0.016)
+
+
+def console_parts(parts):
+    """Built-in dark oak console on the back wall, identical in finish and home: one thin
+    shadow groove 70 mm under the top and a milled 16 mm chamfer along the lower edge."""
+    d = CONSOLE
+    (x0, x1), (y0, y1), (z0, z1) = d["x"], d["y"], d["z"]
+    pr, c = d["plan_r"], d["chamfer"]
+    # The plan radius exceeds chamfer and groove depth, so every profile ring keeps round
+    # corners and the analytic normals stay valid around the plan corners.
+    assert pr > c and pr > d["groove"][2]
+    spine = (0.5 * (x1 - x0) - pr, 0.5 * (y1 - y0) - pr)
+    e, height = min(spine), z1 - z0
+    gz, gh, gd = d["groove"]
+    g0, g1 = height - gz - 0.5 * gh, height - gz + 0.5 * gh
+    sec = fillet_profile([(-e, 0.0), (pr - c, 0.0), (pr, c), (pr, g0), (pr - gd, g0), (pr - gd, g1),
+                          (pr, g1), (pr, height), (-e, height)],
+                         [0.0, 0.002, 0.002, 0.0008, 0.0008, 0.0008, 0.0008, d["edge_r"], 0.0])
+    centre = (0.5 * (x0 + x1), 0.5 * (y0 + y1), z0)
+    mesh = transform(sweep(spine, sec), loc=centre)
+    _part(parts, "console", "console", "oak", mesh, solid=solid_info(spine, sec, loc=centre),
+          wall=WALL_Y)
+
+
+# Wall relief, home only: matte planes stepped off the wall plus one muted bronze disc.
+# (object, colour, centre x z, width height, corner radius, thickness, back face off the wall,
+#  in-plane turn in degrees)
+RELIEF_PLANES = (
+    ("relief_linen", (0.40, 0.355, 0.28, 1.0), (0.98, 1.70), (1.02, 1.30), 0.030, 0.012, 0.014, 0.0),
+    ("relief_charcoal", (0.032, 0.030, 0.029, 1.0), (1.62, 1.66), (0.34, 1.20), 0.170, 0.012, 0.038, 0.0),
+    ("relief_clay", (0.30, 0.105, 0.05, 1.0), (1.22, 1.215), (0.86, 0.42), 0.210, 0.014, 0.054, -6.0),
+    ("relief_charcoal", (0.032, 0.030, 0.029, 1.0), (2.08, 1.82), (0.05, 1.00), 0.025, 0.010, 0.025, 0.0),
+)
+RELIEF_DISC = dict(centre=(0.86, 1.92), radius=0.13, thick=0.012, back=0.040)
+# Hidden standoffs: (x, z, back face off the wall of the part they carry, wall side)
+RELIEF_PINS = ((0.65, 1.25, 0.014, None), (1.30, 1.25, 0.014, None), (0.65, 2.15, 0.014, None),
+               (1.30, 2.15, 0.014, None), (1.62, 1.30, 0.038, None), (1.62, 2.02, 0.038, None),
+               (2.08, 1.55, 0.025, None), (2.08, 2.10, 0.025, None),
+               (1.00, 1.22, 0.054, 0.026), (1.40, 1.22, 0.054, 0.026), (0.86, 1.92, 0.040, 0.026))
+
+
+def _wall_slab(centre, size, plan_r, thick, back, turn, edge=0.0025):
+    w, h = size
+    spine = (0.5 * w - plan_r, 0.5 * h - plan_r)
+    e = min(spine)
+    sec = fillet_profile([(-e, 0.0), (plan_r, 0.0), (plan_r, thick), (-e, thick)], [0.0, edge, edge, 0.0])
+    rot = _matmul(rotation(rx=0.5 * math.pi), rotation(rz=math.radians(turn)))
+    return transform(sweep(spine, sec), rot, (centre[0], WALL_Y - back, centre[1]))
+
+
+def relief_parts(parts):
+    for name, colour, centre, size, plan_r, thick, back, turn in RELIEF_PLANES:
+        _part(parts, name + ("_bar" if size[0] < 0.1 else ""), "relief", PREFIX + "matte",
+              _wall_slab(centre, size, plan_r, thick, back, turn), obj=name, color=colour, wall=WALL_Y)
+    d = RELIEF_DISC
+    _part(parts, "relief_disc", "relief", PREFIX + "bronze",
+          _wall_slab(d["centre"], (2 * d["radius"],) * 2, d["radius"], d["thick"], d["back"], 0.0, 0.003),
+          wall=WALL_Y)
+    pins = []
+    for x, z, back, front_of in RELIEF_PINS:
+        # From the back of the part it carries to the wall (0.2 mm short) or to the plane behind.
+        near = WALL_Y - back - OVERLAP
+        far = WALL_Y - 0.0002 if front_of is None else WALL_Y - front_of + OVERLAP
+        sec = fillet_profile([(0.0, 0.0), (0.02, 0.0), (0.02, far - near), (0.0, far - near)],
+                             [0.0, 0.001, 0.001, 0.0], HIDDEN)
+        pin = sweep((0.0, 0.0), sec, distance=HIDDEN)
+        pins.append(transform(pin, rotation(rx=-0.5 * math.pi), (x, near, z)))
+    _part(parts, "relief_pins", "relief", PREFIX + "matte", merge(pins), obj="relief_charcoal",
+          color=RELIEF_PLANES[1][1], wall=WALL_Y)
+
+
+LAMP = dict(centre=(2.64, 4.40), base=(0.058, 0.028), stem=0.008, collar=(0.040, 1.392, 1.41),
+            tube=(0.055, 0.0025, 1.41, 1.85), socket=1.50)
+
+
+def lamp_parts(parts):
+    """Floor lamp body only: steel puck, slim stem, collar and an open opal tube around
+    (2.64, 4.40, 1.63); the light inside belongs to unit 08. Stays at x <= 2.70."""
+    d = LAMP
+    cx, cy = d["centre"]
+    (br, bh), sr = d["base"], d["stem"]
+    cr, c0, c1 = d["collar"]
+    ro, wall, t0, t1 = d["tube"]
+    base = fillet_profile([(0.0, 0.0), (br, 0.0), (br, bh), (0.0, bh)], [0.0, 0.002, 0.004, 0.0])
+    stem = fillet_profile([(0.0, bh - OVERLAP), (sr, bh - OVERLAP), (sr, d["socket"]), (0.0, d["socket"])],
+                          [0.0, 0.001, 0.003, 0.0])
+    collar = fillet_profile([(0.0, c0), (cr, c0), (cr, c1 + OVERLAP), (0.0, c1 + OVERLAP)],
+                            [0.0, 0.001, 0.002, 0.0])
+    at = (cx, cy, 0.0)
+    rec = _part(parts, "lamp_base", "lamp", "aluminum", transform(sweep((0.0, 0.0), base), loc=at),
+                obj="lamp_body", floor=True, solid=solid_info((0.0, 0.0), base, loc=at))
+    _part(parts, "lamp_stem", "lamp", "aluminum", transform(sweep((0.0, 0.0), stem), loc=at),
+          obj="lamp_body", mount=rec["name"])
+    _part(parts, "lamp_collar", "lamp", "aluminum", transform(sweep((0.0, 0.0), collar), loc=at),
+          obj="lamp_body", mount=PREFIX + "lamp_stem")
+    ri, r = ro - wall, 0.5 * wall - 1e-4
+    mid = 0.5 * (t0 + t1)
+    loop = fillet_profile([(ro, mid), (ro, t1), (ri, t1), (ri, t0), (ro, t0), (ro, mid - 0.01)],
+                          [0.0, r, r, r, r, 0.0])
+    _part(parts, "lamp_diffuser", "lamp", PREFIX + "opal",
+          transform(sweep((0.0, 0.0), loop[:-1], closed=True), loc=at), mount=PREFIX + "lamp_collar",
+          ring=True)
+
+
 # ---------------------------------------------------------------- plan
 def plan(stage, seed=1729):
-    """Every part for a stage. shell and drawing get nothing; finish only the island."""
+    """Every part for a stage. shell and drawing get nothing; finish the island and the
+    console; home adds the sofa group, table, details, wall relief and floor lamp body."""
     if stage not in STAGES:
         raise ValueError("unknown stage %r" % (stage,))
     parts = []
     if stage in ("finish", "home"):
         island_parts(parts)
+        console_parts(parts)
     if stage == "home":
         sofa = sofa_parts(parts)
         table = table_parts(parts)
         throw_parts(parts, seed, sofa)
         books_and_mug(parts, table)
         pillow_parts(parts, seed, sofa)
+        relief_parts(parts)
+        lamp_parts(parts)
     return parts
 
 
@@ -932,6 +1329,12 @@ ACCENTS = {
                             sheen_roughness=0.38, object_color=True),
     PREFIX + "paper": dict(base=(0.50, 0.46, 0.38), roughness=0.86),
     PREFIX + "glaze": dict(base=(0.56, 0.52, 0.45), roughness=0.40, coat=1.0, coat_roughness=0.06),
+    # Round 2. Matte relief planes take burnt clay, charcoal or linen from the object colour.
+    PREFIX + "matte": dict(base=(0.30, 0.25, 0.20), roughness=0.92, object_color=True),
+    # Muted brushed bronze: metallic, base luminance 0.15 against 0.56 for a polished gold.
+    PREFIX + "bronze": dict(base=(0.23, 0.15, 0.08), roughness=0.42, metallic=1.0),
+    # Milky opal diffuser: a translucent lobe mixed with a soft dielectric, no emission here.
+    PREFIX + "opal": dict(base=(0.86, 0.84, 0.80), roughness=0.35, translucent=(0.92, 0.90, 0.86), mix=0.55),
 }
 
 
@@ -962,7 +1365,7 @@ def _accent(bpy, name):
             socket.default_value = value
 
     put("Base Color", tuple(spec["base"]) + (1.0,))
-    put("Metallic", 0.0)
+    put("Metallic", spec.get("metallic", 0.0))
     put("Roughness", spec["roughness"])
     if "sheen" in spec:
         put("Sheen Weight", spec["sheen"])
@@ -974,6 +1377,16 @@ def _accent(bpy, name):
         info = nodes.new("ShaderNodeObjectInfo")
         info.location = (bsdf.location[0] - 260, bsdf.location[1])
         links.new(info.outputs["Color"], bsdf.inputs["Base Color"])
+    if "translucent" in spec:
+        out = next((n for n in nodes if n.type == "OUTPUT_MATERIAL"), None)
+        out = out or nodes.new("ShaderNodeOutputMaterial")
+        lobe = nodes.new("ShaderNodeBsdfTranslucent")
+        lobe.inputs["Color"].default_value = tuple(spec["translucent"]) + (1.0,)
+        mix = nodes.new("ShaderNodeMixShader")
+        mix.inputs["Fac"].default_value = spec["mix"]
+        links.new(bsdf.outputs["BSDF"], mix.inputs[1])
+        links.new(lobe.outputs["BSDF"], mix.inputs[2])
+        links.new(mix.outputs["Shader"], out.inputs["Surface"])
     return mat
 
 
@@ -1057,6 +1470,30 @@ def _check_room(parts, spec):
                 raise ValueError("%s leaves the room along %s" % (p["name"], axis))
 
 
+def _check_continuity(spec):
+    """Round 2 fixes the round 1 sizes in spec.continuity; an old spec has no such block.
+    Refuse to build silently different furniture if the shared numbers move."""
+    c = (spec or {}).get("continuity")
+    if not c:
+        return
+    pairs = []
+    if "sofa" in c:
+        pairs += [(c["sofa"]["x"], SOFA["x"]), (c["sofa"]["y"], SOFA["y"])]
+    if "island" in c:
+        pairs += [(c["island"]["x"], ISLAND["x"]), (c["island"]["y"], ISLAND["y"]),
+                  ([c["island"].get("top_z", ISLAND["height"])], [ISLAND["height"]])]
+    if "table" in c:
+        t = c["table"]
+        pairs += [(t["center_xy"], TABLE["centre"]), (t["size_xy"], [2 * h for h in TABLE["half"]]),
+                  ([t["top_z"]], [TABLE["top"]]), ([t.get("corner_radius", TABLE["plan_r"])], [TABLE["plan_r"]])]
+    for shared, own in pairs:
+        if any(abs(a - b) > 0.005 for a, b in zip(shared, own)):
+            raise ValueError("spec.continuity %s differs from unit 06 %s" % (shared, own))
+    tree = c.get("tree")
+    if tree and tree["center"][0] - tree["radius"] < TREE_STRIP_X:
+        raise ValueError("tree footprint reaches the furniture strip")
+
+
 def build(ctx):
     """Create the furniture for ctx['stage'] inside ctx['collection'] and return the objects."""
     stage = ctx["stage"]
@@ -1065,6 +1502,7 @@ def build(ctx):
     if stage in ("shell", "drawing"):
         return []
     spec = ctx.get("spec") or {}
+    _check_continuity(spec)
     parts = plan(stage, spec.get("seed", 1729))
     _check_room(parts, spec)
     grouped = {}

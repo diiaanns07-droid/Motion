@@ -12,9 +12,22 @@ HERE = Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("unit_06_under_test", HERE / "build.py")
 U = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(U)
+_mspec = importlib.util.spec_from_file_location("unit_06_measure", HERE / "measure.py")
+M = importlib.util.module_from_spec(_mspec)
+_mspec.loader.exec_module(M)
 
 ROOM = dict(x=(-6.0, 6.0), y=(0.0, 5.6), z=(0.0, 3.1))
 SPEC = dict(seed=1729, room=ROOM)
+# spec.continuity from the round 2 base; the old base has none and must still build.
+CONTINUITY = {
+    "island": {"x": [-3.5, -0.9], "y": [3.0, 4.3], "top_z": 0.92},
+    "sofa": {"x": [-0.58, 2.38], "y": [3.02, 4.40], "seat_z": 0.37, "back_z": 0.70},
+    "table": {"center_xy": [1.2, 2.0], "size_xy": [1.16, 0.68], "top_z": 0.40, "corner_radius": 0.24},
+    "tree": {"center": [3.65, 2.75, 0], "height": 2.36, "radius": 0.82},
+    "hero": {"center": [3.40, 2.38, 1.34], "radius": 0.085},
+}
+SPEC_R2 = dict(SPEC, continuity=CONTINUITY)
+GOLD = (0.82, 0.52, 0.18)  # polished gold of the pilot hero ball, for the darker-accent check
 HOME = U.plan("home")
 FINISH = U.plan("finish")
 BY_NAME = {p["name"]: p for p in HOME}
@@ -90,7 +103,7 @@ class Geometry(unittest.TestCase):
                          for i in range(len(face))}
                 chi = len(used) - len(edges) + len(comp)
                 self.assertGreater(signed_volume(v, comp), 0.0, p["name"] + " inward or open")
-                self.assertEqual(chi, 0 if p["welt"] else 2, p["name"])
+                self.assertEqual(chi, 0 if p["welt"] or p.get("ring") else 2, p["name"])
 
     def test_analytic_normals_agree_with_faces(self):
         for p in HOME:
@@ -134,14 +147,16 @@ class Stages(unittest.TestCase):
         with self.assertRaises(ValueError):
             U.plan("night")
 
-    def test_finish_has_only_the_island(self):
+    def test_finish_has_island_and_console_only(self):
         self.assertTrue(FINISH)
-        self.assertEqual({p["group"] for p in FINISH}, {"island"})
-        self.assertEqual({p["group"] for p in HOME}, {"island", "sofa", "table", "detail"})
+        self.assertEqual({p["group"] for p in FINISH}, {"island", "console"})
+        self.assertEqual({p["group"] for p in HOME},
+                         {"island", "console", "sofa", "table", "detail", "relief", "lamp"})
 
-    def test_island_identical_in_finish_and_home(self):
-        island = [p for p in HOME if p["group"] == "island"]
-        self.assertEqual(digest(island), digest(FINISH))
+    def test_island_and_console_identical_in_finish_and_home(self):
+        for group in ("island", "console"):
+            self.assertEqual(digest([p for p in HOME if p["group"] == group]),
+                             digest([p for p in FINISH if p["group"] == group]), group)
 
     def test_deterministic_and_seed_only_moves_details(self):
         self.assertEqual(digest(U.plan("home")), digest(HOME))
@@ -153,7 +168,7 @@ class Stages(unittest.TestCase):
     def test_three_asymmetric_details(self):
         details = {p["object"] for p in HOME if p["group"] == "detail"}
         kinds = {name.split("_")[1] for name in details}
-        self.assertEqual(kinds, {"throw", "book", "mug", "pillow"})
+        self.assertEqual(kinds, {"throw", "book", "bookmark", "mug", "pillow"})
         a, b = BY_NAME["06_pillow_A"], BY_NAME["06_pillow_B"]
         size = lambda p: [hi - lo for lo, hi in zip(*U.bounds(p["verts"]))]
         self.assertNotAlmostEqual(size(a)[2], size(b)[2], places=2)
@@ -183,13 +198,19 @@ class Placement(unittest.TestCase):
         self.assertWithin(tl, th, ((lo[0], hi[0]), (lo[1], hi[1])), "table set")
 
     def test_tree_strip_and_walls(self):
-        lo, hi = U.bounds([v for p in HOME for v in p["verts"]])
-        self.assertLessEqual(hi[0], U.TREE_STRIP_X - 0.2)
+        everything = [v for p in HOME for v in p["verts"]]
+        # The strip x > 2.7 stays free wherever y < 4.9; only the wall console passes behind.
+        self.assertFalse([v for v in everything if v[0] > U.TREE_STRIP_X and v[1] < 4.9])
+        lo, hi = U.bounds(everything)
         self.assertGreaterEqual(lo[0], ROOM["x"][0] + 0.5)
-        self.assertLessEqual(hi[1], ROOM["y"][1] - 0.5)
+        self.assertLessEqual(hi[1], ROOM["y"][1] + EPS)
         self.assertGreaterEqual(lo[1], 1.0)
-        self.assertLessEqual(hi[2], 1.0)
+        self.assertLessEqual(hi[2], 2.47 + EPS)
         self.assertGreaterEqual(lo[2], -EPS)
+        tree = CONTINUITY["tree"]
+        r2 = (tree["radius"] + 0.05) ** 2
+        self.assertFalse([v for v in everything
+                          if (v[0] - tree["center"][0]) ** 2 + (v[1] - tree["center"][1]) ** 2 < r2])
         U._check_room(HOME, SPEC)
         with self.assertRaises(ValueError):
             U._check_room(HOME, dict(room=dict(x=(-6, 2.0), y=(0, 5.6), z=(0, 3.1))))
@@ -265,6 +286,150 @@ class Placement(unittest.TestCase):
         self.assertAlmostEqual(fronts[0][1] - U.ISLAND_ZONE[1][0], 0.30, places=6)
 
 
+def tris(parts):
+    return sum(len(f) - 2 for p in parts for f in p["faces"])
+
+
+class Round2(unittest.TestCase):
+    def test_console_box_groove_and_milled_edge(self):
+        c, box = BY_NAME["06_console"], U.CONSOLE
+        lo, hi = U.bounds(c["verts"])
+        for k, axis in enumerate("xyz"):
+            self.assertAlmostEqual(lo[k], box[axis][0], places=6)
+            self.assertAlmostEqual(hi[k], box[axis][1], places=6)
+        front, gz = lo[1], box["z"][1] - box["groove"][0]
+        # Deepest point of the groove band on the room side: its inner face, gd behind the front.
+        x0, x1 = box["x"][0] + box["plan_r"] - 1e-6, box["x"][1] - box["plan_r"] + 1e-6
+        groove = [v for v in c["verts"] if abs(v[2] - gz) <= 0.5 * box["groove"][1] and v[1] < 5.3
+                  and x0 <= v[0] <= x1]
+        self.assertAlmostEqual(max(v[1] for v in groove) - front, box["groove"][2], delta=0.0005)
+        bottom = [v for v in c["verts"] if abs(v[2] - box["z"][0]) < 1e-9 and v[1] < 5.3]
+        self.assertAlmostEqual(min(v[1] for v in bottom) - front, box["chamfer"], delta=0.0015)
+        self.assertAlmostEqual(U.WALL_Y - hi[1], 0.02, places=6)
+        self.assertGreater(lo[1], 4.9)
+
+    def test_relief_layers_and_air_above_sofa(self):
+        relief = [p for p in HOME if p["group"] == "relief"]
+        pts = [v for p in relief for v in p["verts"]]
+        lo, hi = U.bounds(pts)
+        self.assertGreaterEqual(lo[0], 0.40 - EPS)
+        self.assertLessEqual(hi[0], 2.25 + EPS)
+        self.assertGreaterEqual(lo[2], 0.98 - EPS)
+        self.assertLessEqual(hi[2], 2.47 + EPS)
+        self.assertLessEqual(hi[1], U.WALL_Y)
+        self.assertGreater(hi[1], U.WALL_Y - 0.0005)
+        self.assertGreater(lo[1], U.WALL_Y - 0.08)
+        planes = [p for p in relief if p["material"] == "06_matte" and "pins" not in p["name"]]
+        self.assertTrue(3 <= len(planes) <= 5)
+        fronts = {round(min(v[1] for v in p["verts"]), 4) for p in planes + [BY_NAME["06_relief_disc"]]}
+        self.assertGreaterEqual(len(fronts), 4)
+        soft = [v for p in HOME if p["name"].startswith(("06_sofa_back", "06_pillow")) for v in p["verts"][::5]]
+        for f in (250, 279, 288):
+            bottom = max(M.project(f, v)[1] for v in pts[::5])
+            top = min(M.project(f, v)[1] for v in soft)
+            self.assertGreater((top - bottom) * M.HEIGHT, 25.0, f)
+
+    def test_relief_accent_darker_than_hero_ball(self):
+        lum = lambda c: 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+        bronze = U.ACCENTS["06_bronze"]
+        self.assertLess(lum(bronze["base"]), 0.5 * lum(GOLD))
+        self.assertGreater(bronze["roughness"], 0.3)
+        self.assertGreaterEqual(U.ACCENTS["06_matte"]["roughness"], 0.85)
+
+    def test_lamp_body_only(self):
+        diff = BY_NAME["06_lamp_diffuser"]
+        lo, hi = U.bounds(diff["verts"])
+        centre = tuple(0.5 * (a + b) for a, b in zip(lo, hi))
+        self.assertLess(math.dist(centre, (2.64, 4.40, 1.63)), 0.02)
+        lamp = [v for p in HOME if p["group"] == "lamp" for v in p["verts"]]
+        self.assertLessEqual(max(v[0] for v in lamp), U.TREE_STRIP_X)
+        self.assertAlmostEqual(U.bounds(BY_NAME["06_lamp_base"]["verts"])[0][2], 0.0, delta=EPS)
+        self.assertTrue(diff["ring"])
+        self.assertNotIn("emission", U.ACCENTS["06_opal"])
+
+    def test_sofa_uneven_fill_sag_and_seams(self):
+        spread_l, top_l, _ = M.top_line(BY_NAME["06_sofa_back_L"])
+        spread_r, top_r, _ = M.top_line(BY_NAME["06_sofa_back_R"])
+        self.assertGreater(spread_r - spread_l, 5.0)
+        self.assertGreater(top_l - top_r, 0.003)
+        self.assertLess(abs(top_l - CONTINUITY["sofa"]["back_z"]), 0.012)
+        seat_l = U.bounds(BY_NAME["06_sofa_seat_L"]["verts"])[1][2]
+        seat_r = U.bounds(BY_NAME["06_sofa_seat_R"]["verts"])[1][2]
+        self.assertGreater(seat_r - seat_l, 0.003)
+        self.assertLess(abs(seat_r - CONTINUITY["sofa"]["seat_z"]), 0.005)
+        # Seam tension: the top welt is pulled in and out along the seam instead of running
+        # as a ruled offset of the cushion outline.
+        seat = BY_NAME["06_sofa_seat_R"]["solid"]
+        cord = BY_NAME["06_sofa_seat_R_welt"]["verts"]
+        offsets = []
+        for i in range(0, len(cord), 10):
+            c = [sum(cord[i + j][k] for j in range(10)) / 10 for k in range(3)]
+            local = U._apply(U._transpose(seat["rot"]), U._sub(c, seat["loc"]))
+            if local[2] > 0.1:
+                dx, dy = abs(local[0]) - seat["spine"][0], abs(local[1]) - seat["spine"][1]
+                offsets.append(math.hypot(max(dx, 0.0), max(dy, 0.0)))
+        self.assertGreater(max(offsets) - min(offsets), 0.0015)
+
+    def test_pillows_round_and_irregular(self):
+        for name in ("pillow_A", "pillow_B"):
+            m = M.pillow_softness(BY_NAME["06_" + name], BY_NAME["06_%s_welt" % name])
+            self.assertGreater(m["concavity"], 0.03, name)
+            self.assertGreater(m["corner_spread"], 0.005, name)
+            self.assertLess(m["flat_share_8deg"], 0.16, name)
+        rng = lambda: U._rng(1, "x")
+        plain = U.pillow_shape(0.2, 0.13, rng(), "stuffed")((0.0, 0.2, 0.0))
+        chopped = U.pillow_shape(0.2, 0.13, rng(), "stuffed", chop=0.12)((0.0, 0.2, 0.0))
+        self.assertGreater(plain[1] - chopped[1], 0.02)
+
+    def test_throw_rolls_over_cord_into_uneven_folds(self):
+        f = M.folds(BY_NAME["06_throw"])
+        self.assertIn(f["folds"], (2, 3))
+        self.assertGreater(max(f["widths_m"]) / min(f["widths_m"]), 1.5)
+        self.assertGreater(f["hem_rise_mm"], 75.0)
+        gaps = M.throw_gaps(U, BY_NAME["06_throw"], BY_NAME)
+        for zone in ("arm top", "outer face"):
+            self.assertGreaterEqual(gaps[zone]["min_mm"], 1.0, zone)
+            self.assertLessEqual(gaps[zone]["min_mm"], 3.0, zone)
+        self.assertLessEqual(gaps["outer face"]["median_mm"], 8.0)
+
+    def test_bookmark_and_mug_handle(self):
+        r = BY_NAME["06_bookmark"]
+        lo = U.bounds(r["verts"])[0]
+        self.assertGreaterEqual(lo[2], U.TABLE["top"] - EPS)
+        self.assertLess(lo[2], U.TABLE["top"] + 0.0005)
+        self.assertEqual(max(U.inside(BY_NAME["06_table_top"]["solid"], v) for v in r["verts"]), 0.0)
+        mug = BY_NAME["06_mug"]["solid"]["rot"]
+        loop_normal = U._apply(mug, (0.0, 1.0, 0.0))
+        self.assertGreater(abs(loop_normal[1]), math.cos(math.radians(15.0)))
+
+    def test_continuity_guard_old_and_new_base(self):
+        U._check_continuity(SPEC)
+        U._check_continuity(SPEC_R2)
+        moved = dict(CONTINUITY, sofa=dict(CONTINUITY["sofa"], x=[-0.50, 2.38]))
+        with self.assertRaises(ValueError):
+            U._check_continuity(dict(SPEC, continuity=moved))
+        ctx = context("finish")
+        ctx.update(spec=SPEC_R2, exposure=-1.05)
+        self.assertTrue(U.build(ctx))
+
+    def test_compared_variants_still_build_closed(self):
+        for attr, value, name in (("PILLOW_STYLE", "dome", "06_pillow_B"), ("THROW_STYLE", "waves", "06_throw"),
+                                  ("TABLE_EDGE_STYLE", "A", "06_table_top")):
+            old = getattr(U, attr)
+            setattr(U, attr, value)
+            try:
+                part = next(p for p in U.plan("home") if p["name"] == name)
+            finally:
+                setattr(U, attr, old)
+            edges = Counter((f[i], f[(i + 1) % len(f)]) for f in part["faces"] for i in range(len(f)))
+            self.assertTrue(all(edges.get((b, a)) == 1 for (a, b) in edges), name)
+
+    def test_triangle_budget(self):
+        self.assertLess(tris(HOME), 200000)
+        hidden = [p for p in HOME if p["name"].startswith(("06_table_leg", "06_table_foot"))]
+        self.assertLess(tris(hidden), 2720)
+
+
 # ---------------------------------------------------------------- fake bpy for build(ctx)
 PRINCIPLED = ("Base Color", "Metallic", "Roughness", "IOR", "Alpha", "Normal", "Weight",
               "Subsurface Weight", "Subsurface Radius", "Subsurface Scale", "Specular IOR Level",
@@ -281,14 +446,20 @@ class Socket:
 
 class Sockets(dict):
     def __init__(self, names):
-        super().__init__((n, Socket(n)) for n in names)
+        self.order = [Socket(n) for n in names]
+        super().__init__((s.name, s) for s in reversed(self.order))
+
+    def __getitem__(self, key):
+        return self.order[key] if isinstance(key, int) else super().__getitem__(key)
 
 
 class Node:
     KINDS = {"ShaderNodeBsdfPrincipled": ("BSDF_PRINCIPLED", PRINCIPLED, ("BSDF",)),
              "ShaderNodeOutputMaterial": ("OUTPUT_MATERIAL", ("Surface", "Volume", "Displacement"), ()),
              "ShaderNodeObjectInfo": ("OBJECT_INFO", (), ("Location", "Color", "Alpha", "Object Index",
-                                                         "Material Index", "Random"))}
+                                                         "Material Index", "Random")),
+             "ShaderNodeBsdfTranslucent": ("BSDF_TRANSLUCENT", ("Color", "Normal", "Weight"), ("BSDF",)),
+             "ShaderNodeMixShader": ("MIX_SHADER", ("Fac", "Shader", "Shader"), ("Shader",))}
 
     def __init__(self, kind):
         self.type, ins, outs = self.KINDS[kind]
@@ -447,12 +618,15 @@ class BlenderAdapter(unittest.TestCase):
             self.assertEqual((len(data.meshes), len(data.objects), len(data.materials)), (0, 0, 0))
             self.assertEqual(len(ctx["collection"].objects), 0)
 
-    def test_finish_builds_island_objects_only(self):
+    def test_finish_builds_island_and_console_only(self):
         ctx = context("finish")
         objects = U.build(ctx)
         self.assertEqual({o.name for o in objects}, {p["object"] for p in FINISH})
         self.assertEqual(len(ctx["bpy"].data.materials), 0)
-        self.assertTrue(all(o.name.startswith("06_island") for o in objects))
+        self.assertTrue(all(o.name.startswith(("06_island", "06_console")) for o in objects))
+        console = next(o for o in objects if o.name == "06_console")
+        self.assertIs(console.data.materials[0], ctx["materials"]["oak"])
+        self.assertIsNotNone(console.data.custom_normals)
 
     def test_home_objects_meshes_and_materials(self):
         ctx = context("home")
@@ -487,6 +661,11 @@ class BlenderAdapter(unittest.TestCase):
         sheen = next(n for n in fabric.nodes if n.type == "BSDF_PRINCIPLED").inputs["Sheen Weight"]
         self.assertEqual(sheen.default_value, 0.55)
         self.assertTrue(any(a.name == "Color" and b.name == "Base Color" for a, b in fabric.links))
+        opal = accents["06_opal"].node_tree
+        self.assertTrue(any(n.type == "BSDF_TRANSLUCENT" for n in opal.nodes))
+        self.assertTrue(any(a.name == "Shader" and b.name == "Surface" for a, b in opal.links))
+        self.assertIs(by["06_console"].data.materials[0], library["oak"])
+        self.assertEqual([m.name for m in by["06_lamp_body"].data.materials], ["lib_aluminum"])
 
     def test_second_build_reuses_accents(self):
         bpy = Bpy()
