@@ -1,16 +1,19 @@
 """10 · Spatial drawing for the drawing stage.
 
 Thin warm-white 3D linework that previews the next interior stage over the bare
-concrete, in world space and seen in perspective. One focus: the stone edge of the
-island inks itself in between source frames 66 and 110. Everything else stays at a
-second or third weight: the island build-up with its four real fronts, the sofa and
-table envelopes, one main dimension 2600 and a secondary 2960, one opening arc,
-dash-dot grid axes and the light line inside the ceiling niche. Sizes come from
-spec.continuity, with the same numbers as a fallback for the round-1 spec.
+concrete, in world space and seen in perspective. One focus: a single pen inks the stone
+edge of the island between source frames 66 and 110: up the stone cheek, a stop at the
+corner, then along the front edge. The one dimension, 2600, sits in the plane of that
+front under the stone, next to the cheek, at the same weight as the edge. Everything else
+stays at a second or third weight: the island outline and build-up with its four real
+fronts, the sofa and table envelopes, one opening arc, dash-dot grid axes and the light
+line inside the ceiling niche. Sizes come from spec.continuity, with the same numbers as
+a fallback for the round-1 spec.
 
 The plan and the tube meshes are computed in pure Python, so they can be checked
 without Blender. build(ctx) only stores them as meshes in ctx["collection"], keys one
-object colour for the reveal and creates nothing in the other stages.
+object colour for the reveal and creates nothing in the other stages: no graphics in
+home, at the hold on 288 or in the close-up after it.
 """
 import math
 import zlib
@@ -47,7 +50,7 @@ REF_WIDTH = 1920
 TIER_PX = {"w1": 3.2, "w2": 2.0, "w3": 1.5}
 TIER_ID = {"w1": 0, "w2": 1, "w3": 2}
 INK_WEIGHT = {"w1": 1.0, "w2": 0.45, "w3": 0.25}
-GROUP_INK = {"edge": "w1", "furniture": "w2", "dimensions": "w2", "labels": "w2",
+GROUP_INK = {"edge": "w1", "furniture": "w2", "dimensions": "w2", "labels": "w1",
              "openings": "w3", "axes": "w3", "services": "w3"}
 GROUPS = tuple(GROUP_INK)
 SIDES = 8
@@ -60,25 +63,31 @@ R_LYING = OFFSET[1] - CLEARANCE
 AXIS = (0.50, 0.09, 0.09, 0.09)  # dash-dot
 HIDDEN = (0.16, 0.06)  # dashed
 
-# Layout.
-DIM_Z = 1.10  # main dimension above the stone edge, in the plane of the island front
-SOFA_DIM_Z = 0.20  # secondary dimension across the sofa front, below the seat edge
-AXIS_START_Y = 2.40  # floor part starts under the lower frame edge
+# Layout. The one dimension lies in the plane of the island front (y of the stone edge):
+# its line under the stone, its value between that line and the stone, next to the cheek.
+DIM_Z = 0.70  # dimension line, 0.16 under the slab and over the fronts
+LABEL_GAP = 0.025  # value above its line
+LABEL_FROM_END = 0.48  # centre of the value from the outer face of the stone cheek
+TEXT_H = 0.09  # digit height: 16 px at 960 across the island, the round-2 0.075 was 13.5
+TEXT_STROKE = 0.10  # stroke width over digit height, GOST 2.304 type B
+JOINT_CLEAR = 0.10  # joints of the fronts stop this far under the dimension line
 AXIS_GAP = 0.10  # axes stop under the soffit
 NICHE_RISE = 0.04  # light line on the far wall inside the strip seen under the soffit
 EXTEND = 0.04  # dimension and extension line overshoot
 TICK = 0.06
-TEXT_H, SOFA_TEXT_H = 0.075, 0.06
 ARC_Z = 0.5  # opening arc at half the front height: at its bottom edge it ran 11 px from the frame
 
 # Reveal of the stone edge, keyed on absolute source frames at 60 fps, played both ways.
 REVEAL = (66, 110)
 REVEAL_SOFT = 1.0  # frames of soft pen tip
 REVEAL_ATTR = "10_reveal"
-# Frames at which the pen passes the corners: it rises along the waterfall, picks up the
-# receding end, runs along back and front toward the free end as the post uncovers them
-# and closes the free end last. FR is passed twice: as the start of the end and of the front.
-PEN = {"foot": 67, "FR": 70, "BR": 80, "front": 80, "BL": 106, "FL": 109}
+# One pen, one edge at a time. It rises up the stone cheek with a soft start and stops at
+# the corner, passes the slab joint slowly and runs along the front edge to the free end,
+# where it stops again. Each stroke follows smootherstep, so speed and acceleration are
+# zero at both ends. Frames are absolute; the free end is behind post -2.4 until 110.
+PEN = {"foot": 67, "corner": 76, "end": 109}  # peaks 68 and 53 px/frame against the scene
+PEN_STEP = 0.5  # frames between attribute samples along a stroke
+LABEL_DELAY = 1.0  # the value appears this many frames after the pen passes over each digit
 
 INK = (1.0, 0.86, 0.69)  # warm white emission, scene linear
 INK_ALBEDO = (0.80, 0.72, 0.60)
@@ -114,6 +123,62 @@ def revealed(alpha, value):
     """Shader gate, evaluated as the material does it: 1 drawn, 0 not yet."""
     f0, f1 = REVEAL
     return min(1.0, max(0.0, (alpha - value) * (f1 - f0) / REVEAL_SOFT + 0.5))
+
+
+def smootherstep(t):
+    """0 to 1 with zero speed and zero acceleration at both ends."""
+    t = min(1.0, max(0.0, t))
+    return t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+
+
+def pen_strokes(spec):
+    """The pen's strokes as (start, end, first frame, last frame), all in the plane of the front."""
+    isl = island_frame(continuity(spec))
+    (x0, x1), y0, top = isl["x"], isl["y"][0], isl["top"]
+    foot = (x1, y0, lift(pen(spec, "w1", [(x1, y0, 0.0)])))
+    corner, end = (x1, y0, top), (x0, y0, top)
+    return [(foot, corner, PEN["foot"], PEN["corner"]), (corner, end, PEN["corner"], PEN["end"])]
+
+
+def pen_position(spec, frame):
+    """Where the pen is at a frame: a pure function, the same forward and backward."""
+    strokes = pen_strokes(spec)
+    if frame <= strokes[0][2]:
+        return strokes[0][0]
+    for a, b, f0, f1 in strokes:
+        if frame <= f1:
+            s = smootherstep((frame - f0) / (f1 - f0))
+            return tuple(a[k] + (b[k] - a[k]) * s for k in range(3))
+    return strokes[-1][1]
+
+
+def pen_time_at_x(spec, x):
+    """Frame at which the pen, running along the front edge, passes x (bisection, monotone)."""
+    (_, _, f0, f1), = [s for s in pen_strokes(spec) if s[0][0] != s[1][0]]
+    lo, hi = float(f0), float(f1)
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        if pen_position(spec, mid)[0] > x:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def pen_path(spec):
+    """Points of the stone edge sampled every PEN_STEP frames, with the frame the pen passes each.
+
+    The shader interpolates the attribute linearly between these rings, so the eased timing
+    holds to within half a frame."""
+    points, frames = [], []
+    for a, b, f0, f1 in pen_strokes(spec):
+        n = round((f1 - f0) / PEN_STEP)
+        for i in range(0 if not points else 1, n + 1):
+            f = f0 + (f1 - f0) * i / n
+            s = smootherstep(i / n)
+            points.append(tuple(a[k] + (b[k] - a[k]) * s for k in range(3)))
+            frames.append(f)
+    return points, frames
 
 
 def build(ctx):
@@ -402,20 +467,19 @@ def drawing(spec):
     def weight(tier, *paths, lying=False):
         return pen(spec, tier, [p for path in paths for p in path], lying)
 
-    # Focus: the stone edge, one pen and one reveal. Top outline from the waterfall end, then
-    # down the waterfall front edge to the floor.
+    # Focus: one pen inks the stone edge, up the cheek and along the front, in one plane.
     isl = island_frame(c)
     (x0, x1), (y0, y1), top = isl["x"], isl["y"], isl["top"]
-    outline = [(x1, y0, top), (x1, y1, top), (x0, y1, top), (x0, y0, top), (x1, y0, top)]
-    r1 = weight("w1", outline)
-    times = [PEN["FR"], PEN["BR"], PEN["BL"], PEN["FL"], PEN["front"]]
-    put("edge", "island/stone-edge", "w1", outline, r1, reveal=[reveal_value(t) for t in times])
-    put("edge", "island/waterfall-edge", "w1", [(x1, y0, lift(r1)), (x1, y0, top)], r1,
-        reveal=[reveal_value(PEN["foot"]), reveal_value(PEN["FR"])])
+    path, frames = pen_path(spec)
+    put("edge", "island/stone-edge", "w1", path, weight("w1", path), reveal=[reveal_value(f) for f in frames])
 
-    # Island build-up at the second weight: slab underside, waterfall faces, the fronts.
+    # The island at the second weight: the whole top outline and the cheek as construction
+    # lines the pen inks over, slab underside, waterfall faces, the fronts.
     under, stone_in, inner = isl["under"], isl["stone_in"], isl["inner"]
+    outline = [(x1, y0, top), (x1, y1, top), (x0, y1, top), (x0, y0, top)]
     r2 = weight("w2", outline)
+    put("furniture", "island/outline", "w2", outline, r2, closed=True)
+    put("furniture", "island/cheek", "w2", [(x1, y0, lift(r2)), (x1, y0, top)], r2)
     put("furniture", "island/slab", "w2", [(stone_in, y0, under), (x0, y0, under), (x0, y1, under)], r2)
     put("furniture", "island/waterfall-inner", "w2", [(stone_in, y0, lift(r2)), (stone_in, y0, under)], r2)
     put("furniture", "island/waterfall-back", "w2", [(x1, y1, lift(r2)), (x1, y1, top)], r2)
@@ -425,11 +489,12 @@ def drawing(spec):
     face = [(fronts[0][0], fy, fz0), (fronts[-1][1], fy, fz0), (fronts[-1][1], fy, fz1), (fronts[0][0], fy, fz1)]
     put("furniture", "island/fronts", "w2", face, r2, closed=True)
 
-    # Joints between the fronts and one opening arc of the front next to the waterfall.
+    # Joints between the fronts, broken under the dimension, and one opening arc of the front
+    # next to the waterfall.
     r3 = weight("w3", face)
     for i, (a, b) in enumerate(zip(fronts, fronts[1:])):
         gx = 0.5 * (a[1] + b[0])
-        put("openings", f"island/joint{i + 1}", "w3", [(gx, fy, fz0), (gx, fy, fz1)], r3)
+        put("openings", f"island/joint{i + 1}", "w3", [(gx, fy, fz0), (gx, fy, min(fz1, DIM_Z - JOINT_CLEAR))], r3)
     left, hinge = fronts[OPEN_FRONT]
     leaf = hinge - left
     swing = arc((hinge, fy, fz0 + ARC_Z * (fz1 - fz0)), leaf, math.pi, 1.5 * math.pi, (1, 0, 0), (0, 1, 0))
@@ -451,20 +516,22 @@ def drawing(spec):
     top_t = rounded_rect(table["center_xy"], table["size_xy"], table["corner_radius"], table["top_z"])
     put("furniture", "table/top", "w2", top_t, weight("w2", top_t), closed=True)
 
-    # One main dimension over the stone edge, one secondary across the sofa front.
-    r = dimension(put, weight, "main", (x0, y0, DIM_Z), (x1, y0, DIM_Z), TEXT_H, "w1")
-    for x in (x0, x1):
-        put("dimensions", f"main/ext{x:+.2f}", "w3", [(x, y0, top + 0.03), (x, y0, DIM_Z + EXTEND)], r)
-    dimension(put, weight, "sofa", (sx[0], sy[0], SOFA_DIM_Z), (sx[1], sy[0], SOFA_DIM_Z), SOFA_TEXT_H, "w2")
+    # The one dimension, in the plane of the front under the stone. Its right end lies on the
+    # stone cheek, which serves as the extension line; the free end gets a short one.
+    r = dimension(put, weight, "main", (x0, y0, DIM_Z), (x1, y0, DIM_Z), TEXT_H, "w1",
+                  centre_x=x1 - LABEL_FROM_END,
+                  reveal=lambda p: reveal_value(pen_time_at_x(spec, p[0]) + LABEL_DELAY))
+    put("dimensions", "main/ext-free-end", "w3", [(x0, y0, under), (x0, y0, DIM_Z - EXTEND)], r)
 
-    # Axes of the facade grid along the floor and up the far wall, a long dash on the corner.
+    # Axes of the facade grid up the far wall, a long dash at the floor line. The floor already
+    # shows them as cut joints of unit 05, which may lay its site objects along them.
     wall_y = room["y"][1]
     axis_top = c["soffit_z"] - AXIS_GAP
     for x in spec["panes"]["edges"]:
         if room["x"][0] < x < room["x"][1]:
-            path = [(x, AXIS_START_Y, 0.0), (x, wall_y, 0.0), (x, wall_y, axis_top)]
+            path = [(x, wall_y, 0.0), (x, wall_y, axis_top)]
             put("axes", f"axis/{x:+.2f}", "w3", path, weight("w3", path, lying=True), lying=True,
-                pattern=AXIS, anchor=wall_y - AXIS_START_Y)
+                pattern=AXIS, anchor=0.0)
 
     # Light of the niche: the cove itself hides behind the soffit edge, so the line sits on the
     # far wall in the strip seen under the soffit, where the real light lands in finish.
@@ -475,11 +542,13 @@ def drawing(spec):
     return groups
 
 
-def dimension(put, weight, name, a, b, height, tick_tier):
+def dimension(put, weight, name, a, b, height, tick_tier, centre_x=None, label_tier="w1", reveal=None):
     """Dimension line a-b with 45° ticks and its value in millimetres, computed from a and b.
 
-    Ticks, line and digits get their own pens. Digits stand upright in a plane facing the
-    camera axis. Returns the pen of the line."""
+    Ticks, line and digits get their own pens; digit strokes are TEXT_STROKE of their height.
+    Digits stand upright in the plane of the line, centred at centre_x or mid-way; with
+    `reveal`, each digit point gets the attribute value at which it appears. Returns the pen
+    of the line."""
     right, up = (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)
     along = _unit(_sub(b, a))
     line = [_sub(a, _mul(along, EXTEND)), _add(b, _mul(along, EXTEND))]
@@ -491,10 +560,14 @@ def dimension(put, weight, name, a, b, height, tick_tier):
     for i, tick in enumerate(ticks):
         put("dimensions", f"{name}/tick{i}", tick_tier, tick, r_tick)
     value = "%d" % round(_dist(a, b) * 1000)
-    strokes = text(value, _add(_mul(_add(a, b), 0.5), _mul(up, 0.025)), right, up, height)
-    r_text = max(height / 28, weight("w2", *[p for p, _ in strokes]))
+    mid = _mul(_add(a, b), 0.5)
+    if centre_x is not None:
+        mid = (centre_x, mid[1], mid[2])
+    strokes = text(value, _add(mid, _mul(up, LABEL_GAP)), right, up, height)
+    r_text = max(0.5 * TEXT_STROKE * height, weight(label_tier, *[p for p, _ in strokes]))
     for j, (points, closed) in enumerate(strokes):
-        put("labels", f"{name}/0:{value}/{j:02d}", "w2", points, r_text, closed=closed)
+        put("labels", f"{name}/0:{value}/{j:02d}", label_tier, points, r_text, closed=closed,
+            reveal=[reveal(p) for p in points] if reveal else None)
     return r
 
 

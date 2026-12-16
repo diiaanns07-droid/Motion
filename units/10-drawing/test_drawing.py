@@ -6,8 +6,9 @@ python units/10-drawing/test_drawing.py --report   projected evidence for a loca
 A strict stand-in for the bpy data calls the module uses records every datablock. Like
 Blender, it hands out a new Python wrapper for a node on every access, so code that keeps
 nodes by identity fails here as it did on Blender 5.2.5. The projection follows
-core.contract.pose; the post silhouette is the round-1 profile of unit 02. Visual quality
-still needs Blender.
+core.contract.pose; the post silhouette is the round-1 profile of unit 02, the site objects
+of unit 05 are its round-2 sample and sheets. Round 3 adds the readable label, the one-pen
+timing, 110 -> 81 -> 110 and the home check. Visual quality still needs Blender.
 """
 import ast
 import copy
@@ -38,7 +39,12 @@ C = U.continuity(SPEC)
 # Post silhouette of unit 02, round 1: (half width, y from, y to) of cap, core, stop and tube.
 POST_PROFILE = ((0.0425, -0.070, -0.0204), (0.0325, -0.018, 0.0204), (0.0425, 0.0204, 0.0304),
                 (0.0325, 0.0304, 0.140))
-CHECK_FRAMES = (81, 108, 115, 144, 145, 156)
+CHECK_FRAMES = (81, 92, 108, 110, 115, 122, 144, 145, 156)
+LABEL_FRAMES = (81, 92, 110, 115, 122, 144, 145, 156)
+# Site objects of unit 05, round 2 (its report and constants): the stone sample leaning 7°
+# on the left wall and two sheets on bearers, as boxes (x, y, z ranges).
+SITE_05 = {"sample": ((-6.0, -5.868), (4.60, 5.05), (0.0, 0.896)),
+           "sheets": ((-5.83, -5.198), (4.277, 5.473), (0.0, 0.081))}
 
 
 # ---------------------------------------------------------------- strict bpy stand-in
@@ -510,6 +516,66 @@ def corners():
     return ref, drawn
 
 
+def six_points():
+    """Six reference points of continuity and the plan points drawn on them, before offsets."""
+    ref, drawn = corners()
+    names = ("island top front left", "island top front right", "island top back right",
+             "island top back left", "waterfall foot front", "sofa seat front left")
+    return {n: ref[n] for n in names}, {n: drawn[n] for n in names}
+
+
+def label_points(with_values=False):
+    """All stroke points of each dimension value, keyed by the value; optionally with reveal values."""
+    out = {}
+    for line in PLAN["labels"]:
+        values = line.get("reveal", [0.0] * len(line["points"]))
+        items = list(zip(line["points"], values)) if with_values else line["points"]
+        out.setdefault(line["key"].split("/")[1].split(":")[1], []).extend(items)
+    return out
+
+
+def label_drawn(frame, value):
+    return U.revealed(U.reveal_alpha(frame), value) == 1.0
+
+
+def label_state(frame, pairs):
+    """State of one value from its (point, reveal value) pairs: 'full', 'part', 'none' in the
+    drawing pane or 'not yet' written; cap height and stroke width in px at 1920."""
+    drawn = [label_drawn(frame, v) for _, v in pairs]
+    seen = [d and inside(frame, p) for (p, _), d in zip(pairs, drawn)]
+    state = "not yet" if not any(drawn) else ("full" if all(seen) else ("part" if any(seen) else "none"))
+    pts = [p for p, _ in pairs]
+    z0, z1 = min(p[2] for p in pts), max(p[2] for p in pts)
+    cx, y = sum(p[0] for p in pts) / len(pts), pts[0][1]
+    height = abs(project(frame, (cx, y, z1))[1] - project(frame, (cx, y, z0))[1])
+    radius = next(line["radius"] for line in PLAN["labels"])
+    return state, height, 2 * radius * FOCAL / project(frame, (cx, y, z0))[2]
+
+
+def pen_tips(frame):
+    """Separate pen tips at a frame: samples half drawn, clustered within 0.3 m."""
+    tips = []
+    for p, v in edge_samples():
+        if 0.0 < U.revealed(U.reveal_alpha(frame), v) < 1.0 and all(math.dist(p, q) > 0.3 for q in tips):
+            tips.append(p)
+    return tips
+
+
+def snapshot(frame):
+    """Everything the drawing shows at a frame that can change: keyed pen, drawn edge and digits."""
+    alpha = U.reveal_alpha(frame)
+    digits = tuple(U.revealed(alpha, v) for _, v in label_points(True)["2600"])
+    return alpha, tuple(U.revealed(alpha, v) for _, v in edge_samples()), U.pen_position(SPEC, frame), digits
+
+
+def segment_hits_box(a, b, box, margin):
+    for i in range(41):
+        p = tuple(a[k] + (b[k] - a[k]) * i / 40 for k in range(3))
+        if all(lo - margin <= p[k] <= hi + margin for k, (lo, hi) in enumerate(box)):
+            return True
+    return False
+
+
 PLAN = U.drawing(SPEC)
 ALL = [line for lines in PLAN.values() for line in lines]
 FRAMES = drawing_frames()
@@ -627,13 +693,28 @@ class StageGate(unittest.TestCase):
             self.assertTrue(mesh.validated and mesh.updated)
             for name in ("10_tier", "10_line"):
                 self.assertEqual(len(mesh.attributes[name].values), len(mesh.faces))
-            self.assertEqual(U.REVEAL_ATTR in mesh.attributes, group == "edge")
-            self.assertEqual(bool(obj.keys), group == "edge")
+            self.assertEqual(U.REVEAL_ATTR in mesh.attributes, group in ("edge", "labels"))  # round 3: digits too
+            self.assertEqual(bool(obj.keys), group in ("edge", "labels"))
             self.assertTrue(obj.visible_camera and obj.visible_transmission)
             self.assertFalse(obj.visible_diffuse or obj.visible_glossy or obj.visible_shadow, "no shadow on concrete")
         edge = objects[0].data.attributes[U.REVEAL_ATTR]
         self.assertEqual(edge.domain, "POINT")
         self.assertTrue(0.0 <= min(edge.values) and max(edge.values) <= 1.0)
+
+    def test_no_graphics_in_home_hold_and_closeup(self):
+        """288 and the close-up 289...432 are home only; the drawing ends with its first pass."""
+        closeup = SPEC.get("continuity", {}).get("closeup", {"stage": "home"})
+        self.assertEqual(closeup["stage"], "home")
+        for frame in (288, 289, 342, 343, 352, 432):
+            ctx = context("home", exposure=-1.05)
+            ctx["frame"] = frame  # whatever a caller passes, the module never reads a frame
+            self.assertEqual(U.build(ctx), [])
+            data = ctx["bpy"].data
+            self.assertEqual((len(data.materials), len(data.meshes), len(data.objects)), (0, 0, 0), frame)
+        self.assertNotIn("drawing", spans(288))
+        edge = next(o for o in U.build(context("drawing")) if o["10_group"] == "edge")
+        self.assertEqual(max(max(k) for k in edge.keys.values()), U.REVEAL[1])  # nothing keyed after 110
+        self.assertEqual({edge.evaluated(3, f) for f in (110, 122, 288, 289, 432)}, {1.0})
 
 
 # ---------------------------------------------------------------- plan
@@ -655,22 +736,33 @@ class Plan(unittest.TestCase):
         self.assertEqual(U.drawing(old), PLAN)
 
     def test_numbers_follow_continuity(self):
+        # Round 3 keeps one dimension, so the computed value is checked on the island alone.
         spec = copy.deepcopy(SPEC)
         spec["continuity"] = copy.deepcopy(C)
-        spec["continuity"]["sofa"]["x"] = [-0.50, 2.30]
+        spec["continuity"]["island"]["x"] = [-3.40, -0.90]
         spec["continuity"]["island"]["top_z"] = 0.95
         plan = U.drawing(spec)
-        self.assertEqual({line["key"].split("/")[1] for line in plan["labels"]}, {"0:2600", "0:2800"})
+        self.assertEqual({line["key"].split("/")[1] for line in plan["labels"]}, {"0:2500"})
         self.assertAlmostEqual(max(p[2] for line in plan["edge"] for p in line["points"]), 0.95)
 
     def test_island_bound_to_continuity_and_real_fronts(self):
         isl = C["island"]
         (x0, x1), (y0, y1), top = isl["x"], isl["y"], isl["top_z"]
-        outline = next(line for line in PLAN["edge"] if line["key"] == "island/stone-edge")
-        self.assertEqual(outline["points"], [(x1, y0, top), (x1, y1, top), (x0, y1, top), (x0, y0, top), (x1, y0, top)])
-        fall = next(line for line in PLAN["edge"] if line["key"] == "island/waterfall-edge")
-        self.assertEqual([p[:2] for p in fall["points"]], [(x1, y0)] * 2)
-        self.assertTrue(0.003 <= fall["points"][0][2] <= 0.006 and fall["points"][1][2] == top)
+        # Round 3: one pen draws one stroke in the plane of the front, up the stone cheek and
+        # along the front edge; the rest of the outline is a second-weight construction line.
+        edge = PLAN["edge"]
+        self.assertEqual([line["key"] for line in edge], ["island/stone-edge"])
+        pts = edge[0]["points"]
+        self.assertEqual({p[1] for p in pts}, {y0})
+        self.assertEqual(pts[0][:2], (x1, y0))
+        self.assertTrue(0.003 <= pts[0][2] <= 0.006)
+        self.assertIn((x1, y0, top), pts)
+        self.assertEqual(pts[-1], (x0, y0, top))
+        corner = pts.index((x1, y0, top))
+        self.assertTrue(all(p[0] == x1 for p in pts[:corner + 1]) and all(p[2] == top for p in pts[corner:]))
+        outline = next(line for line in PLAN["furniture"] if line["key"] == "island/outline")
+        self.assertEqual(outline["points"], [(x1, y0, top), (x1, y1, top), (x0, y1, top), (x0, y0, top)])
+        self.assertTrue(outline["closed"])
         frame = U.island_frame(C)
         widths = [b - a for a, b in frame["fronts"]]
         self.assertEqual(len(widths), 4)
@@ -687,6 +779,8 @@ class Plan(unittest.TestCase):
         self.assertEqual(len(joints), 3)
         for j, g in zip(joints, gaps):
             self.assertAlmostEqual(j, g)
+        tops = {max(p[2] for p in line["points"]) for line in PLAN["openings"] if "joint" in line["key"]}
+        self.assertEqual(tops, {U.DIM_Z - U.JOINT_CLEAR}, "joints break under the dimension")
         arcs = [line for line in PLAN["openings"] if line["key"].startswith("arc")]
         self.assertEqual(len(arcs), 1, "one arc")
         left, hinge = frame["fronts"][U.OPEN_FRONT]
@@ -719,12 +813,13 @@ class Plan(unittest.TestCase):
                             "tree strip x > 2.7 stays free")
 
     def test_one_focus_three_weights(self):
-        self.assertEqual([g for g, w in U.GROUP_INK.items() if w == "w1"], ["edge"])
-        self.assertTrue(all(line["tier"] == "w1" for line in PLAN["edge"]))
+        # Round 3: the value reads at the weight of the edge, the sofa dimension is gone.
+        self.assertEqual([g for g, w in U.GROUP_INK.items() if w == "w1"], ["edge", "labels"])
+        self.assertTrue(all(line["tier"] == "w1" for line in PLAN["edge"] + PLAN["labels"]))
         dims = {line["key"].split("/")[0] for line in PLAN["dimensions"]}
-        self.assertEqual(dims, {"main", "sofa"})
+        self.assertEqual(dims, {"main"})
         tiers = {line["key"]: line["tier"] for line in PLAN["dimensions"]}
-        self.assertEqual((tiers["main/tick0"], tiers["main/line"], tiers["sofa/tick0"]), ("w1", "w3", "w2"))
+        self.assertEqual((tiers["main/tick0"], tiers["main/line"]), ("w1", "w3"))
         ink = U.GROUP_INK
         tick = (U.TIER_PX["w1"], U.INK_WEIGHT[ink["dimensions"]])
         line = (U.TIER_PX["w3"], U.INK_WEIGHT[ink["dimensions"]])
@@ -756,12 +851,29 @@ class Plan(unittest.TestCase):
         self.assertGreater(r["edge"], r["furniture"])
 
     def test_text_is_minimal_digits(self):
+        # Round 3: one value only; a half-cut secondary 2960 is worse than none.
         labels = {line["key"].split("/")[1].split(":")[1] for line in PLAN["labels"]}
-        isl, sofa = C["island"], C["sofa"]
-        width = lambda xs: "%d" % round((xs[1] - xs[0]) * 1000)  # noqa: E731
-        self.assertEqual(labels, {width(isl["x"]), width(sofa["x"])})
-        self.assertEqual(labels, {"2600", "2960"})
+        isl = C["island"]
+        self.assertEqual(labels, {"%d" % round((isl["x"][1] - isl["x"][0]) * 1000)})
+        self.assertEqual(labels, {"2600"})
         self.assertTrue(set(U.GLYPHS) <= set("0123456789"))
+
+    def test_value_fixed_in_the_plane_of_the_front(self):
+        isl, frame = C["island"], U.island_frame(C)
+        (x0, x1), y0 = isl["x"], isl["y"][0]
+        pts = label_points()["2600"]
+        self.assertEqual({p[1] for p in pts}, {y0})
+        top = max(p[2] for p in pts)
+        bottom = min(p[2] for p in pts)
+        self.assertTrue(U.DIM_Z < bottom and top < frame["under"] - 0.03, (bottom, top))
+        self.assertAlmostEqual(top - bottom, U.TEXT_H, places=3)  # round glyph tops within 1 mm
+        self.assertTrue(x0 + 0.3 < min(p[0] for p in pts) and max(p[0] for p in pts) < frame["stone_in"] - 0.2)
+        line = next(ln for ln in PLAN["dimensions"] if ln["key"] == "main/line")
+        self.assertEqual({p[1] for p in line["points"]} | {p[2] for p in line["points"]}, {y0, U.DIM_Z})
+        tick = next(ln for ln in PLAN["dimensions"] if ln["key"] == "main/tick1")
+        centre = tuple(0.5 * (a + b) for a, b in zip(*tick["points"]))
+        self.assertAlmostEqual(math.dist(centre, (x1, y0, U.DIM_Z)), 0.0, places=9)  # on the stone cheek
+        self.assertGreaterEqual(2 * PLAN["labels"][0]["radius"], U.TEXT_STROKE * U.TEXT_H - 1e-12)
 
     def test_budget(self):
         verts = sum(len(U.mesh_arrays(lines)[0]) for lines in PLAN.values())
@@ -843,22 +955,68 @@ class Reveal(unittest.TestCase):
         self.assertEqual(evaluate_gate(mats["10_ink_w1"], static.color[3], 0.0), 1.0)  # no attribute, no keys
         self.assertEqual(evaluate_gate(mats["10_ink_w2"], 0.0, 1.0), 1.0)
 
-    def test_pen_seen_while_drawing(self):
-        pts = edge_samples()
-        seen = []
-        for f in range(U.PEN["foot"], U.PEN["FL"] + 1):
-            tips = [p for p, v in pts if 0.0 < U.revealed(U.reveal_alpha(f), v) < 1.0]
-            seen.append(any(inside(f, p) for p in tips))
-        self.assertGreaterEqual(sum(seen) / len(seen), 0.95, seen)
-        hidden = [p for p, v in pts if not inside(round(U.REVEAL[0] + v * (U.REVEAL[1] - U.REVEAL[0])), p)]
-        self.assertLess(len(hidden) / len(pts), 0.05)
+    def test_one_pen_one_edge_at_a_time(self):
+        """Replaces the round-2 check of two parallel pens seen 95 % of the time: round 3 asks
+        for one pen the eye can follow. It may pass behind post -2.4 once, and only there."""
+        seen, hidden = [], []
+        for f in range(U.PEN["foot"], U.PEN["end"] + 1):
+            tips = pen_tips(f)
+            self.assertLessEqual(len(tips), 1, (f, tips))
+            states = {status(f, p) for p in tips}
+            seen.append("visible" in states)
+            if tips and "visible" not in states:
+                self.assertEqual(states, {"post -2.4"}, f)
+                hidden.append(f)
+        self.assertGreaterEqual(sum(seen), 28)
+        self.assertEqual(hidden, list(range(hidden[0], hidden[-1] + 1)), "behind the post once")
 
-    def test_perspective_picked_up_at_81(self):
+    def test_eased_strokes_stop_at_the_corner(self):
+        def speed(f, df=0.25):  # px per source frame at 1920, from the pure pen position
+            a, b = U.pen_position(SPEC, f - df), U.pen_position(SPEC, f + df)
+            (ua, va, _), (ub, vb, _) = project(f - df, a), project(f + df, b)
+            pa, pb = project(f - df, b), project(f + df, b)  # camera motion alone, removed
+            return math.hypot(ub - ua - (pb[0] - pa[0]), vb - va - (pb[1] - pa[1])) / (2 * df)
+        foot, corner, end = U.PEN["foot"], U.PEN["corner"], U.PEN["end"]
+        for f in (foot, corner, end):
+            self.assertLess(speed(f, 0.05), 0.5, f)  # at rest at both ends of each stroke
+        self.assertLess(speed(foot + 0.5) / max(speed(foot + 2), 1e-9), 0.1)  # acceleration starts softly
+        slow = [f / 4 for f in range(4 * (corner - 4), 4 * (corner + 4)) if speed(f / 4) < 10]
+        self.assertGreaterEqual(len(slow) / 4, 3.0, "a stop at the corner")
+        frame = U.island_frame(C)
+        joint = frame["x"][1] - U.WATERFALL - U.JOINT / 2
+        t = next(f / 8 for f in range(8 * corner, 8 * end) if U.pen_position(SPEC, f / 8)[0] <= joint)
+        self.assertLess(speed(t), 15.0, "short slowdown at the stone joint")
+        peak = max(speed(f / 4) for f in range(4 * foot, 4 * end))
+        self.assertLess(peak, 70.0)
+
+    def test_reading_moment_110_to_122(self):
+        first = snapshot(110)
+        self.assertEqual(first[0], 1.0)
+        self.assertEqual(min(first[1]), 1.0, "contour complete by 110")
+        for f in range(110, 123):
+            self.assertEqual(snapshot(f)[:2], first[:2], f)
+        pairs = label_points(True)["2600"]
+        for f in range(110, 123):
+            self.assertEqual(label_state(f, pairs)[0], "full", f)
+
+    def test_110_81_110(self):
+        edge = self.objects["edge"]
+        a = snapshot(110)
+        b = snapshot(81)
+        c = snapshot(110)
+        self.assertEqual(a, c)
+        self.assertNotEqual(a, b)
+        self.assertEqual([edge.evaluated(3, f) for f in (110, 81, 110)], [1.0, U.reveal_alpha(81), 1.0])
+        self.assertEqual(snapshot(81), b)
+
+    def test_cheek_inked_before_the_seam_moment(self):
+        """At 81-82 the cheek is inked and the pen is slow near the corner, off the seam and the car."""
         isl = C["island"]
-        x1, top = isl["x"][1], isl["top_z"]
-        end = [(p, v) for p, v in edge_samples() if abs(p[0] - x1) < 1e-9 and abs(p[2] - top) < 1e-9]
+        x1, y0 = isl["x"][1], isl["y"][0]
+        cheek = [(p, v) for p, v in edge_samples() if p[0] == x1 and p[1] == y0]
         for f in (81, 82):
-            self.assertTrue(all(U.revealed(U.reveal_alpha(f), v) == 1.0 and inside(f, p) for p, v in end), f)
+            self.assertTrue(all(U.revealed(U.reveal_alpha(f), v) == 1.0 and inside(f, p) for p, v in cheek), f)
+            self.assertGreater(U.pen_position(SPEC, f)[0], x1 - 0.25, f)
 
 
 # ---------------------------------------------------------------- framing
@@ -938,6 +1096,68 @@ class Framing(unittest.TestCase):
         self.assertEqual(status(156, ref["island top front right"]), "post +0.0")
         self.assertEqual(status(115, ref["island top front left"]), "visible")
 
+    def test_six_reference_points(self):
+        ref, drawn = six_points()
+        worst = {}
+        for f in LABEL_FRAMES:
+            for name, q in ref.items():
+                (u, v, _), (du, dv, _) = project(f, q), project(f, drawn[name])
+                worst[name] = max(worst.get(name, 0.0), math.hypot(u - du, v - dv))
+        lifted = "waterfall foot front"
+        self.assertLess(max(e for n, e in worst.items() if n != lifted), 1e-6)
+        self.assertAlmostEqual(drawn[lifted][:2], ref[lifted][:2])
+        self.assertTrue(0.003 <= drawn[lifted][2] <= 0.006)  # the only offset: off the floor
+        self.assertLess(worst[lifted], 2.0)
+
+    def test_edges_project_onto_continuity(self):
+        """Front and side edge, stone cheek and the shadow joint under the slab for a 0.92 top."""
+        isl, frame = C["island"], U.island_frame(C)
+        (x0, x1), (y0, y1), top = isl["x"], isl["y"], isl["top_z"]
+        self.assertEqual(top, 0.92)
+        path = PLAN["edge"][0]["points"]
+        front = [p for p in path if p[2] == top]
+        self.assertEqual((min(p[0] for p in front), max(p[0] for p in front)), (x0, x1))
+        side = next(ln for ln in PLAN["furniture"] if ln["key"] == "island/outline")["points"][:2]
+        self.assertEqual(side, [(x1, y0, top), (x1, y1, top)])
+        cheek = [p for p in path if p[0] == x1]
+        self.assertEqual(max(p[2] for p in cheek), top)
+        inner = next(ln for ln in PLAN["furniture"] if ln["key"] == "island/waterfall-inner")["points"]
+        self.assertEqual({p[:2] for p in inner}, {(x1 - U.WATERFALL, y0)})
+        slab = next(ln for ln in PLAN["furniture"] if ln["key"] == "island/slab")["points"]
+        levels = {p[2] for p in slab}
+        self.assertEqual(len(levels), 1)
+        self.assertAlmostEqual(levels.pop(), top - U.SLAB, places=12)
+        fronts = next(ln for ln in PLAN["furniture"] if ln["key"] == "island/fronts")["points"]
+        shadow = top - U.SLAB - max(p[2] for p in fronts)
+        self.assertAlmostEqual(shadow, U.FRONT_REVEAL)  # the 3 mm shadow joint under the stone
+        for f in LABEL_FRAMES:
+            for p in (path[0], path[-1], side[1]):
+                self.assertTrue(math.isfinite(project(f, p)[0]))
+
+    def test_value_readable_in_motion(self):
+        pairs = label_points(True)["2600"]
+        pts = [p for p, _ in pairs]
+        self.assertEqual(label_state(81, pairs)[0], "not yet")  # 81 belongs to the seam and the car
+        for f in LABEL_FRAMES[1:]:
+            state, height, stroke = label_state(f, pairs)
+            self.assertEqual(state, "full", f)
+            self.assertGreaterEqual(height / 2, 14.0, (f, height))  # survives 960 px
+            self.assertGreaterEqual(stroke / 2, 1.4, (f, stroke))
+        for p, v in pairs:  # written right behind the pen as it passes over each digit
+            appear = U.REVEAL[0] + v * (U.REVEAL[1] - U.REVEAL[0])
+            self.assertAlmostEqual(appear - U.pen_time_at_x(SPEC, p[0]), U.LABEL_DELAY, places=6)
+        for f in FRAMES:
+            uv = [project(f, p) for p in pts]
+            if any(inside(f, p) for p in pts):
+                self.assertTrue(all(0 <= u < W and 0 <= v < H for u, v, _ in uv), f"value cut by the frame at {f}")
+
+    def test_lines_clear_of_05_site(self):
+        for line in ALL:
+            pts = line["points"] + (line["points"][:1] if line["closed"] else [])
+            for a, b in zip(pts, pts[1:]):
+                for name, box in SITE_05.items():
+                    self.assertFalse(segment_hits_box(a, b, box, 0.05), (line["key"], name))
+
 
 # ---------------------------------------------------------------- report
 
@@ -962,12 +1182,9 @@ def report():
         px = [far_px(line) for line in lines]
         print(f"{group:10s} ink {U.GROUP_INK[group]} lines {len(lines):3d} verts {len(v):5d} | frames {seen[0]}-{seen[-1]}"
               f" ({len(seen)}) | LTRB px {[round(x) for x in bounds]} tightest {tight} | far px {min(px):.2f}-{max(px):.2f}")
-    labels = {}
-    for line in PLAN["labels"]:
-        labels.setdefault(line["key"].rsplit("/", 1)[0], []).extend(line["points"])
-    for key, pts in labels.items():
-        frames = [f for f in FRAMES if all(inside(f, p) for p in pts)]
-        print(f"label {key:12s} fully inside the pane {frames[0]}-{frames[-1]} ({len(frames)} frames)")
+    for value, pairs in label_points(True).items():
+        frames = [f for f in FRAMES if label_state(f, pairs)[0] == "full"]
+        print(f"value {value} written and fully inside the pane {frames[0]}-{frames[-1]} ({len(frames)} frames)")
     print("\nweights: pen px at the far end @1920 / @960, ink after exposure, energy per length @960")
     for w in U.TIER_PX:
         k = U.INK_WEIGHT[w]
@@ -980,18 +1197,56 @@ def report():
         for name, q in ref.items():
             (u, v, _), (du, dv, _) = project(f, q), project(f, drawn[name])
             print(f"    {name:24s} ({u:7.1f}, {v:6.1f})  error {math.hypot(u - du, v - dv):5.2f}  {status(f, q)}")
-    print("\nreveal of the stone edge: share drawn, pen seen in the drawing pane")
+    print("\nvisible digits: state in the drawing pane, cap height and stroke in px @1920 / @960")
+    for value, pairs in label_points(True).items():
+        for f in LABEL_FRAMES:
+            state, height, stroke = label_state(f, pairs)
+            print(f"  {f:3d}: {value} {state:7s} height {height:5.1f} / {height / 2:4.1f}  stroke {stroke:4.2f} / {stroke / 2:4.2f}"
+                  f"  ({'+'.join(spans(f))})")
+    ref, drawn = six_points()
+    worst = max(math.hypot(project(f, q)[0] - project(f, drawn[n])[0], project(f, q)[1] - project(f, drawn[n])[1])
+                for f in LABEL_FRAMES for n, q in ref.items())
+    nominal = max(math.hypot(project(f, q)[0] - project(f, drawn[n])[0], project(f, q)[1] - project(f, drawn[n])[1])
+                  for f in LABEL_FRAMES for n, q in ref.items() if n != "waterfall foot front")
+    print(f"\nsix reference points vs continuity: max error {nominal:.2f} px before the line offset, "
+          f"{worst:.2f} px with the 6 mm lift of the waterfall foot ({', '.join(ref)})")
+    a, b, c = snapshot(110), snapshot(81), snapshot(110)
+    print(f"110 -> 81 -> 110: state at 110 identical after visiting 81: {a == c}; 81 differs: {a != b}")
+    homes = []
+    for f in (288, 289, 342, 343, 352, 432):
+        ctx = context("home")
+        homes.append(len(U.build(ctx)) + len(ctx["bpy"].data.materials) + len(ctx["bpy"].data.meshes))
+    print(f"home at 288 and in the close-up 289-432: datablocks created {sum(homes)}; reveal keys end at {U.REVEAL[1]}")
+    print("\npen: position, state of the tip, share of the stone edge drawn")
     pts = edge_samples()
-    for f in (60, 66, 67, 70, 75, 81, 82, 90, 100, 106, 108, 109, 110, 115):
+    for f in (60, 66, 67, 70, 73, 76, 78, 81, 82, 86, 90, 92, 94, 96, 100, 104, 108, 109, 110, 115, 122):
         share = sum(U.revealed(U.reveal_alpha(f), v) for _, v in pts) / len(pts)
-        tips = [p for p, v in pts if 0.0 < U.revealed(U.reveal_alpha(f), v) < 1.0]
-        print(f"  {f:3d}: alpha {U.reveal_alpha(f):.3f} drawn {share:6.1%} pen {'seen' if any(inside(f, p) for p in tips) else '-'}")
+        tips = pen_tips(f)
+        p = U.pen_position(SPEC, f)
+        state = status(f, tips[0]) if tips else "-"
+        print(f"  {f:3d}: pen ({p[0]:+.3f}, {p[2]:.3f})  tip {state:10s} drawn {share:6.1%}")
+    print("\nedges for the 0.92 top: px @1920 from the top left and state")
+    isl, frame = C["island"], U.island_frame(C)
+    (x0, x1), (y0, y1), top = isl["x"], isl["y"], isl["top_z"]
+    marks = {"front edge, free end": (x0, y0, top), "front edge at the cheek": (x1, y0, top),
+             "side edge, back end": (x1, y1, top), "stone cheek, foot": (x1, y0, 0.0),
+             "cheek inner face, under slab": (x1 - U.WATERFALL, y0, frame["under"]),
+             "shadow joint, fronts top": (frame["fronts"][-1][1], frame["front_y"], frame["front_z"][1])}
+    for f in LABEL_FRAMES:
+        row = []
+        for name, q in marks.items():
+            u, v, _ = project(f, q)
+            row.append(f"{name} ({u:.0f},{v:.0f}) {status(f, q)}")
+        print(f"  {f:3d}: " + " | ".join(row))
+    gap = min(max(max(lo - p[k], p[k] - hi, 0.0) for k, (lo, hi) in enumerate(box)) or 0.0
+              for line in ALL for p in samples(line["points"]) for box in SITE_05.values())
+    print(f"\nclosest line to the 05 sample and sheets (round-2 position): {gap:.2f} m")
     soffit, lip = C["soffit_z"], C["cove_start_y"]
     margin = min(soffit - (pose(f)[2] + (p[2] - pose(f)[2]) * (lip - pose(f)[1]) / (p[1] - pose(f)[1]))
                  for f in range(1, 289) for ln in PLAN["services"] for p in ln["points"][::4])
-    print(f"\nlight line on the far wall at z={U.continuity(SPEC)['soffit_z'] + U.NICHE_RISE:.2f}: "
+    print(f"light line on the far wall at z={U.continuity(SPEC)['soffit_z'] + U.NICHE_RISE:.2f}: "
           f"lowest clearance under the soffit edge {margin * 1000:.0f} mm over 288 frames")
-    print("review frames", sorted({FRAMES[0], FRAMES[-1], *CHECK_FRAMES, 66, 110}))
+    print("review frames", sorted({FRAMES[0], FRAMES[-1], *CHECK_FRAMES, 66, 76, 110}))
 
 
 if __name__ == "__main__":
