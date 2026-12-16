@@ -10,7 +10,11 @@ spec["materials"]. A repeated call returns the materials created before.
   split into objects. Boards and veneer panels of unit 05 also carry stable
   per-part attributes (05_element, 05_rand, metre UVMap); when present they
   give every part its own region of the pattern instead of a painted layout.
-* Glass is a thin, optically two-sided pane: one response per surface.
+* Detail smaller than about two pixels of a 1920 px frame (rings, pores, weave,
+  sand, small holes) fades with the distance to the camera (Camera Data), so it
+  neither ripples in motion nor turns into sand. The patterns stay in world space.
+* Glass is a thin, optically two-sided pane: one response per surface. Only a
+  camera that touches the pane sees it fade (close-up crossing at 342-343).
 * Colours are written as sRGB 0..1 and converted to scene-linear values.
 * Nothing outside the module's own materials is touched: no scene, world,
   lights, colour management, collections, images or bpy.ops.
@@ -21,13 +25,17 @@ from collections import namedtuple
 
 UNIT = "07"
 PREFIX = "07_"
-VERSION = 2                             # round 2: glass, 05 attributes, stone, textile, relief
+VERSION = 3                             # round 3: motion detail, matte stone, glass near the eye
 SPACE = "world position, meters"
 TAG_UNIT, TAG_KEY, TAG_VERSION = "motion_unit", "motion_key", "motion_version"
 BSDF_NAME, OUTPUT_NAME = "07_bsdf", "07_output"
 # Attributes written by unit 05 on its boards and panels (FACE domain): part id
 # from 1, a stable random value and a metre UV map with a random offset per part.
 PART_ID, PART_RAND, PART_UV = "05_element", "05_rand", "UVMap"
+# Metres per metre of view distance for one pixel of the 32 mm lens at 1920 px,
+# the finest delivery. Details that cover fewer pixels than that fade out.
+PIXEL_REF = 36.0 / 32.0 / 1920.0
+ISLAND_VEIN = (0.6, 0.8, 0.12)          # steep on the end face, diagonal on the top
 
 
 def _srgb(r, g, b):
@@ -40,22 +48,23 @@ def _srgb(r, g, b):
 # Physical feature sizes in meters. A Mapping node turns world meters into
 # texture units with Scale = 1 / size, and every texture keeps Scale = 1.
 SIZES_M = {
-    "concrete": {"mottle": 0.85, "cloud": 0.14, "blotch": 0.45, "sand": 0.004,
+    "concrete": {"layer": 1.2, "streak_across": 0.35, "streak_along": 2.4, "sand": 0.004,
                  "pore_cell": 0.03, "pore_r_min": 0.0006, "pore_r_max": 0.006,
                  "relief": 0.0015},
     "oak": {"ring_spacing": 0.006, "leaf_shift": 0.0071, "wobble_across": 0.09, "wobble_along": 1.6,
             "growth_across": 0.3, "growth_along": 3.0, "contrast_across": 0.012, "contrast_along": 0.5,
-            "streak_across": 0.025, "streak_along": 0.9,
+            "streak_across": 0.025, "streak_along": 0.9, "band_across": 0.06, "band_along": 1.2,
             "pore_across": 0.0007, "pore_along": 0.010, "relief": 0.0004},
     "parquet": {"board_width": 0.20, "board_length": 2.0, "joint": 0.0002, "bevel": 0.0015,
                 "ring_spacing": 0.005, "wobble_across": 0.08, "wobble_along": 1.4,
                 "growth_across": 0.25, "growth_along": 2.5, "contrast_across": 0.01, "contrast_along": 0.4,
-                "streak_across": 0.03, "streak_along": 0.8,
+                "streak_across": 0.03, "streak_along": 0.8, "band_across": 0.06, "band_along": 1.2,
                 "pore_across": 0.0007, "pore_along": 0.010, "relief": 0.0008},
     "stone": {"cloud": 0.6, "fleck": 0.08, "thickness": 0.4, "vein_spacing": 1.1, "vein_turbulence": 0.9,
               "vein_mask": 2.0, "layer_spacing": 1.7, "layer_turbulence": 1.2, "layer_mask": 2.4,
               "sharp_spacing": 0.9, "sharp_turbulence": 0.5, "sharp_mask": 1.6,
-              "isle_spacing": 2.6, "isle_turbulence": 0.7, "isle_mask": 2.0, "relief": 0.0002},
+              "isle_spacing": 2.6, "isle_turbulence": 1.0, "isle_mask": 2.0,
+              "branch_spacing": 0.16, "branch_turbulence": 0.3, "branch_mask": 0.5, "relief": 0.0002},
     "aluminum": {"smudge": 0.18, "blast": 0.0015},
     "textile": {"thread": 0.0012, "heather": 0.005, "slub_along": 0.03,
                 "slub_across": 0.002, "nub": 0.012, "wear": 0.3, "relief": 0.0005},
@@ -66,8 +75,8 @@ SIZES_M = {
 # Map Range with exactly these limits; glass uses a constant inside its range.
 ROUGHNESS = {
     "concrete": (0.80, 0.96),
-    "oak": (0.36, 0.56),
-    "stone": (0.26, 0.40),
+    "oak": (0.30, 0.46),                 # satin wood: the glossiest of the three under one lamp
+    "stone": (0.52, 0.66),               # matte honed stone
     "parquet": (0.42, 0.82),
     "aluminum": (0.34, 0.48),
     "textile": (0.84, 0.96),
@@ -97,12 +106,13 @@ PALETTE = {
     "glass_tint": (0.965, 0.978, 0.972, 1.0),       # linear transmittance of one pane
 }
 GLASS_IOR = 1.52
+NEAR_FADE = (0.03, 0.45)                # view depth, m: a camera pane closer than this fades out
 
 # Solid-view colour (linear RGBA), metallic, roughness. Cycles ignores these.
 VIEWPORT = {
     "concrete": ((0.27, 0.265, 0.255, 1.0), 0.0, 0.88),
-    "oak": ((0.46, 0.31, 0.16, 1.0), 0.0, 0.46),
-    "stone": ((0.42, 0.40, 0.36, 1.0), 0.0, 0.33),
+    "oak": ((0.46, 0.31, 0.16, 1.0), 0.0, 0.38),
+    "stone": ((0.42, 0.40, 0.36, 1.0), 0.0, 0.59),
     "parquet": ((0.38, 0.24, 0.12, 1.0), 0.0, 0.5),
     "aluminum": ((0.82, 0.83, 0.84, 1.0), 1.0, 0.41),
     "textile": ((0.26, 0.22, 0.18, 1.0), 0.0, 0.9),
@@ -256,6 +266,18 @@ class _Tree:
 
     def square(self, value):
         return self.math("MULTIPLY", value, value)
+
+    def camera(self, output):
+        if "camera" not in self._attributes:
+            self._attributes["camera"] = self.node("ShaderNodeCameraData", "distance to the camera")
+        return _out(self._attributes["camera"], output)
+
+    def lod(self, size, low=1.0, high=2.5, label=""):
+        """0..1: a feature of `size` m (number or socket) is kept once it covers `high`
+        reference pixels at the current view distance and gone below `low`."""
+        span = self.math("MULTIPLY", size, 1.0 / PIXEL_REF) if _is_socket(size) else size / PIXEL_REF
+        pixels = self.math("DIVIDE", span, self.camera("View Distance"))
+        return self.map_range(pixels, low, high, 0.0, 1.0, "SMOOTHSTEP", label=label)
 
     # -- vectors
     def separate(self, vector):
@@ -428,41 +450,64 @@ class _Tree:
 
 # ---------------------------------------------------------------------- recipes
 def _concrete(t):
-    """Cast concrete: cloudy mottling, darker blotches, sand, sparse bug holes."""
+    """Cast concrete: one readable absorption layer, bug holes that fade with distance.
+
+    The layer is a 1.2 m field plus streaks that run along the formwork panel
+    (vertical on walls, along X on slabs). On unit 05 panels every panel also
+    gets its own absorption level and its own part of the streak field from
+    05_rand. Holes keep their metric size and fade once they cover less than
+    about one reference pixel; sand stays in colour only and fades as well.
+    """
     s, p = SIZES_M["concrete"], t.position()
-    mottle = t.noise(t.mapping(p, s["mottle"]), 4.0, 0.55, label="mottling")
-    cloud = t.noise(t.mapping(p, s["cloud"]), 3.0, 0.5, label="cloud")
-    blotch = t.noise(t.mapping(p, s["blotch"]), 5.0, 0.6, 0.3, label="blotches")
+    axes = t.separate(p)
+    flat = t.math("GREATER_THAN", t.math("ABSOLUTE", t.separate(t.true_normal()).Z), 0.7071)
+    q = t.mix_vector(flat, p, t.combine(axes.Z, axes.Y, axes.X))
+    element, rand, present = t.parts()
+    level = t.math("MULTIPLY", present, t.math("MULTIPLY_ADD", rand, 2.0, -1.0), label="panel absorption")
+    qp = t.vmath("MULTIPLY_ADD", t.combine(rand, rand, rand), (7.7, 3.3, 5.1), q)
+    streak = t.noise(t.mapping(qp, (s["streak_across"], s["streak_across"], s["streak_along"])), 2.0, 0.5,
+                     label="absorption along the panel")
+    large = t.noise(t.mapping(p, s["layer"]), 3.0, 0.5, label="large absorption layer")
+    # fBm values sit mostly in 0.35..0.65: the map range stretches that spread to 0..1.
+    absorb = t.map_range(t.math("MULTIPLY_ADD", large, 1.1, t.math("MULTIPLY_ADD", streak, 0.3, t.math(
+        "MULTIPLY_ADD", level, 0.12, 0.0))), 0.42, 0.98, 0.0, 1.0, label="absorption 0..1")
+    base = t.rgb_mix(absorb, PALETTE["concrete_cool"], PALETTE["concrete_warm"])
+    shade = t.map_range(absorb, 0.0, 1.0, 1.16, 0.82)
     sand = t.noise(t.mapping(p, s["sand"]), 2.0, 0.6, label="sand")
-    base = t.rgb_mix(t.map_range(mottle, 0.35, 0.65, 0.0, 1.0),
-                     PALETTE["concrete_cool"], PALETTE["concrete_warm"])
-    shade = t.math("MULTIPLY", t.map_range(mottle, 0.3, 0.7, 0.90, 1.07),
-                   t.map_range(cloud, 0.3, 0.7, 0.95, 1.04))
-    shade = t.math("MULTIPLY", shade, t.map_range(sand, 0.3, 0.7, 0.96, 1.03))
-    shade = t.math("MULTIPLY", shade, t.map_range(blotch, 0.58, 0.68, 1.0, 0.92, "SMOOTHSTEP"))
+    shade = t.math("MULTIPLY", shade, t.math("MULTIPLY_ADD", t.math(
+        "MULTIPLY", t.math("MULTIPLY_ADD", sand, 0.15, -0.075), t.lod(s["sand"], label="sand visible")), 1.0, 1.0))
     # Bug holes: a Voronoi feature point inside a random radius, kept in a
-    # random subset of cells. Clustered with the blotches, fewer on floor slabs.
+    # random subset of cells. Clustered where the wall absorbed more, fewer on slabs.
     cell = s["pore_cell"]
     distance, color = t.voronoi(t.mapping(p, cell, "pore cells 30 mm"), label="bug holes")
-    rnd = t.separate(color)
+    # The cell colour equals the jitter of its feature point, so on a flat wall it would
+    # tie hole size to the wall position. A hash of that colour is random per cell only.
+    rnd = t.separate(t.white_3d(color)[1])
     radius = t.math("MULTIPLY_ADD", t.math("POWER", rnd.Y, 2.0),
                     (s["pore_r_max"] - s["pore_r_min"]) / cell, s["pore_r_min"] / cell,
                     label="hole radius")
     up = t.math("MAXIMUM", t.separate(t.true_normal()).Z, 0.0)
     density = t.math("MULTIPLY", t.math("MULTIPLY_ADD", up, -0.65 * 0.4, 0.4),
-                     t.map_range(blotch, 0.35, 0.65, 0.5, 1.5), label="holes per cell")
+                     t.map_range(large, 0.35, 0.65, 0.5, 1.5), label="holes per cell")
     gate = t.math("LESS_THAN", rnd.X, density)
     shape = t.map_range(distance, t.math("MULTIPLY", radius, 0.55), radius, 1.0, 0.0, "SMOOTHSTEP")
-    pore = t.math("MULTIPLY", shape, gate, label="bug hole mask")
+    seen = t.lod(t.math("MULTIPLY", radius, 2.0 * cell), 0.7, 1.8, label="hole visible")
+    pore = t.math("MULTIPLY", t.math("MULTIPLY", shape, gate, label="hole shape"), seen, label="bug hole mask")
     depth = t.map_range(radius, s["pore_r_min"] / cell, s["pore_r_max"] / cell, 0.3, 1.0, label="hole depth")
     shade = t.math("MULTIPLY", shade, t.math("MULTIPLY_ADD", pore, -0.7, 1.0))
     color = t.scale_color(base, shade, "concrete colour")
-    sig = t.math("MULTIPLY_ADD", sand, 0.5, t.math("MULTIPLY_ADD", cloud, 0.4, t.math("MULTIPLY", pore, 0.5)))
-    rough = t.map_range(sig, 0.15, 1.05, *ROUGHNESS["concrete"], label="roughness")
-    # Sand (4 mm) is below one pixel at the back wall (4.4 mm at 1920 px): a trace only.
-    height = t.math("MULTIPLY_ADD", sand, 0.04, t.math("MULTIPLY_ADD", cloud, 0.15, t.math(
-        "MULTIPLY_ADD", t.math("MULTIPLY", pore, depth), -1.0, 1.0)))
+    sig = t.math("MULTIPLY_ADD", absorb, 0.6, t.math("MULTIPLY_ADD", pore, 0.3, 0.2))
+    rough = t.map_range(sig, 0.0, 1.0, *ROUGHNESS["concrete"], label="roughness")
+    height = t.math("MULTIPLY_ADD", large, 0.12, t.math(
+        "MULTIPLY_ADD", t.math("MULTIPLY", pore, depth), -1.0, 1.0))
     return t.principled(color, rough, t.bump(height, s["relief"]))
+
+
+def _ring_average(palette, contrast=0.65):
+    """Colour that distant rings blend to: the ramp average mixed with earlywood."""
+    e, m, l = palette["early"], palette["mid"], palette["late"]
+    ramp = [0.55 * (e[i] + m[i]) / 2 + 0.29 * (m[i] + l[i]) / 2 + 0.16 * l[i] for i in range(3)]
+    return tuple((1 - contrast) * e[i] + contrast * ramp[i] for i in range(3)) + (1.0,)
 
 
 def _grain(t, q, palette, s):
@@ -486,16 +531,21 @@ def _grain(t, q, palette, s):
     contrast = t.map_range(t.noise(t.mapping(q, (s["contrast_across"], s["contrast_across"],
                                                  s["contrast_along"])), 2.0, 0.5),
                            0.3, 0.7, 0.3, 1.0, label="ring contrast")
-    color = t.rgb_mix(contrast, palette["early"], rings)
-    late = t.map_range(ring, 0.6, 0.9, 0.0, 1.0, "SMOOTHSTEP", label="latewood")
+    # Rings closer than ~2 reference pixels blend to their average tone instead of rippling.
+    rings_seen = t.lod(s["ring_spacing"], 1.2, 3.0, label="rings visible")
+    color = t.rgb_mix(rings_seen, _ring_average(palette), t.rgb_mix(contrast, palette["early"], rings))
+    late = t.math("MULTIPLY", t.map_range(ring, 0.6, 0.9, 0.0, 1.0, "SMOOTHSTEP"), rings_seen, label="latewood")
     streak = t.noise(t.mapping(q, (s["streak_across"], s["streak_across"], s["streak_along"])),
                      3.0, 0.6, label="figure streaks")
+    band = t.noise(t.mapping(q, (s["band_across"], s["band_across"], s["band_along"])), 2.0, 0.5,
+                   label="figure bands")
     pores = t.noise(t.mapping(q, (s["pore_across"], s["pore_across"], s["pore_along"])),
                     1.0, 0.5, label="open pores")
-    pore = t.math("MULTIPLY", t.map_range(pores, 0.6, 0.7, 0.0, 1.0),
-                  t.math("MULTIPLY_ADD", late, -0.75, 1.0), label="pore mask")
-    shade = t.math("MULTIPLY", t.map_range(streak, 0.3, 0.7, 0.86, 1.10),
-                   t.math("MULTIPLY_ADD", pore, -0.4, 1.0))
+    pore = t.math("MULTIPLY", t.math("MULTIPLY", t.map_range(pores, 0.6, 0.7, 0.0, 1.0),
+                                     t.math("MULTIPLY_ADD", late, -0.75, 1.0)),
+                  t.lod(2.0 * s["pore_across"], label="pores visible"), label="pore mask")
+    shade = t.math("MULTIPLY", t.map_range(streak, 0.3, 0.7, 0.78, 1.18), t.map_range(band, 0.3, 0.7, 0.92, 1.08))
+    shade = t.math("MULTIPLY", shade, t.math("MULTIPLY_ADD", pore, -0.4, 1.0))
     return t.scale_color(color, shade, "wood colour"), late, pore, streak
 
 
@@ -525,7 +575,7 @@ def _oak(t):
         "MULTIPLY_ADD", t.math("MULTIPLY_ADD", present, -0.5, rand), 0.04, 1.0), label="leaf tone")
     color = t.scale_color(color, tone, "veneer colour")
     sig = t.math("MULTIPLY_ADD", pore, 0.55, t.math("MULTIPLY_ADD", late, -0.2,
-                                                    t.math("MULTIPLY_ADD", parity, 0.05, 0.45)))
+                                                    t.math("MULTIPLY_ADD", parity, 0.25, 0.35)))
     rough = t.map_range(sig, 0.0, 1.0, *ROUGHNESS["oak"], label="roughness")
     # Rings (6 mm) and pores (0.7 mm) are at or below one pixel: they shape colour
     # and roughness, while the normal gets only a trace of them. The 25 mm figure
@@ -585,7 +635,7 @@ def _parquet(t):
 
 
 def _vein_family(t, p, s, prefix, direction, amplitude, width, mask_range, halo, label, edge=0.0, anchor=None,
-                 detail=3.0, boost=None, suppress=None, thickness=None):
+                 detail=3.0, boost=None, suppress=None, thickness=None, gate=None):
     """Warped parallel veins: a phase grows along `direction` (spacing in meters),
     turbulence bends it, lines sit where the phase crosses an integer, a coarse
     mask lets each vein fade in and out. `width` is a fraction of the spacing,
@@ -612,19 +662,22 @@ def _vein_family(t, p, s, prefix, direction, amplitude, width, mask_range, halo,
         mask = t.math("MAXIMUM", mask, boost)
     if suppress is not None:
         mask = t.math("MULTIPLY", mask, t.math("SUBTRACT", 1.0, suppress))
+    if gate is not None:
+        mask = t.math("MULTIPLY", mask, gate)
     inner = t.math("MULTIPLY", w, edge) if edge else 0.0
     line = t.math("MULTIPLY", t.map_range(gap, inner, w, 1.0, 0.0, "SMOOTHSTEP"), mask, label=label)
     if not halo:
-        return line, None
+        return line, None, gap
     glow = t.math("MULTIPLY", t.map_range(gap, 0.0, t.math("MULTIPLY", w, halo), 1.0, 0.0, "SMOOTHSTEP"),
                   mask, label=label + " halo")
-    return line, glow
+    return line, glow, gap
 
 
 def _stone(t):
-    """Honed light stone: soft clouds, rare long light veins with halos, broad light
-    layers along the same bedding and a rarer crisp dark vein. All fields are 3D,
-    so a vein continues over the island edge onto the front and end faces."""
+    """Matte honed stone: soft clouds, rare long light veins with halos, broad light
+    layers along the same bedding and a rarer crisp dark vein. One bolder vein with
+    a soft, deep halo and a few thin branches runs over the island top and down its
+    end face. All fields are 3D, so a vein continues over an edge without a seam."""
     s, p = SIZES_M["stone"], t.position()
     cloud = t.noise(t.mapping(p, s["cloud"]), 5.0, 0.55, 0.4, label="clouds")
     fleck = t.noise(t.mapping(p, s["fleck"]), 3.0, 0.5, label="flecks")
@@ -635,18 +688,24 @@ def _stone(t):
     thick = t.noise(t.mapping(p, s["thickness"]), 1.0, 0.5, label="vein thickness")
     if t.anchor:
         near = t.map_range(t.distance(p, t.anchor), 1.4, 0.6, 0.0, 1.0, "SMOOTHSTEP", label="near the island corner")
-    layer, _ = _vein_family(t, p, s, "layer", (0.55, 0.3, 0.78), 0.6, 0.03, (0.45, 0.6), None, "broad layer",
-                            thickness=thick)
-    vein, halo = _vein_family(t, p, s, "vein", (0.55, 0.3, 0.78), 1.0, 0.006, (0.42, 0.58), 10.0, "vein",
-                              detail=1.5, suppress=near, thickness=thick)
+    layer, _, _ = _vein_family(t, p, s, "layer", (0.55, 0.3, 0.78), 0.6, 0.03, (0.45, 0.6), None, "broad layer",
+                               thickness=thick)
+    vein, halo, _ = _vein_family(t, p, s, "vein", (0.55, 0.3, 0.78), 1.0, 0.006, (0.42, 0.58), 10.0, "vein",
+                                 detail=1.5, suppress=near, thickness=thick)
     if t.anchor:
-        # One calm vein through the island corner: over the top, the front and the end face.
-        isle, glow = _vein_family(t, p, s, "isle", (0.55, 0.3, 0.78), 0.3, 0.0028, (0.9, 1.0), 10.0,
-                                  "island vein", anchor=t.anchor, detail=1.5, boost=near, thickness=thick)
-        vein = t.math("MAXIMUM", vein, isle, label="veins")
-        halo = t.math("MAXIMUM", halo, glow)
-    sharp, _ = _vein_family(t, p, s, "sharp", (0.8, 0.25, -0.55), 0.3, 0.004, (0.58, 0.68), None,
-                            "sharp vein", edge=0.75, detail=1.5, thickness=thick)
+        # Over the top diagonally and steeply down the end face, a steady 28 mm core
+        # with a halo five times wider; branches 2-4 mm wide appear only beside it.
+        isle, glow, gap = _vein_family(t, p, s, "isle", ISLAND_VEIN, 0.12, 0.014 / s["isle_spacing"], (0.9, 1.0),
+                                       5.0, "island vein", anchor=t.anchor, detail=1.5, boost=near, thickness=0.5)
+        beside = t.map_range(t.math("MULTIPLY", gap, s["isle_spacing"]), 0.10, 0.015, 0.0, 1.0, "SMOOTHSTEP",
+                             label="beside the island vein")
+        branch, _, _ = _vein_family(t, p, s, "branch", (0.85, -0.35, 0.4), 0.25, 0.0014 / s["branch_spacing"],
+                                    (0.55, 0.65), None, "vein branch", edge=0.6, detail=1.5, thickness=thick,
+                                    gate=t.math("MULTIPLY", beside, near))
+        vein = t.math("MAXIMUM", t.math("MAXIMUM", vein, isle), t.math("MULTIPLY", branch, 0.8), label="veins")
+        halo = t.math("MAXIMUM", halo, t.math("MULTIPLY", glow, 1.3))
+    sharp, _, _ = _vein_family(t, p, s, "sharp", (0.8, 0.25, -0.55), 0.3, 0.004, (0.58, 0.68), None,
+                               "sharp vein", edge=0.75, detail=1.5, thickness=thick)
     color = t.rgb_mix(t.math("MULTIPLY", layer, 0.55), base, PALETTE["stone_layer"])
     color = t.rgb_mix(t.math("MULTIPLY", halo, 0.35), color, PALETTE["stone_vein"])
     color = t.rgb_mix(vein, color, PALETTE["stone_vein"])
@@ -687,7 +746,12 @@ def _textile(t):
                        0.64, 0.74, 0.0, 1.0, label="slubs")
     nub = t.noise(t.mapping(p, s["nub"]), 2.0, 0.45, label="nubby relief")
     wear = t.noise(t.mapping(p, s["wear"]), 3.0, 0.55, label="pile wear")
-    color = t.rgb_mix(t.map_range(heather, 0.3, 0.7, 0.0, 1.0), PALETTE["yarn_a"], PALETTE["yarn_b"])
+    # Sub-pixel yarn detail fades to its average with distance: no sand in colour either.
+    weave = t.math("MULTIPLY_ADD", t.math("SUBTRACT", weave, 0.5), t.lod(s["thread"], label="weave visible"), 0.5)
+    heather_mix = t.math("MULTIPLY_ADD", t.math("SUBTRACT", t.map_range(heather, 0.3, 0.7, 0.0, 1.0), 0.5),
+                         t.lod(s["heather"], label="heather visible"), 0.5)
+    slub = t.math("MULTIPLY", slub, t.lod(s["slub_across"], label="slubs visible"))
+    color = t.rgb_mix(heather_mix, PALETTE["yarn_a"], PALETTE["yarn_b"])
     shade = t.math("MULTIPLY", t.math("MULTIPLY_ADD", slub, 0.07, 1.0), t.map_range(wear, 0.3, 0.7, 0.95, 1.04))
     shade = t.math("MULTIPLY", shade, t.math("MULTIPLY_ADD", weave, 0.04, 0.98))
     shade = t.math("MULTIPLY", shade, t.map_range(nub, 0.3, 0.7, 0.97, 1.02))
@@ -706,7 +770,8 @@ def _glass(t):
     |cos| from Layer Weight > Facing, identical for front and back faces (no
     total internal reflection). The mirror lobe answers camera and glossy rays
     only: shadow and diffuse rays see the same transmission (1 - r) * tint and
-    no reflection, so the panes cast no caustic glints into the room.
+    no reflection, so the panes cast no caustic glints into the room. A camera
+    closer than NEAR_FADE[1] sees the pane fade out smoothly (close-up crossing).
     """
     n = GLASS_IOR
     facing = t.node("ShaderNodeLayerWeight", "1 - |cos|")
@@ -724,10 +789,18 @@ def _glass(t):
     r = t.math("MULTIPLY", t.math("ADD", s_pol, p_pol), 0.5, label="pane reflectance (Fresnel, 2 interfaces)")
     path = t.node("ShaderNodeLightPath", "ray type")
     seen = t.math("MAXIMUM", _out(path, "Is Camera Ray"), _out(path, "Is Glossy Ray"), label="camera or glossy ray")
+    # Close-up crossing (frames 336-342): for camera rays only, the pane fades out
+    # between 0.45 m and 0.03 m of view depth, so passing through it is not a step.
+    # Shadow, diffuse and glossy rays (the ornament -> window -> city path) keep it.
+    near = t.map_range(t.camera("View Z Depth"), NEAR_FADE[0], NEAR_FADE[1], 0.0, 1.0, "SMOOTHSTEP",
+                       label="pane presence for a close eye")
+    fade = t.math("MULTIPLY_ADD", _out(path, "Is Camera Ray"), t.math("SUBTRACT", near, 1.0), 1.0,
+                  label="1, or the fade for camera rays")
     clear = t.node("ShaderNodeBsdfTransparent", "transmission")
-    t.feed(_in(clear, "Color"), t.scale_color(PALETTE["glass_tint"], t.math("SUBTRACT", 1.0, r)))
+    t.feed(_in(clear, "Color"), t.rgb_mix(fade, (1.0, 1.0, 1.0, 1.0),
+                                          t.scale_color(PALETTE["glass_tint"], t.math("SUBTRACT", 1.0, r))))
     mirror = t.node("ShaderNodeBsdfGlossy", "reflection", name=BSDF_NAME, distribution="GGX")
-    t.feed(_in(mirror, "Color"), t.math("MULTIPLY", r, seen))
+    t.feed(_in(mirror, "Color"), t.math("MULTIPLY", t.math("MULTIPLY", r, seen), fade))
     _assign(_in(mirror, "Roughness"), 0.01)
     both = t.node("ShaderNodeAddShader", "thin pane")
     t.feed(both.inputs[0], _out(clear, "BSDF"))
@@ -816,13 +889,12 @@ def _existing(materials, key):
 
 
 def _vein_anchor(spec):
-    """Point on the island's front top edge, 0.15 m from its camera-side end.
-
-    One main vein of the stone passes through it and wraps over the top, the
-    front and the end face. Values come from spec.continuity.island; older
-    specs without that block fall back to the task 06 layout."""
+    """Point on the edge between the island top and its camera-side end face,
+    0.45 m behind the front. The island vein passes through it: diagonally over
+    the top and steeply down the end face. Values come from spec.continuity.island;
+    older specs without that block fall back to the task 06 layout."""
     island = dict(ISLAND, **spec.get("continuity", {}).get("island", {}))
-    return (float(island["x"][1]) - 0.15, float(island["y"][0]), float(island["top_z"]))
+    return (float(island["x"][1]), float(island["y"][0]) + 0.45, float(island["top_z"]))
 
 
 def _keys(spec):

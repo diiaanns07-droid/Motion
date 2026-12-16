@@ -246,6 +246,8 @@ def node_specs(profile):
                                 {"attribute_type": (("GEOMETRY", "OBJECT", "INSTANCER", "VIEW_LAYER"), "GEOMETRY"),
                                  "attribute_name": (str, "")}, None),
         "ShaderNodeLightPath": ([], [(n, n, F) for n in LIGHT_PATH], {}, None),
+        "ShaderNodeCameraData": ([], [("View Vector", "View Vector", V), ("View Z Depth", "View Z Depth", F),
+                                      ("View Distance", "View Distance", F)], {}, None),
         "ShaderNodeMixShader": ([("Fac", "Fac", F, 0.5), ("Shader", "Shader", S, None),
                                  ("Shader", "Shader_001", S, None)], [("Shader", "Shader", S)], {}, None),
         "ShaderNodeOutputMaterial": (sk(out_in), [],
@@ -478,7 +480,8 @@ class Nodes:
                      "ShaderNodeCombineXYZ": "Combine XYZ", "ShaderNodeLayerWeight": "Layer Weight",
                      "ShaderNodeBsdfGlossy": "Glossy BSDF", "ShaderNodeBsdfTransparent": "Transparent BSDF",
                      "ShaderNodeMixShader": "Mix Shader", "ShaderNodeAddShader": "Add Shader",
-                     "ShaderNodeAttribute": "Attribute", "ShaderNodeLightPath": "Light Path"}
+                     "ShaderNodeAttribute": "Attribute", "ShaderNodeLightPath": "Light Path",
+                     "ShaderNodeCameraData": "Camera Data"}
 
     def __init__(self, tree):
         self._tree, self._items = tree, []

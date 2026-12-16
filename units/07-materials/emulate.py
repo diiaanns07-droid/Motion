@@ -223,9 +223,17 @@ class Sample:
     attribute names to per-point values (missing names read as 0, like Cycles);
     `ray` picks the Light Path flags."""
 
-    def __init__(self, P, Ng, I=None, backfacing=False, attrs=None, ray="camera"):
+    def __init__(self, P, Ng, I=None, backfacing=False, attrs=None, ray="camera", camera=None):
         self.P = np.asarray(P, dtype=np.float64)
         n = len(self.P)
+        # Camera Data: (eye, forward). Default: the base film track straight in front of each point.
+        if camera is None:
+            eye = np.stack([self.P[:, 0], np.full(n, -1.86), np.full(n, 1.43)], 1)
+            forward = np.tile([0.0, 1.0, 0.0], (n, 1))
+        else:
+            eye = np.tile(np.asarray(camera[0], dtype=np.float64), (n, 1))
+            forward = np.tile(np.asarray(camera[1], dtype=np.float64), (n, 1))
+        self.eye, self.forward = eye, forward
         self.Ng = np.broadcast_to(np.asarray(Ng, dtype=np.float64), (n, 3)).copy()
         self.I = self.Ng.copy() if I is None else np.broadcast_to(np.asarray(I, dtype=np.float64), (n, 3)).copy()
         self.backfacing = bool(backfacing)
@@ -499,6 +507,12 @@ class Evaluator:
         vec = np.zeros((self.s.n, 3))
         vec[:, :value.shape[1]] = value
         return {"Color": vec, "Vector": vec, "Fac": vec[:, :value.shape[1]].mean(axis=1), "Alpha": z + 1.0}
+
+    def n_ShaderNodeCameraData(self, node):
+        delta = self.s.P - self.s.eye
+        distance = np.linalg.norm(delta, axis=1)
+        return {"View Vector": delta / np.maximum(distance, 1e-12)[:, None],
+                "View Z Depth": (delta * self.s.forward).sum(axis=1), "View Distance": distance}
 
     def n_ShaderNodeLightPath(self, node):
         flags = RAYS[self.s.ray]

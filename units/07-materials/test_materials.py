@@ -46,13 +46,15 @@ ALLOWED = TEXTURES | {
     "ShaderNodeMath", "ShaderNodeVectorMath", "ShaderNodeMapRange", "ShaderNodeMix", "ShaderNodeValToRGB",
     "ShaderNodeLayerWeight", "ShaderNodeBump", "ShaderNodeBsdfPrincipled", "ShaderNodeBsdfGlossy",
     "ShaderNodeBsdfTransparent", "ShaderNodeMixShader", "ShaderNodeOutputMaterial",
-    "ShaderNodeAddShader", "ShaderNodeLightPath", "ShaderNodeAttribute"}
+    "ShaderNodeAddShader", "ShaderNodeLightPath", "ShaderNodeAttribute",
+    "ShaderNodeCameraData"}   # round 3: distance for fading sub-pixel detail and the pane at the lens
 EXTERNAL = {"ShaderNodeTexImage", "ShaderNodeTexEnvironment", "ShaderNodeTexIES", "ShaderNodeScript",
             "ShaderNodeTexPointDensity", "ShaderNodeGroup", "ShaderNodeTexSky", "ShaderNodeUVMap",
-            "ShaderNodeTexCoord", "ShaderNodeObjectInfo", "ShaderNodeCameraData"}
+            "ShaderNodeTexCoord", "ShaderNodeObjectInfo"}
 PART_ATTRIBUTES = {"05_element", "05_rand", "UVMap"}      # written by unit 05, read only here
-# Plausible physical windows the declared roughness ranges must sit in.
-PLAUSIBLE = {"concrete": (0.75, 1.0), "oak": (0.3, 0.6), "stone": (0.2, 0.45), "parquet": (0.38, 0.9),
+# Plausible physical windows the declared roughness ranges must sit in. Round 3 asks
+# for matte stone (glossier wood, matte stone, fabric) instead of round 1 honed stone.
+PLAUSIBLE = {"concrete": (0.75, 1.0), "oak": (0.28, 0.6), "stone": (0.45, 0.75), "parquet": (0.38, 0.9),
              "aluminum": (0.3, 0.5), "textile": (0.8, 1.0), "glass": (0.0, 0.05)}
 
 
@@ -98,7 +100,7 @@ class Structure(unittest.TestCase):
         self.bpy, self.mats = build()
 
     def test_every_spec_key_is_a_material(self):
-        self.assertEqual(LIB.VERSION, 2)            # round 2 rebuilds round 1 materials in place
+        self.assertEqual(LIB.VERSION, 3)            # round 3 rebuilds round 1-2 materials in place
         self.assertEqual(list(self.mats), KEYS)
         for key, mat in self.mats.items():
             self.assertIsInstance(mat, self.bpy.types.Material)
@@ -109,11 +111,13 @@ class Structure(unittest.TestCase):
 
     def test_repeat_call_returns_the_same_materials(self):
         trees = {k: list(m.node_tree.nodes) for k, m in self.mats.items()}
+        shapes = {k: signature(m) for k, m in self.mats.items()}
         again = LIB.make_materials(self.bpy, SPEC)
         self.assertEqual(list(again), KEYS)
         for key in KEYS:
             self.assertIs(again[key], self.mats[key])
             self.assertEqual(list(again[key].node_tree.nodes), trees[key], key)
+            self.assertEqual(signature(again[key]), shapes[key], key)      # outputs and links unchanged
         self.assertEqual(len(self.bpy.data.materials), len(KEYS))
 
     def test_only_a_missing_material_is_recreated(self):
@@ -164,7 +168,7 @@ class Structure(unittest.TestCase):
             for link in mat.node_tree.links:
                 self.assertTrue(link.from_socket.enabled and link.to_socket.enabled, (key, link.to_socket))
                 self.assertTrue(link.is_valid and not link.is_muted, key)
-            self.assertLess(len(names), 120, key)
+            self.assertLess(len(names), 150, key)      # stone: four vein families since round 3
 
     def test_roughness_is_declared_and_wired(self):
         for key, mat in self.mats.items():
@@ -391,6 +395,10 @@ class Patterns(unittest.TestCase):
         for name, origin, u, v, n in (("wall", (0.0, 5.6, 1.0), (1, 0, 0), (0, 0, 1), (0, -1, 0)),
                                       ("floor", (0.0, 3.0, 0.0), (1, 0, 0), (0, 1, 0), (0, 0, 1))):
             sample, _ = self.grid(origin, u, v, (0.7, 0.7), 0.001, n)
+            # Round 3 fades holes below about one pixel; their density is checked from
+            # 1.2 m, where all of them stay visible, and the fading in its own test.
+            eye = np.asarray(origin, dtype=float) + 0.35 * (np.asarray(u) + np.asarray(v)) + 1.2 * np.asarray(n)
+            sample = E.Sample(sample.P, n, camera=(eye, -np.asarray(n, dtype=float)))
             mat = self.mats["concrete"]
             ev = E.Evaluator(mat.node_tree, sample)
             mask = ev.out(E.find_node(mat.node_tree, "bug hole mask").outputs[0])
@@ -526,22 +534,39 @@ class Patterns(unittest.TestCase):
         P = np.stack([np.full_like(zs, 1.0), np.full_like(zs, 5.6), zs], 1)
         self.assertTrue(np.all(E.labelled(self.mats["oak"], E.Sample(P, (0, -1, 0)), "leaf tone") == 1.0))
 
-    def test_island_vein_wraps_the_corner_and_stays_local(self):
+    def test_island_vein_runs_over_the_top_and_down_the_end_face(self):
+        # Round 2 crossed the top/front edge near the corner; round 3 asks for one vein
+        # traced over the top and the vertical end face, so the crossing moved.
         mat = self.mats["stone"]
         t = np.linspace(0.0, 1.0, 3001)
-        top_front = np.stack([-3.5 + 2.6 * t, np.full_like(t, 3.0), np.full_like(t, 0.92)], 1)
-        front_end = np.stack([np.full_like(t, -0.9), np.full_like(t, 3.0), 0.92 * t], 1)
-        for line, na, nb, da, db in ((top_front, (0, 0, 1), (0, -1, 0), (0, 0.0005, 0), (0, 0, -0.0005)),
-                                     (front_end, (0, -1, 0), (1, 0, 0), (0, 0.0005, 0), (-0.0005, 0, 0))):
-            a = E.labelled(mat, E.Sample(line + da, na), "island vein")
-            b = E.labelled(mat, E.Sample(line + db, nb), "island vein")
-            self.assertGreaterEqual(int(np.sum(np.diff((a > 0.5).astype(int)) == 1)), 1)
-            self.assertGreater(float(np.corrcoef(a, b)[0, 1]), 0.8)
+        top_end = np.stack([np.full_like(t, -0.9), 3.0 + 1.3 * t, np.full_like(t, 0.92)], 1)
+        a = E.labelled(mat, E.Sample(top_end + (-0.0005, 0, 0), (0, 0, 1)), "island vein")
+        b = E.labelled(mat, E.Sample(top_end + (0, 0, -0.0005), (1, 0, 0)), "island vein")
+        self.assertGreaterEqual(int(np.sum(np.diff((a > 0.5).astype(int)) == 1)), 1)
+        self.assertGreater(float(np.corrcoef(a, b)[0, 1]), 0.8)
+        widths = []
+        for z in (0.1, 0.3, 0.5, 0.7):                      # steady, steep band on the end face
+            ys = np.linspace(3.0, 4.3, 2601)
+            v = E.labelled(mat, E.Sample(np.stack([np.full_like(ys, -0.9), ys, np.full_like(ys, z)], 1), (1, 0, 0)),
+                           "island vein")
+            hit = ys[v > 0.5]
+            self.assertGreater(len(hit), 0, z)
+            widths.append(hit.max() - hit.min())
+        self.assertTrue(all(0.008 < w < 0.05 for w in widths), widths)
         wall, _ = self.grid((-6.0, 5.6, 0.0), (1, 0, 0), (0, 0, 1), (5.28, 2.8), 0.01, (0, -1, 0))
         self.assertEqual(float(E.labelled(mat, wall, "island vein").max()), 0.0)
+        self.assertEqual(float(E.labelled(mat, wall, "vein branch").max()), 0.0)
         for lab in ("broad layer", "sharp vein"):
             share = float((E.labelled(mat, wall, lab) > 0.5).mean())
             self.assertTrue(0.0002 < share < (0.03 if lab == "broad layer" else 0.005), (lab, share))
+
+    def test_island_vein_branches_are_rare_and_thin(self):
+        mat = self.mats["stone"]
+        top, _ = self.grid((-1.9, 3.0, 0.92), (1, 0, 0), (0, 1, 0), (1.0, 1.3), 0.002, (0, 0, 1))
+        branch = E.labelled(mat, top, "vein branch")
+        island = E.labelled(mat, top, "island vein")
+        share = float((branch > 0.5).mean())
+        self.assertTrue(0.0 < share < 0.4 * max(float((island > 0.5).mean()), 1e-9), share)
 
     def test_subpixel_relief_stays_out_of_the_normal(self):
         sys.path.insert(0, str(HERE))
@@ -552,6 +577,98 @@ class Patterns(unittest.TestCase):
         for key, limit in limits.items():
             self.assertLess(out[(key, 1920)][1], limit, key)
         self.assertLess(out[("textile", 1920)][1], 1.5 * out[("textile", 1920)][0])
+    # ----------------------------------------------------------- round 3
+    def frames(self):
+        sys.path.insert(0, str(HERE))
+        import frames
+        return frames
+
+    def test_glass_fades_only_for_a_camera_at_the_pane(self):
+        far = self.surface(0, "camera")
+        for depth, expect in ((0.6, "same"), (0.2, "partly"), (0.02, "gone")):
+            eye, forward = (0.0, -depth, 0.0), (0.0, 1.0, 0.0)
+            s = E.Sample(np.zeros((1, 3)), (0.0, -1.0, 0.0), (0.0, -1.0, 0.0), ray="camera", camera=(eye, forward))
+            w = E.closure_weights(self.mats["glass"], s)
+            r, t = float(E.luminance(w["glossy"])[0]), float(E.luminance(w["transparent"])[0])
+            if expect == "same":
+                self.assertAlmostEqual(r, far[0], places=9)
+                self.assertAlmostEqual(t, far[1], places=9)
+            elif expect == "partly":
+                self.assertTrue(0.0 < r < far[0] and far[1] < t < 1.0, (r, t))
+            else:
+                self.assertAlmostEqual(r, 0.0, places=9)
+                self.assertAlmostEqual(t, 1.0, places=6)
+            for ray in ("glossy", "shadow", "diffuse"):       # reflections and shadows keep the pane
+                s = E.Sample(np.zeros((1, 3)), (0.0, -1.0, 0.0), (0.0, -1.0, 0.0), ray=ray, camera=(eye, forward))
+                w = E.closure_weights(self.mats["glass"], s)
+                self.assertAlmostEqual(float(E.luminance(w["transparent"])[0]), far[1], places=9)
+                if ray == "glossy":
+                    self.assertAlmostEqual(float(E.luminance(w["glossy"])[0]), far[0], places=9)
+
+    def test_crossing_the_panes_has_no_step(self):
+        F = self.frames()
+        with redirect_stdout(io.StringIO()):
+            series, dT, dR = F.crossing_table(self.mats, "test")
+        values = {f: (R, T) for f, R, T in series}
+        self.assertLess(dT, 0.05)                                   # round 2: 0.105 at 341-342
+        self.assertLess(dR, 0.04)                                   # round 2: 0.082
+        self.assertAlmostEqual(values[330][1], 0.807, delta=0.003)   # two panes at full strength
+        self.assertEqual(values[343], (0.0, 1.0))
+        with redirect_stdout(io.StringIO()):
+            ball = F.ball_table(self.mats, "test")
+        for frame, (rays, window, t_city, r_room) in ball.items():   # ornament -> window -> city
+            self.assertGreater(window, 0.05, frame)
+            self.assertAlmostEqual(t_city, 0.80, delta=0.02)
+            self.assertAlmostEqual(r_room, 0.15, delta=0.02)
+
+    def test_gloss_order_wood_stone_fabric(self):
+        F = self.frames()
+        with redirect_stdout(io.StringIO()):
+            peaks = F.gloss_table(self.mats, "test")
+        self.assertLess(peaks["oak"][0], peaks["stone"][0])
+        self.assertLess(peaks["stone"][0], peaks["textile"][0])
+        self.assertGreater(peaks["oak"][1] / peaks["stone"][1], 4.0)      # round 2: 0.29 (stone glossier)
+
+    def test_concrete_reads_large_and_holes_fade_with_distance(self):
+        F = self.frames()
+        point, normal = (-1.4, 5.6, 1.3), (0, -1, 0)
+        big = F.large_window(self.mats["concrete"], 114, point, normal, F.concrete_panels)
+        small = F.window(self.mats["concrete"], 114, point, normal, F.concrete_panels)
+        self.assertGreater(big["block_std"], 0.015)                # round 2: 0.0108
+        self.assertLess(small["spread"], 0.002)                    # round 2: 0.0047
+        bare = F.large_window(self.mats["concrete"], 114, point, normal, None)
+        self.assertGreater(bare["block_std"], 0.015)               # works without unit 05 attributes too
+        patch, _ = self.grid((-0.35, 5.6, 0.95), (1, 0, 0), (0, 0, 1), (0.7, 0.7), 0.001, (0, -1, 0))
+        kept = []
+        tree, cell = self.mats["concrete"].node_tree, LIB.SIZES_M["concrete"]["pore_cell"]
+        for depth in (1.2, 7.46):                  # micro holes (radius < 2.5 mm) by view distance
+            smp = E.Sample(patch.P, (0, -1, 0), camera=((0.0, 5.6 - depth, 1.3), (0.0, 1.0, 0.0)))
+            ev = E.Evaluator(tree, smp)
+            shape = ev.out(E.find_node(tree, "hole shape").outputs[0])
+            mask = ev.out(E.find_node(tree, "bug hole mask").outputs[0])
+            micro = (shape > 0.5) & (ev.out(E.find_node(tree, "hole radius").outputs[0]) * cell < 0.0025)
+            kept.append(float((mask[micro] > 0.5).mean()))
+        self.assertGreater(kept[0], 0.9, kept)
+        self.assertLess(kept[1], 0.2, kept)
+
+    def test_veneer_and_fabric_keep_detail_out_of_the_pixel(self):
+        F = self.frames()
+        oak = F.window(self.mats["oak"], 173, (1.5, 5.6, 1.0), (0, -1, 0),
+                       lambda P: sys.modules["measure"].wall_parts(P[:, 0], P[:, 2]))
+        self.assertLess(oak["spread"], 0.015)                      # round 2: 0.041
+        big = F.large_window(self.mats["oak"], 173, (1.5, 5.6, 1.0), (0, -1, 0),
+                             lambda P: sys.modules["measure"].wall_parts(P[:, 0], P[:, 2]))
+        self.assertGreater(big["block_std"], 0.018)                # round 2: 0.0177
+        seat = F.window(self.mats["textile"], 279, (1.0, 3.10, 0.37), (0, 0, 1), None)
+        self.assertLess(seat["spread"], 0.005)                     # round 2: 0.0095
+        P = np.array([[1.0, 3.1, 0.37]])
+        # From the film camera (5 m): 1.2 mm weave and 2 mm slubs are gone, 5 mm heather
+        # (1.7 reference pixels) is half there; 0.25 m away all of them are kept.
+        for label, most in (("weave visible", 0.05), ("slubs visible", 0.05), ("heather visible", 0.6)):
+            far = E.labelled(self.mats["textile"], E.Sample(P, (0, 0, 1), camera=((1.0, -1.8, 1.43), (0, 1, 0))), label)
+            near = E.labelled(self.mats["textile"], E.Sample(P, (0, 0, 1), camera=((1.0, 2.9, 0.5), (0, 1, 0))), label)
+            self.assertLess(float(far[0]), most, label)
+            self.assertGreater(float(near[0]), 0.9, label)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -94,6 +94,11 @@ def check(lib, spec):
     if not any(n.bl_idname == "ShaderNodeLightPath" for n in glass.nodes) or \
             not glass.nodes["07_bsdf"].inputs["Color"].is_linked:
         problems.append("glass: reflection is not limited to camera and glossy rays")
+    # Round 3: the pane fades for a camera closer than NEAR_FADE (view depth), nothing else.
+    depth = [l for n in glass.nodes if n.bl_idname == "ShaderNodeCameraData"
+             for s_ in n.outputs for l in s_.links if s_.name == "View Z Depth"]
+    if lib.VERSION >= 3 and not depth:
+        problems.append("glass: no close-camera fade on View Z Depth")
     # A material saved by round 1 is rebuilt in place, keeping its datablock.
     stone = first["stone"]
     pointer, stone["motion_version"] = stone.as_pointer(), 1
