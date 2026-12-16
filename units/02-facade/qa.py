@@ -3,9 +3,10 @@
 Mesh checks, contact distances, the contract camera, a small ray tracer with
 refraction through closed panes and straight passage through optical planes,
 an exact plan-section visibility analysis, Blender-style split normals, a
-thin-plate model of the material 07 glass response and a minimal bpy
-stand-in for build(ctx). Standard library only. None of this is a substitute
-for a render review.
+thin-plate model of the material 07 glass response, the round 3 close-up
+camera with its near clip and the mirror ball, and a minimal bpy stand-in
+for build(ctx). Standard library only. None of this is a substitute for a
+render review.
 """
 import importlib.util
 import math
@@ -513,6 +514,202 @@ def screen(frame, xi, width):
     """Pixel column position of the point (xi, 0) at image width `width`."""
     x, y, _, shift = contract.pose(frame)
     return width * (0.5 - shift + (xi - x) / -y * LENS / SENSOR)
+
+
+# Round 3: the optional close-up 289..432 (home only). The camera comes from
+# core/extension.py when the base has it, otherwise from the move as written in
+# the round 3 brief with the same constants. Measurement only: build(ctx) never
+# creates or moves a camera.
+
+CLOSEUP_CLIP = 0.012    # core/proof.py --closeup; the main film keeps clip_start 0.04
+BRIEF = {"marks": {"hold": 288, "closeup_last": 432},          # round 3 brief, for an older spec
+         "closeup": {"end_xyz": (3.465, 1.842, 1.36), "end_lens_mm": 51, "arc_xz": (-0.30, 0.09)},
+         "hero": {"center": (3.40, 2.38, 1.34), "radius": 0.085}}
+CONT = {key: (SPEC.get("continuity") or {}).get(key, value) for key, value in BRIEF.items()}
+HOLD, LAST = CONT["marks"]["hold"], CONT["marks"]["closeup_last"]
+HERO, HERO_R = tuple(CONT["hero"]["center"]), CONT["hero"]["radius"]
+
+
+def _extension():
+    path = ROOT / "core" / "extension.py"
+    if not path.exists() or "continuity" not in SPEC:
+        return None
+    loader = importlib.util.spec_from_file_location("core_extension_seen_by_02", path)
+    module = importlib.util.module_from_spec(loader)
+    loader.loader.exec_module(module)
+    return module
+
+
+EXTENSION = _extension()
+
+
+def brief_camera(frame):
+    """The close-up as the round 3 brief writes it: from pose(hold) to end_xyz along an arc,
+    the distance to the ball shrinking geometrically, the axis turning to the ball, 32 -> 51 mm."""
+    x, y, z, shift = contract.pose(HOLD)
+    a = (x, y, z)
+    if frame <= HOLD:
+        return a, (0.0, 1.0, 0.0), shift, LENS
+    b, (dx, dz) = tuple(CONT["closeup"]["end_xyz"]), CONT["closeup"]["arc_xz"]
+    t = (frame - HOLD) / (LAST - HOLD)
+    u = t * t * t * (10 - 15 * t + 6 * t * t)
+    d0, d1 = math.dist(a, HERO), math.dist(b, HERO)
+    p = (d0 - d0 * (d1 / d0) ** u) / (d0 - d1)
+    bend = math.sin(math.pi * p) ** 2
+    eye = (a[0] + (b[0] - a[0]) * p + dx * bend, a[1] + (b[1] - a[1]) * p, a[2] + (b[2] - a[2]) * p + dz * bend)
+    k = 1 - (1 - u) ** 4
+    h = unit(sub(HERO, eye))
+    forward = unit((k * h[0], 1 - k + k * h[1], k * h[2]))
+    return eye, forward, shift * (1 - k), LENS + (CONT["closeup"]["end_lens_mm"] - LENS) * u
+
+
+def closeup_camera(frame):
+    """Eye, unit axis, shift_x and lens of the close-up at a frame in [hold, last], fractions allowed."""
+    if not HOLD <= frame <= LAST:
+        raise ValueError("frame %r outside the close-up" % (frame,))
+    if EXTENSION is None:
+        return brief_camera(frame)
+    eye, forward, shift, lens, _ = EXTENSION.camera_at(frame)
+    return tuple(eye), tuple(forward), shift, lens
+
+
+def closeup_basis(frame):
+    eye, forward, shift, lens = closeup_camera(frame)
+    right = unit(cross(forward, (0.0, 0.0, 1.0)))
+    return eye, forward, right, cross(right, forward), shift, lens
+
+
+def closeup_ray(frame, u, v, aspect=16 / 9):
+    """Pixel ray at image fraction (u, v) from the top left. The direction has a unit component
+    along the axis, so the ray parameter of a point is its depth, the quantity clip_start cuts."""
+    eye, forward, right, up, shift, lens = closeup_basis(frame)
+    s = SENSOR / lens
+    a, b = (u - 0.5 + shift) * s, (0.5 - v) * s / aspect
+    return eye, tuple(f + a * r + b * w for f, r, w in zip(forward, right, up))
+
+
+def closeup_project(frame, p, aspect=16 / 9):
+    """Image fraction (u, v) from the top left and depth of a world point; u, v as project_uv."""
+    eye, forward, right, up, shift, lens = closeup_basis(frame)
+    d = sub(p, eye)
+    depth = dot(forward, d)
+    scale = lens / (SENSOR * depth)
+    return 0.5 - shift + dot(right, d) * scale, 0.5 - dot(up, d) * scale * aspect, depth
+
+
+def sphere_hit(o, d, centre=HERO, radius=HERO_R):
+    """First intersection of the ray o + t d with the ball, or None."""
+    off = sub(o, centre)
+    b, c = dot(d, off), dot(off, off) - radius * radius
+    a = dot(d, d)
+    disc = b * b - a * c
+    if disc < 0:
+        return None
+    t = (-b - math.sqrt(disc)) / a
+    return t if t > 0 else None
+
+
+def mirror_ray(frame, u, v, aspect=16 / 9):
+    """Ray leaving a perfect mirror ball for pixel (u, v): (point, unit direction) or None,
+    the same geometry as reflection_ray of core/extension.py."""
+    eye, d = closeup_ray(frame, u, v, aspect)
+    d = unit(d)
+    t = sphere_hit(eye, d)
+    if t is None:
+        return None
+    hit = (eye[0] + t * d[0], eye[1] + t * d[1], eye[2] + t * d[2])
+    n = unit(sub(hit, HERO))
+    k = 2 * dot(d, n)
+    return hit, (d[0] - k * n[0], d[1] - k * n[1], d[2] - k * n[2])
+
+
+def silhouette(eye, centre=HERO, radius=HERO_R, count=8):
+    """Points of the ball outline seen from the eye: where rays from the eye graze the sphere."""
+    c = sub(centre, eye)
+    dist2 = dot(c, c)
+    axis = unit(c)
+    side = unit(cross(axis, (0.0, 0.0, 1.0)))
+    top = cross(side, axis)
+    back = radius * radius / math.sqrt(dist2)              # from the centre towards the eye
+    ring = radius * math.sqrt(1 - radius * radius / dist2)
+    out = []
+    for k in range(count):
+        a = 2 * math.pi * k / count
+        out.append(tuple(centre[i] - back * axis[i] + ring * (math.cos(a) * side[i] + math.sin(a) * top[i])
+                         for i in range(3)))
+    return out
+
+
+def refract(d, n, eta):
+    """Snell refraction of the unit direction d at a surface with unit normal n facing the ray,
+    eta = n_from / n_to; None for total internal reflection."""
+    c = -dot(d, n)
+    k = 1 - eta * eta * (1 - c * c)
+    if k < 0:
+        return None
+    m = eta * c - math.sqrt(k)
+    return unit((eta * d[0] + m * n[0], eta * d[1] + m * n[1], eta * d[2] + m * n[2]))
+
+
+def segment_gap(p, q, solid, best=INF):
+    """Exact distance from segment pq to a solid (0 when it pierces a face), or `best` if that is smaller."""
+    lo = [min(p[i], q[i]) for i in range(3)]
+    hi = [max(p[i], q[i]) for i in range(3)]
+    box = math.sqrt(sum(max(solid.lo[i] - hi[i], lo[i] - solid.hi[i], 0.0) ** 2 for i in range(3)))
+    if box >= best:
+        return best
+    for a, e1, e2, _ in solid.tris:
+        b, c = (a[0] + e1[0], a[1] + e1[1], a[2] + e1[2]), (a[0] + e2[0], a[1] + e2[1], a[2] + e2[2])
+        if _segment_hits(p, q, (a, e1, e2, None), eps=0.0):
+            return 0.0
+        best = min(best, _point_tri(p, a, b, c), _point_tri(q, a, b, c),
+                   _seg_seg(p, q, a, b), _seg_seg(p, q, b, c), _seg_seg(p, q, c, a))
+    return best
+
+
+def _seg_rect(a, b, w, h):
+    """Distance in pixels from the image segment ab to the frame [0, w] x [0, h]; 0 if they meet."""
+    def inside(p):
+        return 0 <= p[0] <= w and 0 <= p[1] <= h
+
+    def turn(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    def to_segment(p):
+        ab = (b[0] - a[0], b[1] - a[1])
+        t = ((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / max(1e-300, ab[0] ** 2 + ab[1] ** 2)
+        t = min(1.0, max(0.0, t))
+        return math.hypot(a[0] + t * ab[0] - p[0], a[1] + t * ab[1] - p[1])
+    if inside(a) or inside(b):
+        return 0.0
+    corners = [(0, 0), (w, 0), (w, h), (0, h)]
+    for c, d in zip(corners, corners[1:] + corners[:1]):
+        if turn(a, b, c) * turn(a, b, d) < 0 and turn(c, d, a) * turn(c, d, b) < 0:
+            return 0.0
+    gaps = [to_segment(c) for c in corners]
+    gaps += [math.hypot(max(-p[0], 0.0, p[0] - w), max(-p[1], 0.0, p[1] - h)) for p in (a, b)]
+    return min(gaps)
+
+
+def frame_gap(frame, solid, width, clip=CLOSEUP_CLIP, aspect=16 / 9):
+    """Pixels between the close-up frame and the projection of a solid in front of the near clip
+    (edges clipped at that depth); 0 when any of it is in the frame, inf when all of it is clipped."""
+    eye, forward, right, up, shift, lens = closeup_basis(frame)
+    height = width / aspect
+    best = INF
+    for p, q in solid.edges:
+        dp, dq = dot(forward, sub(p, eye)), dot(forward, sub(q, eye))
+        if dp < clip and dq < clip:
+            continue
+        if dp < clip:
+            p = tuple(p[i] + (q[i] - p[i]) * (clip - dp) / (dq - dp) for i in range(3))
+        elif dq < clip:
+            q = tuple(q[i] + (p[i] - q[i]) * (clip - dq) / (dp - dq) for i in range(3))
+        a, b = (closeup_project(frame, x, aspect)[:2] for x in (p, q))
+        best = min(best, _seg_rect((a[0] * width, a[1] * height), (b[0] * width, b[1] * height), width, height))
+        if best == 0.0:
+            break
+    return best
 
 
 # Minimal bpy stand-in: only bpy.data exists, so any bpy.ops or context use fails.

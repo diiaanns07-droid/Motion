@@ -4,13 +4,18 @@ Closed solids (section mode, 8 | 16 | 8 mm panes) and the open optical planes
 of the rendering mode are tested separately. The camera tests check the
 rounded mask edge at 960 and 1920 px in all 288 frames, cast control rays
 through every open bay, measure the cap edge, groove and gasket in pixels and
-compare the satin edge with the flat chamfer it replaced. These are
-measurements of the geometry and the contract camera, not a render.
+compare the satin edge with the flat chamfer it replaced. Round 3 adds the
+car highlight on the cap edge against the round 2 edge, the close-up camera
+through both optical planes with clip_start 0.012 in both directions, and the
+facade seen from the room in the mirror ball. These are measurements of the
+geometry and the contract camera, not a render.
 """
 import ast
+import bisect
 import copy
 import itertools
 import math
+import random
 import sys
 import unittest
 from collections import Counter
@@ -196,6 +201,200 @@ def edge_study(edge):
                     if hit:
                         glints.setdefault((e, f), set()).add(hit)
     return glints, fans, cosines
+
+
+GGX_ALPHA = 0.29 ** 2    # aluminium roughness 0.29 in core/proof.py (units mode); GGX alpha = roughness^2
+HEADLIGHT = 0.6          # m above the road: the passing car as a point source
+
+
+def ggx(cos_h):
+    """GGX normal distribution relative to its peak."""
+    k = cos_h * cos_h * (GGX_ALPHA ** 2 - 1) + 1
+    return (GGX_ALPHA ** 2 / k) ** 2
+
+
+SEEDS = tuple(range(1729, 1735))   # seed 1729 of the brief and five more for a stable statistic
+
+
+def highlight(parts, plan, frame, e, width, sub=48, spp=8, seeds=SEEDS):
+    """The car highlight on the visible cap edge around post e along the image row at camera
+    height, in pixels at peak intensity: (reference from `sub` stratified samples per pixel,
+    [estimate from `spp` jittered samples per pixel for each seed]); the pattern of a pixel is
+    the same in every frame, as Cycles samples with use_animated_seed off. Visibility is exact
+    (plan analysis), every sample takes the hit of its own ray, shading normals are Blender's
+    split normals interpolated across each strip."""
+    cap = next(p for p in by_role(parts, "cap") if p["pivot"][0] == e)
+    normals = qa.corner_normals(cap)
+    x, y, z, shift = qa.contract.pose(frame)
+    cx, cy = car(frame)
+    light = (cx, cy, STREET["road_z"] + HEADLIGHT)
+    iv = plan.intervals((x, y), e - 0.1, e + 0.1)
+    starts = [a for a, _, _ in iv]
+
+    def value(col):
+        xi = x + (col / width - 0.5 + shift) * -y * SENSOR / LENS
+        k = bisect.bisect_right(starts, xi) - 1
+        if k < 0 or xi > iv[k][1] or not iv[k][2]:
+            return 0.0
+        seg = iv[k][2][0][2]
+        if seg[2] is not cap or cap["labels"][seg[3]] != "edge":
+            return 0.0
+        (ax, ay), (bx, by) = seg[0], seg[1]          # the hit of this sample's own ray, not of the
+        dx, dy, ex, ey = xi - x, -y, bx - ax, by - ay   # interval's middle ray
+        t = ((ax - x) * ey - (ay - y) * ex) / (dx * ey - dy * ex)
+        px, py = x + t * dx, y + t * dy
+        n = shading_normal(cap, normals, seg[3], (px, py))
+        p = (px, py, z)
+        v, l = qa.unit(qa.sub((x, y, z), p)), qa.unit(qa.sub(light, p))
+        if qa.dot(n, v) <= 0:
+            return 0.0
+        return ggx(max(-1.0, min(1.0, qa.dot(n, qa.unit((v[0] + l[0], v[1] + l[1], v[2] + l[2]))))))
+    lo, hi = int(qa.screen(frame, e - 0.06, width)), int(qa.screen(frame, e + 0.06, width)) + 1
+    ref, est = 0.0, [0.0] * len(seeds)
+    for c in range(lo, hi + 1):
+        ref += sum(value(c + (k + 0.5) / sub) for k in range(sub)) / sub
+        for i, seed in enumerate(seeds):
+            rng = random.Random(seed * 100003 + c)
+            est[i] += sum(value(c + (k + rng.random()) / spp) for k in range(spp)) / spp
+    return ref, est
+
+
+def crossing_windows():
+    """(post, frames) around 81-82, 144-145 and 207-208: the post nearest the image centre."""
+    for pair in CROSSINGS:
+        e = min(EDGES[1:-1], key=lambda x: abs(screen_x(pair[0], x) - 0.5))
+        yield e, range(pair[0] - 6, pair[1] + 7)
+
+
+def flicker(edge, width):
+    """Same frames, camera, car and sampling for an edge design: the largest second difference of
+    the reference highlight relative to its value (a jump the geometry itself makes), the rms of
+    the frame-to-frame change of the 8-sample error (flicker of the estimate) with its 95th
+    percentile, the weakest highlight, and the reference at the crossing frames."""
+    parts = PARTS if edge == "satin" else BUILD.facade_parts(SPEC, edge=edge)
+    plan = PLAN if edge == "satin" else qa.Plan(parts, Z_SLICE)
+    floor = 0.1 * width / 960
+    jump, steps, low, rows = (0.0, 0), [], math.inf, {}
+    for e, frames in crossing_windows():
+        energy = {f: highlight(parts, plan, f, e, width) for f in frames}
+        ref = {f: energy[f][0] for f in frames}
+        for f in frames[1:-1]:
+            a, b, c = ref[f - 1], ref[f], ref[f + 1]
+            if min(a, b, c) >= floor:
+                jump = max(jump, (abs(c - 2 * b + a) / b, f))
+        kept = [f for f in frames if ref[f] >= floor]
+        low = min([low] + [ref[f] for f in kept])
+        for k in range(len(SEEDS)):
+            errors = [energy[f][1][k] / ref[f] - 1 for f in kept]
+            steps += [abs(b - a) for a, b in zip(errors, errors[1:])]
+        rows.update({f: ref[f] for f in frames if f in sum(CROSSINGS, ())})
+    steps.sort()
+    return jump, math.sqrt(sum(x * x for x in steps) / len(steps)), steps[int(0.95 * len(steps))], low, rows
+
+
+def first_hits(plan, cam, e):
+    """Merged runs (xi0, xi1, role, label, side) of what a camera in plan sees first around post e."""
+    runs = []
+    for x0, x1, hits in plan.intervals(cam, e - 0.1, e + 0.1):
+        if not hits:
+            continue
+        _, (px, _), seg = hits[0]
+        part = seg[2]
+        key = (part["role"], part["labels"][seg[3]] if part["labels"] else "", "L" if px < e else "R")
+        if runs and runs[-1][2:] == key and abs(runs[-1][1] - x0) < 1e-12:
+            runs[-1] = (runs[-1][0], x1) + key
+        else:
+            runs.append((x0, x1) + key)
+    return runs
+
+
+CLOSED = [s for s in SOLIDS if s.part["closed"]]
+CLOSE = range(qa.HOLD, qa.LAST + 1)
+CROSS = range(336, 350)
+FACADE_Y = (-0.12, 0.2)      # every part of 02 lies within y -0.106..0.140
+CORNERS = {"centre": (0.5, 0.5), "top left": (0.0, 0.0), "top right": (1.0, 0.0),
+           "bottom left": (0.0, 1.0), "bottom right": (1.0, 1.0)}
+
+
+def closeup_rays(frame):
+    """Rays of the close-up whose direction has a unit component along the axis: centre, the four
+    image corners, the ball centre and 8 points of its outline."""
+    eye, forward = qa.closeup_camera(frame)[:2]
+    rays = {name: qa.closeup_ray(frame, u, v)[1] for name, (u, v) in CORNERS.items()}
+    for k, p in enumerate([qa.HERO] + qa.silhouette(eye)):
+        d = qa.sub(p, eye)
+        depth = qa.dot(forward, d)
+        rays["ball" if k == 0 else "ball outline %d" % k] = (d[0] / depth, d[1] / depth, d[2] / depth)
+    return eye, rays
+
+
+def plane_states(eye, d):
+    """Depth and state of both glass lines on a camera ray: behind the eye, clipped (closer than
+    clip_start) or seen; a seen plane also names the quad it meets."""
+    out = []
+    for y in SECTION["glass_y"]:
+        t = (y - eye[1]) / d[1] if d[1] else -math.inf
+        state = "behind" if t <= 0 else "clipped" if t < qa.CLOSEUP_CLIP else "seen"
+        quad = None
+        if t > 0:
+            x, z = eye[0] + t * d[0], eye[2] + t * d[2]
+            quad = next((p["name"] for p in PLANES if p["verts"][0][1] == y
+                         and p["verts"][0][0] <= x <= p["verts"][1][0] and p["verts"][0][2] <= z <= p["verts"][2][2]),
+                        None)
+        out.append((y, t, state, quad))
+    return out
+
+
+GROUPS = {"profile": {"core", "cap"}, "gasket/seal": {"gasket", "seal"},
+          "frames": {"sill", "sill_cap", "head", "head_cap", "block", "flashing"}}
+
+
+def solid_gap(p, q, roles=None):
+    """Nearest closed part of 02 (of the given roles) to segment pq: (distance, role)."""
+    best, role = math.inf, None
+    for S in CLOSED:
+        if roles and S.role not in roles:
+            continue
+        g = qa.segment_gap(p, q, S, best)
+        if g < best:
+            best, role = g, S.role
+    return best, role
+
+
+def zone_segment(eye, d):
+    """Part of a camera ray beyond the near clip that lies in the facade zone, or None."""
+    t0 = qa.CLOSEUP_CLIP
+    ts = sorted((y - eye[1]) / d[1] for y in FACADE_Y) if d[1] else (-math.inf, math.inf)
+    a, b = max(t0, ts[0]), ts[1]
+    if b <= a:
+        return None
+    return tuple(eye[i] + a * d[i] for i in range(3)), tuple(eye[i] + b * d[i] for i in range(3))
+
+
+def through_planes(eye, target, eta, ys):
+    """Direction from the eye that reaches `target` when the optical planes ys (those beyond the
+    near clip) bend the ray like a refractive shader at a front face (eta = 1 / n, entering):
+    a model of the image shift a non-thin glass would add; eta 1 is the thin record for 07.
+    Newton's method on the slopes of the first segment."""
+    def miss(a, b):
+        o, d = eye, qa.unit((a, 1.0, b))
+        for y in ys:
+            t = (y - o[1]) / d[1]
+            o = (o[0] + t * d[0], y, o[2] + t * d[2])
+            d = qa.refract(d, (0.0, -1.0, 0.0), eta)
+        t = (target[1] - o[1]) / d[1]
+        return o[0] + t * d[0] - target[0], o[2] + t * d[2] - target[2]
+    a, b = ((target[i] - eye[i]) / (target[1] - eye[1]) for i in (0, 2))
+    for _ in range(40):
+        fx, fz = miss(a, b)
+        if math.hypot(fx, fz) < 1e-13:
+            break
+        h = 1e-7
+        (ax, az), (bx, bz) = miss(a + h, b), miss(a, b + h)
+        j11, j21, j12, j22 = (ax - fx) / h, (az - fz) / h, (bx - fx) / h, (bz - fz) / h
+        det = j11 * j22 - j12 * j21
+        a, b = a - (fx * j22 - fz * j12) / det, b - (j11 * fz - j21 * fx) / det
+    return qa.unit((a, 1.0, b))
 
 
 class ClosedParts(unittest.TestCase):
@@ -624,13 +823,24 @@ class CapEdge(unittest.TestCase):
                 if j in (0, len(angles) - 1):
                     steps.append(abs(shade - angles[j]))
         self.assertLess(worst, 1e-6)
-        self.assertLessEqual(max(steps), 1.5 + 1e-9)
+        self.assertLessEqual(max(steps), (angles[1] - angles[0]) / 2 + 1e-9)
         self.assertEqual(expect, sorted(expect))
         front = [n for fi, t in enumerate(cap["labels"]) if t in ("face", "rib") for n in normals[fi]]
         self.assertTrue(all(n == (0.0, -1.0, 0.0) for n in front))
+        rates = {}
+        for edge in ("satin_r2", "satin"):
+            a = BUILD.EDGE_DESIGNS[edge][2]
+            m = [(x + y) / 2 for x, y in zip(a, a[1:])]
+            v = [m[0]] + [(x + y) / 2 for x, y in zip(m, m[1:])] + [m[-1]]
+            inner = [(v[k + 1] - v[k]) / (a[k + 1] - a[k]) for k in range(len(a) - 1) if 3 <= a[k] and a[k + 1] <= 87]
+            rates[edge] = (min(inner), max(inner))
+        self.assertGreaterEqual(rates["satin"][0], 0.9)       # one turn rate within 10 % from 5 to 85 deg
+        self.assertLessEqual(rates["satin"][1], 1.0 + 1e-12)
         METRICS["cap split normals"] = ("face and rib corners (0, -1, 0); round of %d smooth strips per side, "
-                                        "shading %s deg, step to the flat neighbours %.1f deg") % (
-            len(angles) - 1, "/".join("%g" % round(x, 2) for x in expect), max(steps))
+                                        "shading %s deg, step to the flat neighbours %.1f deg; shading turn per "
+                                        "degree of arc between the support strips %.3f..%.3f (round 2: %.3f..%.3f)") % (
+            len(angles) - 1, "/".join("%g" % round(x, 2) for x in expect), max(steps),
+            *rates["satin"], *rates["satin_r2"])
 
     def test_edge_groove_gasket_at_960(self):
         rows, least = [], {}
@@ -676,7 +886,7 @@ class CapEdge(unittest.TestCase):
                 tags = []
                 for f in frames:
                     on_edge = sorted(h for h in glints[(e, f)] if h[0] == "edge")
-                    tags.append((f, ("round " if edge == "satin" else "chamfer ") + on_edge[0][1] if on_edge else "face"))
+                    tags.append((f, ("round " if edge != "chamfer" else "chamfer ") + on_edge[0][1] if on_edge else "face"))
                     for h in on_edge:
                         for g in glints.get((e, f - 1), ()):
                             if g[:2] == h[:2]:
@@ -695,10 +905,359 @@ class CapEdge(unittest.TestCase):
         self.assertGreater(counts["satin"], 150)
         self.assertGreater(counts["satin"], counts["chamfer"])
 
+    def test_highlight_without_flicker(self):
+        """Round 3, task 2. Same frames, camera, car, roughness and sampling for both edges: the car
+        highlight on the cap edge in 81-82, 144-145, 207-208 and six frames either side. The
+        reference has no short jump on either edge; at 8 samples per pixel with a fixed pattern the
+        narrow highlight of the round 2 edge (R5, strips 3/12/15 deg) flickers from frame to frame,
+        the round 3 edge (R6, even 5 deg strips) keeps it wider and steadier."""
+        result = {(edge, W): flicker(edge, W) for edge in ("satin_r2", "satin") for W in WIDTHS}
+        for W in WIDTHS:
+            old, new = result[("satin_r2", W)], result[("satin", W)]
+            for jump, *_ in (old, new):
+                self.assertLess(jump[0], 0.25)                # no short jump in the reference
+            self.assertGreater(old[1], 0.1)                   # the 8-sample flicker reproduces
+            self.assertLess(new[1], 0.8 * old[1])
+            self.assertLess(new[2], 0.8 * old[2])
+            self.assertGreater(new[3], 1.8 * old[3])
+            for name, (jump, rms, p95, low, rows) in (("round 2", old), ("round 3", new)):
+                METRICS["car highlight %d px, %s edge" % (W, name)] = (
+                    "reference: largest jump %.2f (frame %d), weakest %.3f px, at %s; 8 samples, seeds %d-%d: "
+                    "frame-to-frame change of the error rms %.2f, 95th percentile %.2f") % (
+                    jump[0], jump[1], low, ", ".join("%d %.2f" % (f, rows[f]) for f in sorted(rows)),
+                    SEEDS[0], SEEDS[-1], rms, p95)
+
+    def test_reverse_pass_mirrors_the_order(self):
+        """Backwards the highlights come in mirrored order: every frame is a function of the frame
+        alone (no history, fixed sampling pattern), and the section is mirror symmetric, so a camera
+        on the other side of a post meets the same faces in mirrored order."""
+        e, frames = next(crossing_windows())
+        forward = [highlight(PARTS, PLAN, f, e, 960) for f in frames]
+        backward = [highlight(PARTS, qa.Plan(PARTS, Z_SLICE), f, e, 960) for f in reversed(frames)]
+        self.assertEqual(backward, forward[::-1])
+        odd = [f for f in frames if f % 2]
+        self.assertEqual([highlight(PARTS, PLAN, f, e, 960) for f in reversed(odd)],
+                         [forward[frames.index(f)] for f in reversed(odd)])
+        loop, labels = BUILD._cap(SECTION)
+        self.assertEqual(sorted((round(u, 12), round(y, 12)) for u, y in loop),
+                         sorted((round(-u, 12), round(y, 12)) for u, y in loop))
+        n = len(loop)
+        self.assertTrue(all(labels[k] == labels[n - 2 - k] for k in range(n - 1)))   # edge k mirrors to n-2-k
+        checked = 0
+        for pair in CROSSINGS:
+            for f in pair:
+                x, y, _, _ = qa.contract.pose(f)
+                for post in EDGES[1:-1]:
+                    if not -0.2 < screen_x(f, post) < 1.2:
+                        continue
+                    a = first_hits(PLAN, (x, y), post)
+                    b = first_hits(PLAN, (2 * post - x, y), post)
+                    mirrored = [(2 * post - x1, 2 * post - x0, role, tag, "L" if side == "R" else "R")
+                                for x0, x1, role, tag, side in reversed(b)]
+                    self.assertEqual([r[2:] for r in a], [r[2:] for r in mirrored], (f, post))
+                    self.assertLess(max(abs(p - q) for r, m in zip(a, mirrored) for p, q in zip(r[:2], m[:2])), 1e-9)
+                    checked += 1
+        METRICS["reverse pass"] = ("highlight %d-%d at post %+.1f recomputed backwards and at 30 fps: identical; "
+                                   "mirrored camera at %d post-frames: same faces in mirrored order") % (
+            frames[0], frames[-1], e, checked)
+
     def test_no_painted_stripe(self):
         for p in by_role(PARTS, "cap", "core"):
             self.assertEqual(p["material"], "aluminum")
         self.assertEqual({p["material"] for p in PARTS}, {"aluminum", "glass", "rubber"})
+
+
+class Closeup(unittest.TestCase):
+    """Round 3: the optional close-up 289..432 (home only) through both optical planes with
+    clip_start 0.012, the joint with the main film, and the facade in the mirror ball."""
+
+    def test_camera_source(self):
+        """core/extension.py where the base has it, the formula of the round 3 brief otherwise:
+        both give the same move and the ball positions the brief lists."""
+        x, y, z, shift = qa.contract.pose(qa.HOLD)
+        self.assertEqual(qa.closeup_camera(qa.HOLD), ((x, y, z), (0.0, 1.0, 0.0), shift, LENS))
+        eye, forward, shift, lens = qa.closeup_camera(qa.LAST)
+        self.assertLess(math.dist(eye, qa.CONT["closeup"]["end_xyz"]), 1e-12)
+        self.assertAlmostEqual(lens, qa.CONT["closeup"]["end_lens_mm"], delta=1e-12)
+        self.assertAlmostEqual(shift, 0.0, delta=1e-12)
+        listed = {279: (0.57699, 0.53509), 288: (0.56547, 0.53354), 352: (0.52440, 0.51641), 432: (0.5, 0.5)}
+        for f, uv in listed.items():
+            got = qa.project(f, qa.HERO, ASPECT)[:2] if f < qa.HOLD else qa.closeup_project(f, qa.HERO)[:2]
+            self.assertLess(max(abs(a - b) for a, b in zip(got, uv)), 6e-6, f)
+        worst, rays = 0.0, 0
+        if qa.EXTENSION is not None:
+            for k in range(8 * (qa.LAST - qa.HOLD) + 1):
+                f = qa.HOLD + k / 8
+                a, b = qa.brief_camera(f), qa.EXTENSION.camera_at(f)
+                worst = max(worst, math.dist(a[0], b[0]), math.dist(a[1], b[1]), abs(a[2] - b[2]), abs(a[3] - b[3]) / 1000)
+            for f in (352, 384, 432):
+                for u, v in itertools.product((0.44, 0.47, 0.5, 0.53, 0.56), repeat=2):
+                    a, b = qa.mirror_ray(f, u, v), qa.EXTENSION.reflection_ray(f, u, v)
+                    self.assertEqual(a is None, b is None)
+                    if a:
+                        worst = max(worst, math.dist(a[0], b[0]), math.dist(a[1], b[1]))
+                        rays += 1
+            self.assertLess(worst, 1e-9)
+        METRICS["close-up camera"] = ("core/extension.py, the brief's formula agrees to %.1e at 1/8 frame steps "
+                                      "and %d mirror rays" % (worst, rays) if qa.EXTENSION else
+                                      "formula of the round 3 brief (this base has no core/extension.py)") + \
+            "; ball at " + ", ".join("%d (%.5f, %.5f)" % ((f,) + uv) for f, uv in listed.items())
+
+    def test_eight_optical_faces(self):
+        """Main part: 8 optical faces, two per bay, each in view in some frame of 1..288; the
+        close-up looks through bay 3 only, and never through a third face."""
+        self.assertEqual(sum(len(p["faces"]) for p in PLANES), 8)
+        self.assertEqual(Counter(p["object"][:7] for p in PLANES), Counter({"02_bay%d" % i: 2 for i in range(4)}))
+
+        def in_view(f, plane, closeup):
+            uv = [qa.closeup_project(f, v) if closeup else qa.project(f, v, ASPECT) for v in plane["verts"]]
+            if min(d for _, _, d in uv) <= (qa.CLOSEUP_CLIP if closeup else 0.04):
+                return False
+            return min(u for u, _, _ in uv) < 1 and max(u for u, _, _ in uv) > 0 and \
+                min(v for _, v, _ in uv) < 1 and max(v for _, v, _ in uv) > 0
+        main = {p["name"]: [f for f in FRAMES if in_view(f, p, False)] for p in PLANES}
+        self.assertTrue(all(main.values()))
+        close = {p["name"] for p in PLANES for f in range(qa.HOLD, 343) if in_view(f, p, True)}
+        self.assertEqual(close, {"02_bay3_glass_out", "02_bay3_glass_in"})
+        METRICS["optical faces in view"] = "main part: %s; close-up 288-342: %s" % (
+            ", ".join("%s %d-%d" % (k[3:], v[0], v[-1]) for k, v in main.items()), ", ".join(sorted(close)))
+
+    def test_crossing_336_349(self):
+        """Task 1. Signed distance from the eye to y = -0.012 and +0.012, the depth at which every test
+        ray meets each plane against clip_start 0.012, the plane count per ray, the nearest solid,
+        and the fractional moments at which the near clip takes each plane."""
+        clip, (y_out, y_in) = qa.CLOSEUP_CLIP, SECTION["glass_y"]
+        rows, sequence, margin, gaps = [], [], (math.inf,), (math.inf,)
+        for f in CROSS:
+            eye, rays = closeup_rays(f)
+            states = {name: plane_states(eye, d) for name, d in rays.items()}
+            counts = {name: sum(st == "seen" for _, _, st, _ in v) for name, v in states.items()}
+            self.assertEqual(len(set(counts.values())), 1, (f, counts))    # no plane partly clipped
+            for v in states.values():
+                seen = [q for _, _, st, q in v if st == "seen"]
+                self.assertTrue(all(seen))
+                if len(seen) == 2:
+                    self.assertEqual(seen[0].replace("_out", "_in"), seen[1])
+                for _, t, _, _ in v:
+                    if t > 0:
+                        margin = min(margin, (abs(t - clip), f))
+            near = {}
+            for name in ("centre", "top left", "top right", "bottom left", "bottom right", "ball"):
+                seg = zone_segment(eye, rays[name])
+                for group, roles in GROUPS.items():
+                    if seg:
+                        g = solid_gap(*seg, roles)
+                        near[group] = min(near.get(group, math.inf), g[0])
+                        gaps = min(gaps, (g[0], f, g[1], name))
+            depth = {y: [v[k][1] for v in states.values()] for k, y in enumerate((y_out, y_in))}
+            text = []
+            for k, y in enumerate((y_out, y_in)):
+                st = {v[k][2] for v in states.values()}
+                self.assertEqual(len(st), 1)
+                text.append("%+.1f mm, %s" % ((y - eye[1]) * 1000, st.pop() if min(depth[y]) <= 0 else
+                            "depth %.1f..%.1f %s" % (min(depth[y]) * 1000, max(depth[y]) * 1000,
+                                                     next(v[k][2] for v in states.values()))))
+            sequence.append(counts["centre"])
+            rows.append("%d: eye y %+.1f mm, to -0.012 %s, to +0.012 %s, %d planes on all %d rays%s" % (
+                f, eye[1] * 1000, text[0], text[1], counts["centre"], len(rays),
+                ", gap " + " / ".join("%s %.3f m" % (k, v) for k, v in near.items()) if near else
+                ", the rays leave the facade zone"))
+        self.assertEqual(sequence, [2] * 6 + [1] + [0] * 7)
+        self.assertLess(qa.closeup_camera(342)[0][1], y_out)          # the brief: the eye crosses both
+        self.assertGreater(qa.closeup_camera(343)[0][1], y_in)        # planes between 342 and 343
+        self.assertGreaterEqual(margin[0], 0.002)
+        self.assertGreater(gaps[0], 0.5)
+
+        def corner_depth(f, y, pick):
+            eye = qa.closeup_camera(f)[0]
+            return pick((y - eye[1]) / qa.closeup_ray(f, u, v)[1][1] for u, v in itertools.product((0, 1), repeat=2))
+
+        def root(g, lo, hi):
+            for _ in range(60):
+                mid = (lo + hi) / 2
+                lo, hi = (mid, hi) if g(mid) > 0 else (lo, mid)
+            return (lo + hi) / 2
+        moments = []
+        for y in (y_out, y_in):
+            passed = root(lambda f: y - qa.closeup_camera(f)[0][1], CROSS[0], CROSS[-1])
+            first = root(lambda f: corner_depth(f, y, min) - clip, CROSS[0], passed)
+            whole = root(lambda f: corner_depth(f, y, max) - clip, CROSS[0], passed)
+            self.assertLess(first, whole)
+            self.assertEqual(math.floor(first), math.floor(whole))       # the band holds no rendered frame
+            self.assertNotEqual(first, math.floor(first))
+            moments.append("%+.3f: first pixel clipped at %.4f, whole plane at %.4f (%.2f ms), eye passes at %.4f" % (
+                y, first, whole, (whole - first) / SPEC["fps"] * 1000, passed))
+        METRICS["crossing 336-349, clip_start %.3f" % clip] = "; ".join(rows)
+        METRICS["near clip moments (frames, 60 fps)"] = "; ".join(moments) + (
+            "; smallest |depth - clip_start| on a rendered frame %.1f mm (frame %d); 30 fps preview 341 -> 343: "
+            "2 -> 0 planes" % (margin[0] * 1000, margin[1]))
+        METRICS["crossing gap to solids"] = ("min %.3f m, frame %d, %s on the %s ray; no ray of 336-349 meets a "
+                                             "profile end, gasket, seal or frame" % gaps)
+
+    def test_no_profile_in_the_closeup(self):
+        """Nearest part of 02 to the close-up frame, 288..432 forwards and backwards, at 960 and 1920."""
+        def gaps(f):
+            """Exact gap in image widths; the projected bounding box of a part orders the parts and
+            skips those that cannot come closer than the best so far."""
+            eye, forward = qa.closeup_camera(f)[:2]
+            order = []
+            for S in CLOSED:
+                box = list(itertools.product(*zip(S.lo, S.hi)))
+                depths = [qa.dot(forward, qa.sub(v, eye)) for v in box]
+                if max(depths) < qa.CLOSEUP_CLIP:
+                    continue
+                bound = 0.0
+                if min(depths) > qa.CLOSEUP_CLIP:
+                    uv = [qa.closeup_project(f, v) for v in box]
+                    us, vs = [a for a, _, _ in uv], [b / ASPECT for _, b, _ in uv]
+                    bound = math.hypot(max(0.0, min(us) - 1, -max(us)), max(0.0, min(vs) - 1 / ASPECT, -max(vs)))
+                order.append((bound, S.name, S))
+            best = (math.inf, None)
+            for bound, name, S in sorted(order, key=lambda o: o[:2]):
+                if bound >= best[0]:
+                    break
+                best = min(best, (qa.frame_gap(f, S, 1.0), name))
+            return best
+        forward = [gaps(f) for f in CLOSE]
+        backward = [gaps(f) for f in reversed(CLOSE)]
+        self.assertEqual(backward, forward[::-1])
+        worst = min((g, f, name) for f, (g, name) in zip(CLOSE, forward))
+        self.assertGreater(worst[0] * 960, 1.0)        # beyond the 0.75 px reach of the 1.5 px pixel filter
+        clear = next(f for f, (g, _) in zip(CLOSE, forward) if g == math.inf)
+        self.assertTrue(all(g == math.inf for g, _ in forward[clear - qa.HOLD:]))
+        METRICS["02 parts outside the close-up frame"] = (
+            "worst frame %d: %s %.1f px at 960, %.1f px at 1920; %s; from %d every part is behind the near clip") % (
+            worst[1], worst[2], worst[0] * 960, worst[0] * 1920,
+            ", ".join("%d %.0f/%.0f" % (f, forward[f - qa.HOLD][0] * 960, forward[f - qa.HOLD][0] * 1920)
+                      for f in (289, 300, 320, 336) if forward[f - qa.HOLD][0] < math.inf), clear)
+
+    def test_joint_both_ways(self):
+        """288 | 289 and 342 | 343 walked forwards and backwards at 60 fps, 30 fps and 1/8 frame steps:
+        the close-up starts on the main film's camera and the plane count only steps 2 -> 1 -> 0."""
+        x, y, z, shift = qa.contract.pose(qa.HOLD)
+        corners = [v for p in PLANES if p["object"].startswith("02_bay3_") for v in p["verts"]]
+        for v in corners + [qa.HERO]:
+            a, b = qa.project(qa.HOLD, v, ASPECT), qa.closeup_project(qa.HOLD, v)
+            self.assertLess(max(abs(a[0] - b[0]), abs(a[1] - b[1])), 1e-12)
+        move = max(math.hypot((qa.closeup_project(qa.HOLD + 1, v)[0] - qa.closeup_project(qa.HOLD, v)[0]) * 1920,
+                              (qa.closeup_project(qa.HOLD + 1, v)[1] - qa.closeup_project(qa.HOLD, v)[1]) * 1080)
+                   for v in corners + [qa.HERO])
+        self.assertLess(move, 0.05)
+
+        def count(f):
+            eye, rays = closeup_rays(f)
+            got = {sum(st == "seen" for _, _, st, _ in plane_states(eye, d)) for d in rays.values()}
+            self.assertEqual(len(got), 1, f)
+            return got.pop()
+        steps = [qa.HOLD + k / 8 for k in range(8 * (qa.LAST - qa.HOLD) + 1)]
+        ahead = [count(f) for f in steps]
+        back = [count(f) for f in reversed(steps)]
+        self.assertEqual(back, ahead[::-1])
+        self.assertEqual(ahead, sorted(ahead, reverse=True))
+        self.assertEqual((ahead[0], ahead[-1]), (2, 0))
+        odd = [count(f) for f in CLOSE if f % 2]
+        self.assertEqual(odd, sorted(odd, reverse=True))
+        changes = [steps[k] for k in range(1, len(steps)) if ahead[k] != ahead[k - 1]]
+        METRICS["joint 288 | 289 and the crossing, both ways"] = (
+            "close-up at 288 = main film camera (image identical to 1e-12); 288 -> 289 moves the glass corners and "
+            "the ball %.4f px at 1920; plane count %s at 1/8 frame steps, changes at %s, reversed exactly backwards; "
+            "30 fps: %s" % (move, "2 -> 1 -> 0", ", ".join("%g" % c for c in changes),
+                            " ".join("%d:%d" % (f, c) for f, c in zip([f for f in CLOSE if f % 2], odd) if 337 <= f <= 345)))
+
+    def test_ball_reflection_from_the_room(self):
+        """Task 3. Rays leaving the mirror ball at 384 and 432 that come back to the facade meet the
+        inner side of the window: the glass must pass them to the street through both planes of one
+        bay, the posts must be where they are in every other frame (one static mesh, no keys)."""
+        scene = qa.Scene(SOLIDS)
+        allowed = {"core", "cap", "gasket", "seal", "head", "head_cap", "sill", "sill_cap", "block", "flashing"}
+        x0, x1 = EDGES[0], EDGES[-1]
+        z0, z1 = SECTION["glass_bottom"], SECTION["mirror"] - SECTION["glass_bottom"]
+        summary, accent = [], None
+        for f in (384, 432):
+            cu, cv, depth = qa.closeup_project(f, qa.HERO)
+            lens = qa.closeup_camera(f)[3]
+            r_px = 960 * lens / SENSOR * qa.HERO_R / math.sqrt(depth * depth - qa.HERO_R ** 2) + 2
+            tally, cosines, ends = Counter(), [], Counter()
+            solid_px = []
+            for i in range(int(cu * 960 - r_px), int(cu * 960 + r_px) + 1, 3):
+                for j in range(int(cv * 540 - r_px), int(cv * 540 + r_px) + 1, 3):
+                    u, v = (i + 0.5) / 960, (j + 0.5) / 540
+                    ray = qa.mirror_ray(f, u, v)
+                    if ray is None:
+                        continue
+                    tally["ball"] += 1
+                    p, r = ray
+                    if r[1] >= 0:
+                        tally["room"] += 1
+                        continue
+                    t = -p[1] / r[1]
+                    x, z = p[0] + t * r[0], p[2] + t * r[2]
+                    if not (x0 <= x <= x1 and z0 <= z <= z1):
+                        tally["beyond the glazed area"] += 1
+                        continue
+                    tally["facade"] += 1
+                    end, events, out = scene.trace(p, r)
+                    names = [ev[0] for ev in events]
+                    self.assertTrue(all(ev[1] is None for ev in events))
+                    self.assertLessEqual(len(names), 2)
+                    if end == "miss":
+                        self.assertEqual(len(names), 2, (f, u, v))
+                        self.assertTrue(names[0].endswith("_glass_in") and names[1] == names[0][:-2] + "out")
+                        self.assertEqual(out, r)
+                        ends["street"] += 1
+                    else:
+                        self.assertIn(end, allowed)
+                        ends[end] += 1
+                        solid_px.append((i + 0.5, j + 0.5))
+                    cosines += [ev[2] for ev in events]
+            share = {n: sum(1 for c in cosines if math.sqrt(1 - c * c) > 1 / n) / len(cosines) for n in (1.5, 1.52)}
+            double = {n: sum(1 for c in cosines if math.sqrt(1 - c * c) > 1 / n ** 2) / len(cosines) for n in (1.5, 1.52)}
+            self.assertGreater(ends["street"], 0.6 * tally["facade"])
+            if f == 432:
+                ax, ay = 0.47 * 960, 0.47 * 540
+                accent = min(math.hypot(a - ax, b - ay) for a, b in solid_px)
+                self.assertGreater(accent, 12.0)
+            summary.append(("%d: %d ball samples (every 3rd px at 960): room %.0f %%, outside the glazed area %.0f %%, "
+                            "facade %.0f %% = street through 2 planes %.0f %% + %s; incidence on the planes up to "
+                            "%.1f deg; a refractive pane would turn back %.0f %% (n 1.5) / %.0f %% (n 1.52) at the "
+                            "first back face and %.0f / %.0f %% by the second") % (
+                f, tally["ball"], 100 * tally["room"] / tally["ball"],
+                100 * tally["beyond the glazed area"] / tally["ball"], 100 * tally["facade"] / tally["ball"],
+                100 * ends["street"] / tally["facade"],
+                " ".join("%s %.1f %%" % (k, 100 * n / tally["facade"]) for k, n in ends.most_common() if k != "street"),
+                math.degrees(math.acos(min(cosines))), 100 * share[1.5], 100 * share[1.52],
+                100 * double[1.5], 100 * double[1.52]))
+        METRICS["facade in the ball"] = "; ".join(summary) + (
+            "; 432: nearest 02 part in the reflection %.0f px from (0.47, 0.47) at 960" % accent)
+
+    def test_refraction_record_for_07(self):
+        """The image shift a refractive, not thin, shader on the optical planes would add to the ball
+        while the camera passes them; geometry alone moves the ball smoothly."""
+        rows, path = {}, []
+        for f in (279, 288) + tuple(CROSS):
+            if f <= qa.HOLD:
+                x, y, z, shift = qa.contract.pose(f)
+                eye, forward, right, up, lens, clip = (x, y, z), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), LENS, 0.04
+            else:
+                (eye, forward, right, up, shift, lens), clip = qa.closeup_basis(f), qa.CLOSEUP_CLIP
+            ys = [y for y in SECTION["glass_y"] if (y - eye[1]) / forward[1] >= clip]
+            pos = {}
+            for name, eta in (("thin", 1.0), ("refractive", 1 / 1.5)):
+                d = through_planes(eye, qa.HERO, eta, ys)
+                k = lens / (SENSOR * qa.dot(forward, d))
+                pos[name] = ((0.5 - shift + qa.dot(right, d) * k) * 1920, (0.5 - qa.dot(up, d) * k * ASPECT) * 1080)
+            rows[f] = (math.dist(pos["thin"], pos["refractive"]), len(ys))
+            expected = qa.project(f, qa.HERO, ASPECT) if f <= qa.HOLD else qa.closeup_project(f, qa.HERO)
+            self.assertLess(math.dist(pos["thin"], (expected[0] * 1920, expected[1] * 1080)), 1e-6)
+            if f in CROSS:
+                path.append(pos["thin"])
+        bend = max(math.dist((2 * b[0] - a[0], 2 * b[1] - a[1]), c) for a, b, c in zip(path, path[1:], path[2:]))
+        self.assertLess(bend, 0.5)
+        self.assertEqual([rows[f][1] for f in (341, 342, 343)], [2, 1, 0])
+        self.assertGreater(rows[342][0] - rows[343][0], 20.0)
+        METRICS["record for 07, ball image shift by a refractive pane (px at 1920, planes)"] = (
+            "%s; thin record 0 px, ball path second difference in 336-349 <= %.2f px" % (
+                ", ".join("%d %.1f (%d)" % ((f,) + rows[f]) for f in (279, 288, 336, 340, 341, 342, 343)), bend))
 
 
 class Interfaces(unittest.TestCase):
@@ -846,6 +1405,11 @@ class Build(unittest.TestCase):
         self.assertEqual(imports, {"math"})
         self.assertFalse(attrs & {"ops", "context", "render", "world", "frame_set", "scene", "view_layer",
                                   "collections", "unlink", "remove", "view_settings"})
+        # Round 3: the facade is one static mesh in every frame and state: no keys, drivers, frame
+        # handlers or per-frame visibility, so nothing can hide it or move a sash by frame number.
+        self.assertFalse(attrs & {"keyframe_insert", "driver_add", "animation_data", "animation_data_create",
+                                  "hide_render", "hide_viewport", "visible_camera", "visible_glossy",
+                                  "visible_transmission", "frame_current", "handlers", "frame_change_pre"})
         self.assertFalse(names & {"open", "exec", "eval", "__import__", "random"})
         self.assertFalse(keys & {"scene", "exposure"})
         self.assertIn('ctx["collection"].objects.link', src)
