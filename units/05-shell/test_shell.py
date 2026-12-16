@@ -2,7 +2,8 @@
 
 Run from the repository root: python units/05-shell/test_shell.py
 A strict stand-in for bpy accepts only the data API used by build.py and fails
-on any access to the scene, operators or context.
+on any access to the scene, operators or context. The corner probes reuse the
+ray caster of measure.py, so the calculation script is exercised as well.
 """
 import sys
 
@@ -20,13 +21,22 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "core"))
 from contract import SPEC, pose  # noqa: E402
 
-_loader = importlib.util.spec_from_file_location("unit05_build", HERE / "build.py")
-B = importlib.util.module_from_spec(_loader)
-_loader.loader.exec_module(B)
+
+def _load(name, path):
+    loader = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(loader)
+    loader.loader.exec_module(module)
+    return module
+
+
+B = _load("unit05_build", HERE / "build.py")
+M = _load("unit05_measure", HERE / "measure.py")
 L = B.layout(SPEC)
 (X0, X1), (Y0, Y1), (Z0, Z1) = L["room"]["x"], L["room"]["y"], L["room"]["z"]
 CEIL, NICHE_Y = L["ceiling"], L["niche"]["y"][0]
 EPS = 1e-6
+MAIN_CONTINUITY = {"soffit_z": 2.8, "cove_start_y": 5.2, "cove_yz": [5.4, 2.94],
+                   "stone_x": [-6.0, -0.72], "glass_y": [-0.012, 0.012]}
 
 
 class Strict:
@@ -117,7 +127,7 @@ def run_build(stage):
     collection = SimpleNamespace(name="05-shell", objects=SimpleNamespace(link=linked.append))
     materials = {k: SimpleNamespace(name=k) for k in SPEC["materials"]}
     ctx = dict(bpy=bpy, scene=Strict("scene"), stage=stage, spec=SPEC, materials=materials,
-               collection=collection, lots=SPEC["example_lots"], root=ROOT)
+               collection=collection, lots=SPEC["example_lots"], root=ROOT, exposure=-1.05)
     B.build(ctx)
     return bpy, linked
 
@@ -155,6 +165,19 @@ def inside_clean(p):
     return main or niche
 
 
+def in_box(p, lo, hi, eps=EPS):
+    return all(lo[k] + eps < p[k] < hi[k] - eps for k in range(3))
+
+
+def probe_points(faces):
+    """Vertices, centroids and edge midpoints of polygons."""
+    for pts, _, _, c in faces:
+        yield from pts
+        yield c
+        for p, q in zip(pts, pts[1:] + pts[:1]):
+            yield tuple((a + b) / 2 for a, b in zip(p, q))
+
+
 def plane_area(faces, axis, value, sign, lo, hi):
     """Area of faces on a plane, facing sign along axis, clipped to the box lo..hi.
 
@@ -179,12 +202,37 @@ def plane_area(faces, axis, value, sign, lo, hi):
     return total
 
 
+def neighbours():
+    """Boxes of unit 06 from spec.continuity (main values when the spec has none)."""
+    isl, sofa, table, tree = (M.cont(k) for k in ("island", "sofa", "table", "tree"))
+    (cx, cy), (sx, sy) = table["center_xy"], table["size_xy"]
+    c, r = tree["center"], tree["radius"]
+    return {
+        "island": ((isl["x"][0], isl["y"][0], 0.0), (isl["x"][1], isl["y"][1], isl["top_z"])),
+        "console": M.CONSOLE,
+        "sofa": ((sofa["x"][0], sofa["y"][0], 0.0), (sofa["x"][1], sofa["y"][1], sofa["back_z"])),
+        "table": ((cx - sx / 2, cy - sy / 2, 0.0), (cx + sx / 2, cy + sy / 2, table["top_z"])),
+        "tree": ((c[0] - r, c[1] - r, 0.0), (c[0] + r, c[1] + r, tree["height"])),
+    }
+
+
+def allowances():
+    """Parts that stand in the room by design: site traces in shell, ribs in finish."""
+    site, rel, (zc0, zc1) = L["site"], L["relief"], L["cladding"]["z"]
+    (_, sy0), (sx1, sy1) = site["stack"]
+    return {
+        "05_stack": ((X0, sy0 - 0.05, Z0), (sx1 + 0.05, sy1 + 0.05, 0.10)),
+        "05_sample": ((X0, site["sample_y"][0], Z0), (X0 + 0.15, site["sample_y"][1], site["sample"][0])),
+        "05_relief": ((rel["ribs"][0][0], rel["face_y"], zc0), (rel["ribs"][-1][1], Y1, zc1)),
+    }
+
+
 GEOM = {stage: all_faces(stage) for stage in B.STATES}
 COMMON = ("05_slab_floor", "05_slab_ceiling", "05_walls", "05_soffit")
-EXPECTED = {
-    "shell": {"concrete"}, "drawing": {"concrete"},
-    "finish": {"concrete", "parquet", "oak", "stone", "aluminum"},
-    "home": {"concrete", "parquet", "oak", "stone", "aluminum"},
+EXPECTED = {   # no aluminium: the shadow gaps end in a concrete light trap
+    "shell": {"concrete", "oak", "stone"}, "drawing": {"concrete", "oak", "stone"},
+    "finish": {"concrete", "parquet", "oak", "stone"},
+    "home": {"concrete", "parquet", "oak", "stone"},
 }
 
 
@@ -227,34 +275,60 @@ class ContractTests(unittest.TestCase):
                      "open(", "frame_current", "import random", "time.", "scene"):
             self.assertNotIn(word, src, word)
 
+    def test_spec_without_continuity_builds_the_same_room(self):
+        old = {k: v for k, v in SPEC.items() if k != "continuity"}
+        new = dict(old, continuity=dict(MAIN_CONTINUITY, island=M.CONT["island"]))
+        for stage in B.STATES:
+            self.assertEqual([digest(b) for _, _, b in B.geometry(old, stage)],
+                             [digest(b) for _, _, b in B.geometry(new, stage)], stage)
+
+    def test_layout_follows_continuity(self):
+        moved = dict(SPEC, continuity={"soffit_z": 2.75, "cove_start_y": 5.15, "cove_yz": [5.35, 2.9],
+                                       "stone_x": [-6.0, -0.8], "glass_y": [-0.010, 0.014]})
+        m = B.layout(moved)
+        self.assertEqual(m["ceiling"], 2.75)
+        self.assertEqual(m["niche"]["y"], (5.15, Y1))
+        self.assertEqual(m["light_line"], {"y": 5.35, "z": 2.9})
+        self.assertEqual((m["cladding"]["split_x"], m["relief"]["x"][0]), (-0.8, -0.8))
+        self.assertAlmostEqual(sum(m["head_pocket"]["y"]) / 2, 0.002)
+        for stage in B.STATES:
+            self.assertTrue(B.geometry(moved, stage))
+
 
 class RoomTests(unittest.TestCase):
     def test_nothing_enters_the_clear_room(self):
+        allowed = allowances()
         for stage, objects in GEOM.items():
             for name, (_, b, faces) in objects.items():
-                bad = [p for p in b.verts if inside_clean(p)]
-                bad += [c for _, _, _, c in faces if inside_clean(c)]
-                for pts, _, _, _ in faces:
-                    bad += [tuple((a + c) / 2 for a, c in zip(p, q))
-                            for p, q in zip(pts, pts[1:] + pts[:1])
-                            if inside_clean(tuple((a + c) / 2 for a, c in zip(p, q)))]
+                box = allowed.get(name)
+                bad = [p for p in probe_points(faces)
+                       if inside_clean(p) and not (box and in_box(p, *box, eps=-EPS))]
                 self.assertEqual(bad[:3], [], f"{stage} {name}")
 
     def test_same_room_bounds_in_all_states(self):
-        planes = {
-            "floor z=0": (2, Z0, 1, (X0, Y0, Z0), (X1, Y1, Z0), (X1 - X0) * (Y1 - Y0)),
-            "soffit z=2.80": (2, CEIL, -1, (X0, Y0, CEIL), (X1, NICHE_Y, CEIL), (X1 - X0) * (NICHE_Y - Y0)),
-            "niche top z=3.10": (2, Z1, -1, (X0, NICHE_Y, Z1), (X1, Y1, Z1), (X1 - X0) * (Y1 - NICHE_Y)),
-            "niche lip y=5.20": (1, NICHE_Y, 1, (X0, NICHE_Y, CEIL), (X1, NICHE_Y, Z1), (X1 - X0) * (Z1 - CEIL)),
-            "back y=5.60": (1, Y1, -1, (X0, Y1, Z0), (X1, Y1, Z1), (X1 - X0) * (Z1 - Z0)),
-            "left x=-6": (0, X0, 1, (X0, Y0, Z0), (X0, Y1, CEIL), (Y1 - Y0) * (CEIL - Z0)),
-            "right x=+6": (0, X1, -1, (X1, Y0, Z0), (X1, Y1, CEIL), (Y1 - Y0) * (CEIL - Z0)),
-        }
+        rel = L["relief"]
+        (zc0, zc1), (r0, r1) = L["cladding"]["z"], (rel["x"][0], rel["block"][0])
         report = {}
         for stage, objects in GEOM.items():
             faces = [f for _, _, fs in objects.values() for f in fs]
-            for label, (axis, value, sign, lo, hi, nominal) in planes.items():
-                cover = plane_area(faces, axis, value, sign, lo, hi) / nominal
+            back = [((X0, Y1, Z0), (X1, Y1, Z1))]
+            planes = {
+                "floor z=0": (2, Z0, 1, [((X0, Y0, Z0), (X1, Y1, Z0))]),
+                "soffit z=2.80": (2, CEIL, -1, [((X0, Y0, CEIL), (X1, NICHE_Y, CEIL))]),
+                "niche top z=3.10": (2, Z1, -1, [((X0, NICHE_Y, Z1), (X1, Y1, Z1))]),
+                "niche lip y=5.20": (1, NICHE_Y, 1, [((X0, NICHE_Y, CEIL), (X1, NICHE_Y, Z1))]),
+                "left x=-6": (0, X0, 1, [((X0, Y0, Z0), (X0, Y1, CEIL))]),
+                "right x=+6": (0, X1, -1, [((X1, Y0, Z0), (X1, Y1, CEIL))]),
+            }
+            if stage in B.RAW:
+                planes["back y=5.60"] = (1, Y1, -1, back)
+            else:   # the relief stands on its own backing, recessed behind the wall plane
+                planes["back y=5.60"] = (1, Y1, -1, [((X0, Y1, Z0), (r0, Y1, Z1)), ((r1, Y1, Z0), (X1, Y1, Z1))])
+                by = rel["backing_y"]
+                planes["relief backing"] = (1, by, -1, [((r0, by, zc0), (r1, by, zc1))])
+            for label, (axis, value, sign, boxes) in planes.items():
+                nominal = sum(math.prod(hi[k] - lo[k] for k in range(3) if k != axis) for lo, hi in boxes)
+                cover = sum(plane_area(faces, axis, value, sign, lo, hi) for lo, hi in boxes) / nominal
                 report[(stage, label)] = cover
                 self.assertGreater(cover, 0.95, f"{stage} {label} {cover:.3f}")
                 self.assertLessEqual(cover, 1 + 1e-6, f"{stage} {label} duplicated faces")
@@ -284,18 +358,57 @@ class RoomTests(unittest.TestCase):
                         self.assertLess(n[0] * c[0], 0, f"{stage} {name} side normal")
                     if abs(c[2] - CEIL) < EPS and X0 < c[0] < X1 and Y0 < c[1] < NICHE_Y and abs(n[2]) > 0.999:
                         self.assertLess(n[2], 0, f"{stage} {name} soffit normal")
-                # closed parts (boxes, cladding with backs) must enclose positive volume
                 undirected = {}
                 for ids, part in zip(b.faces, b.element):
                     for e in zip(ids, ids[1:] + ids[:1]):
-                        undirected[(part,) + tuple(sorted(e))] = undirected.get((part,) + tuple(sorted(e)), 0) + 1
+                        key = (part,) + tuple(sorted(e))
+                        undirected[key] = undirected.get(key, 0) + 1
+                self.assertEqual([k for k, v in undirected.items() if v > 2], [], f"{stage} {name}")
+                # closed parts (boxes, cladding with backs) enclose positive volume
                 closed = {k[0] for k in undirected} - {k[0] for k, v in undirected.items() if v != 2}
                 for part in closed:
                     self.assertGreater(sum(parts[part]), 0, f"{stage} {name} part {part}")
+                # open parts (panels, ribs) are open only where they sit on a surface
+                opening = {}
+                for k, v in undirected.items():
+                    if v == 1:
+                        opening.setdefault(k[0], []).extend(b.verts[i] for i in k[1:])
+                for part, pts in opening.items():
+                    self.assertTrue(any(max(p[a] for p in pts) - min(p[a] for p in pts) < 1e-6
+                                        for a in range(3)), f"{stage} {name} part {part} opening")
                 lo = [min(v[k] for v in b.verts) for k in range(3)]
                 hi = [max(v[k] for v in b.verts) for k in range(3)]
                 self.assertTrue(-7 < lo[0] and hi[0] < 7 and -1 < lo[1] and hi[1] < 7
                                 and -1 < lo[2] and hi[2] < 4, f"{name} not in metres: {lo} {hi}")
+
+    def test_floor_is_continuous(self):
+        isl, step = M.cont("island"), 0.1
+        report = {}
+        for stage, name in (("shell", "05_floor_concrete"), ("finish", "05_floor_parquet")):
+            cells = {}
+            for pts, n, _, c in GEOM[stage][name][2]:
+                if abs(c[2] - Z0) < EPS and n[2] > 0.999:
+                    r = (min(p[0] for p in pts), max(p[0] for p in pts), min(p[1] for p in pts),
+                         max(p[1] for p in pts))
+                    for i in range(int(r[0] // 0.5), int(r[1] // 0.5) + 1):
+                        for j in range(int(r[2] // 0.5), int(r[3] // 0.5) + 1):
+                            cells.setdefault((i, j), []).append(r)
+            top = total = under = under_top = 0
+            for i in range(int((X1 - X0) / step)):
+                for j in range(int((Y1 - Y0) / step)):
+                    x, y = X0 + (i + 0.37) * step, Y0 + (j + 0.61) * step
+                    near = cells.get((int(x // 0.5), int(y // 0.5)), [])
+                    hit = any(a <= x <= b and c <= y <= d for a, b, c, d in near)
+                    # a point off the flat top lies in a joint no wider than 2 x 6 mm
+                    self.assertTrue(hit or any(a - 0.006 <= x <= b + 0.006 and c - 0.006 <= y <= d + 0.006
+                                               for a, b, c, d in near), (stage, x, y))
+                    total, top = total + 1, top + hit
+                    if isl["x"][0] < x < isl["x"][1] and isl["y"][0] < y < isl["y"][1]:
+                        under, under_top = under + 1, under_top + hit
+            self.assertGreater(top / total, 0.98, stage)
+            self.assertGreater(under_top / under, 0.98, stage)
+            report[stage] = (top / total, under_top, under)
+        self.__class__.floor = report
 
 
 class NicheTests(unittest.TestCase):
@@ -313,8 +426,8 @@ class NicheTests(unittest.TestCase):
     def test_light_line_hidden_from_every_camera_pose(self):
         roof = GEOM["shell"]["05_slab_ceiling"][2]
         lowered = [f for f in roof if abs(f[3][2] - (CEIL + B.SKIN)) < EPS and f[1][2] < -0.999]
-        self.assertEqual(len(lowered), 1)
-        ys = [p[1] for p in lowered[0][0]]
+        self.assertEqual(len(lowered), 4)    # split around the glazing pocket of the head
+        ys = [p[1] for f in lowered for p in f[0]]
         lip = max(ys)
         self.assertAlmostEqual(lip, NICHE_Y)
         ly, lz = L["light_line"]["y"], L["light_line"]["z"]
@@ -325,7 +438,7 @@ class NicheTests(unittest.TestCase):
                 lx = X0 + 0.1 + k * 0.1
                 s = (CEIL - cz) / (lz - cz)   # the ray enters the soffit face before the lip
                 y, x = cy + s * (ly - cy), cx + s * (lx - cx)
-                self.assertTrue(min(ys) < y < lip - 0.05 and X0 - B.SKIN < x < X1 + B.SKIN,
+                self.assertTrue(L["head_pocket"]["y"][1] < y < lip - 0.05 and X0 - B.SKIN < x < X1 + B.SKIN,
                                 (frame, lx, y))
                 slope = (lz - cz) / (ly - cy)
                 worst = min(worst, lz - (CEIL + slope * (ly - NICHE_Y)))
@@ -340,9 +453,8 @@ class NicheTests(unittest.TestCase):
         self.assertGreater(corner, 0.03)
         self.__class__.corner = corner
 
-
     def test_soffit_joints_stop_at_the_unjointed_nosing(self):
-        """A ray grazing along a 1 mm joint must not reach the niche."""
+        """A ray grazing along a joint must not reach the niche."""
         b = GEOM["shell"]["05_soffit"][1]
         n0, n1 = L["formwork"]["nosing_y"]
         parts = {}
@@ -357,6 +469,45 @@ class NicheTests(unittest.TestCase):
                          (X0 - B.SKIN, X1 + B.SKIN, NICHE_Y))
         self.assertTrue(all(s[3] <= n0 + EPS for s in spans if s is not nosing[0]))
 
+    def test_soffit_is_level_and_the_head_keeps_a_glazing_pocket(self):
+        hp = L["head_pocket"]
+        (j0, j1), (h0, h1), (_, pz) = hp["x"], hp["y"], hp["z"]
+        self.assertEqual((j0, j1), L["reveals"]["jambs"])
+        self.assertAlmostEqual(sum(hp["y"]) / 2, sum(MAIN_CONTINUITY["glass_y"]) / 2)
+        report = {}
+        for stage, objects in GEOM.items():
+            faces = [f for _, _, fs in objects.values() for f in fs]
+            level = plane_area(faces, 2, CEIL, -1, (X0, h1, CEIL), (X1, NICHE_Y, CEIL))
+            report[stage] = level / ((X1 - X0) * (NICHE_Y - h1))
+            self.assertGreater(report[stage], 0.985, stage)
+            beside = sum(plane_area(faces, 2, CEIL, -1, lo, hi) for lo, hi in
+                         (((X0, Y0, CEIL), (j0, h1, CEIL)), ((j1, Y0, CEIL), (X1, h1, CEIL))))
+            self.assertGreater(beside / ((X1 - j1 + j0 - X0) * (h1 - Y0)), 0.9, stage)
+            top = plane_area(faces, 2, pz, -1, (j0, h0, pz), (j1, h1, pz))
+            self.assertAlmostEqual(top / ((j1 - j0) * (h1 - h0)), 1.0, places=6)
+            for name, (_, _, fs) in objects.items():
+                bad = [p for p in probe_points(fs) if in_box(p, (j0, h0, CEIL), (j1, h1, pz))]
+                self.assertEqual(bad[:3], [], f"{stage} {name}")
+        self.__class__.level = min(report.values())
+
+    def test_right_corners_are_closed(self):
+        """Rays from points inside the gaps never leave the envelope; no lit concrete in the niche."""
+        faces = M.Faces(B.geometry(SPEC, "finish"))
+        probes = (
+            (((4.6, 4.2, -0.6), (6.7, 6.3, 3.7)),
+             [(5.95, 5.61, 0.012), (5.95, 5.66, -0.01), (6.012, 5.598, 0.9), (6.012, 5.1, 2.79),
+              (6.0245, 5.4, 2.94)]),
+            (((4.6, -0.6, -0.6), (6.7, 1.5, 3.7)), [(6.012, 0.05, 0.012), (6.010, 0.0015, 0.9)]),
+        )
+        for box, points in probes:
+            items = faces.near(*box)
+            for p in points:
+                self.assertEqual(M.probe(items, L, p, box, n=160)["escape"], 0, p)
+        behind = faces.near((4.6, 4.2, -0.6), (6.7, 6.3, 3.7))
+        self.assertEqual(M.strip_reach(behind, L, (6.0245, 5.4, 2.94)), 0.0)
+        left = faces.near((-6.7, 4.2, -0.6), (-4.6, 6.3, 3.7))
+        self.assertEqual(M.strip_reach(left, L, (-6.0245, 5.4, 2.94), x_range=(-5.9, -4.9)), 0.0)
+
 
 class LayoutTests(unittest.TestCase):
     def intervals(self, stage, name, axis, value, sign, along, lo=None, hi=None):
@@ -368,42 +519,81 @@ class LayoutTests(unittest.TestCase):
         return sorted(set(out))
 
     def test_veneer_and_stone_pitch(self):
-        cl = L["cladding"]
+        cl, rel, cb = L["cladding"], L["relief"], B.CLAD_BEVEL
         self.assertEqual(cl["split_x"], -0.72)
         self.assertEqual(cl["stone_size"], (1.32, 1.02))
         veneer = self.intervals("finish", "05_veneer", 1, Y1, -1, 0)
-        self.assertEqual(len(veneer), 12)
-        for (a, b), (c, _) in zip(veneer, veneer[1:]):
-            self.assertAlmostEqual(b - a, B.VENEER_PITCH - B.VENEER_JOINT, places=6)
-            self.assertAlmostEqual(c - b, B.VENEER_JOINT, places=6)
-        self.assertAlmostEqual(veneer[-1][1], X1 - B.VENEER_JOINT / 2, places=6)
+        self.assertEqual(len(veneer), 11)          # the deep block and ten panels
+        self.assertEqual(veneer[0], (round(rel["block"][0] + rel["chamfer"], 6),
+                                     round(rel["block"][1] - B.VENEER_JOINT / 2 - cb, 6)))
+        for (_, b), (c, _) in zip(veneer, veneer[1:]):
+            self.assertAlmostEqual(c - b, cl["veneer_visible"], places=6)
+        for a, b in veneer[1:-1]:
+            self.assertAlmostEqual(b - a, B.VENEER_PITCH - cl["veneer_visible"], places=6)
+        self.assertAlmostEqual(veneer[-1][1], X1 + B.SKIN - B.AIR - cb, places=6)
         side = self.intervals("finish", "05_veneer", 0, X1, -1, 1)
-        self.assertEqual(len(side), 10)
+        self.assertEqual(len(side), 11)            # ten panels and the niche end
         stone = self.intervals("finish", "05_stone", 1, Y1, -1, 0)
         self.assertEqual(len(stone), 4)
-        for (a, b), (c, _) in zip(stone, stone[1:]):
-            self.assertAlmostEqual(b - a, 1.32 - B.STONE_JOINT, places=6)
-            self.assertAlmostEqual(c - b, B.STONE_JOINT, places=6)
+        for (_, b), (c, _) in zip(stone, stone[1:]):
+            self.assertAlmostEqual(c - b, cl["stone_visible"], places=6)
+        for a, b in stone[1:-1]:
+            self.assertAlmostEqual(b - a, 1.32 - cl["stone_visible"], places=6)
+        self.assertAlmostEqual(stone[-1][1], cl["split_x"] - rel["round"], places=6)
         rows = self.intervals("finish", "05_stone", 1, Y1, -1, 2)
-        self.assertEqual(rows[0][0], B.SHADOW)
-        self.assertAlmostEqual(rows[-1][1], Z1 - B.SHADOW, places=6)
+        self.assertAlmostEqual(rows[0][0], B.SHADOW + cb, places=6)
+        self.assertAlmostEqual(rows[-1][1], Z1 - B.SHADOW - cb, places=6)
         gap = self.intervals("finish", "05_veneer", 0, X1, -1, 2)
-        self.assertEqual(gap, [(B.SHADOW, round(CEIL - B.SHADOW, 6))])
+        self.assertEqual(gap, [(B.SHADOW, round(CEIL - B.SHADOW, 6)), (CEIL, round(Z1 - B.SHADOW, 6))])
 
-    def test_formwork_follows_mullions(self):
-        fw = L["formwork"]
+    def test_one_construction_joint_and_mixed_ties(self):
+        fw, sc = L["formwork"], L["saw_cuts"]
         self.assertEqual(fw["back_x"], [-6, -4.8, -2.4, 0, 2.4, 4.8, 6])
+        self.assertEqual((fw["main_axis"], sc["main"]), (-2.4, -2.4))
         self.assertEqual(fw["ceiling_x"][1:-1], [round(-4.8 + 1.2 * k, 6) for k in range(9)])
-        pockets = [c for _, n, _, c in GEOM["shell"]["05_formwork"][2]
-                   if abs(c[1] - (Y1 + B.TIE_DEPTH)) < EPS and n[1] < -0.999]
-        self.assertEqual(len(pockets), 80)
-        xs = sorted({round(c[0], 6) for c in pockets})
-        zs = sorted({round(c[2], 6) for c in pockets})
-        self.assertEqual(xs, [round(-5.7 + 0.6 * k, 6) for k in range(20)])
-        self.assertEqual(zs, [0.35, 1.05, 1.75, 2.45])
-        sides = [c for _, n, _, c in GEOM["shell"]["05_formwork"][2]
-                 if abs(abs(c[0]) - (X1 + B.TIE_DEPTH)) < EPS and abs(n[0]) > 0.999]
+
+        def joints(faces, elements, axis, value, sign, keep):
+            spans = {}
+            for (pts, n, _, c), part in zip(faces, elements):
+                if abs(c[axis] - value) < EPS and n[axis] * sign > 0.999 and keep(c):
+                    lo, hi = spans.get(part, (9.0, -9.0))
+                    spans[part] = (min(lo, *(p[0] for p in pts)), max(hi, *(p[0] for p in pts)))
+            s = sorted(set((round(a, 6), round(b, 6)) for a, b in spans.values()))
+            return {round((a[1] + b[0]) / 2, 2): round(b[0] - a[1], 6) for a, b in zip(s, s[1:])
+                    if b[0] > a[1]}
+
+        ordinary, main = fw["joint"], fw["main_joint"]
+        expect = {x: (main if x == -2.4 else ordinary) for x in (-4.8, -2.4, 0.0, 2.4, 4.8)}
+        _, form, ff = GEOM["shell"]["05_formwork"]
+        self.assertEqual(joints(ff, form.element, 1, Y1, -1, lambda c: c[2] < 1.4), expect)
+        _, soffit, sf = GEOM["shell"]["05_soffit"]
+        ceiling = joints(sf, soffit.element, 2, CEIL, -1, lambda c: 1.0 < c[1] < 4.0)
+        self.assertEqual({k: v for k, v in ceiling.items() if k in expect}, expect)
+        self.assertTrue(all(v == ordinary for k, v in ceiling.items() if k != -2.4))
+        _, floor, fl = GEOM["shell"]["05_floor_concrete"]
+        cuts = joints(fl, floor.element, 2, Z0, 1, lambda c: c[1] > 3.0)
+        self.assertEqual(cuts, {x: (B.MAIN_SAW if x == -2.4 else B.SAW) for x in expect})
+
+        bottoms = [c for pts, n, _, c in ff if len(pts) == 8]   # octagonal floors of the cones
+        back = [c for c in bottoms if Y1 < c[1] <= Y1 + B.TIE_DEPTH + EPS]
+        self.assertEqual(len(back), 80)
+        self.assertEqual(sorted({round(c[0], 6) for c in back}), [round(-5.7 + 0.6 * k, 6) for k in range(20)])
+        self.assertEqual(sorted({round(c[2], 6) for c in back}), [0.395, 1.065, 1.75, 2.45])
+        sides = [c for c in bottoms if X1 < abs(c[0]) <= X1 + B.TIE_DEPTH + EPS]
         self.assertEqual(len(sides), 64)
+        depth = [round(c[1] - Y1, 6) for c in back] + [round(abs(c[0]) - X1, 6) for c in sides]
+        opened = [d for d in depth if abs(d - B.TIE_DEPTH) < EPS]
+        self.assertEqual(len(opened), fw["tie_counts"]["open"])
+        self.assertEqual(len(depth) - len(opened), fw["tie_counts"]["plugged"])
+        self.assertTrue(0.2 < len(opened) / len(depth) < 0.4)
+        self.assertTrue(all(B.PLUG_DEPTH[0] - EPS <= d <= B.PLUG_DEPTH[1] + EPS
+                            for d in depth if abs(d - B.TIE_DEPTH) > EPS))
+        # open cones do not line up: no row of the back wall is all open or all plugged
+        rows = {}
+        for c in back:
+            rows.setdefault(round(c[2], 3), []).append(abs(c[1] - Y1 - B.TIE_DEPTH) < EPS)
+        self.assertTrue(all(0 < sum(r) < len(r) for r in rows.values()), rows.keys())
+        self.__class__.ties = (len(opened), len(depth) - len(opened))
 
     def test_parquet(self):
         boards = {}
@@ -429,6 +619,10 @@ class LayoutTests(unittest.TestCase):
         stagger = min(abs(a[1] - b[1]) for r, s in zip(ordered, ordered[1:])
                       for a in r[:-1] for b in s[:-1])
         self.assertGreaterEqual(stagger, B.STAGGER - B.BOARD_GAP)
+        verts = GEOM["finish"]["05_floor_parquet"][1].verts   # stops short of the trap
+        self.assertAlmostEqual(max(v[1] for v in verts), L["base"]["parquet_end"])
+        self.assertAlmostEqual(min(v[0] for v in verts), X0 + B.PARQUET_GAP)
+        self.assertAlmostEqual(max(v[0] for v in verts), X1 - B.PARQUET_GAP)
         self.__class__.summary = (len(spans), len(rows), min(lengths), max(lengths), stagger)
 
     def test_reveals_and_opening(self):
@@ -446,6 +640,130 @@ class LayoutTests(unittest.TestCase):
                                      and Z0 + EPS < z < CEIL - EPS, (stage, name))
 
 
+class ReliefTests(unittest.TestCase):
+    def test_rib_rhythm_profile_and_deep_reveal(self):
+        rel, (zc0, zc1) = L["relief"], L["cladding"]["z"]
+        self.assertEqual(rel["x"], (-0.72, 0.03))
+        self.assertEqual([r[0] for r in rel["ribs"]], [round(-0.62 + 0.13 * k, 6) for k in range(5)])
+        self.assertTrue(all(abs(b - a - B.RIB_W) < EPS for a, b in rel["ribs"]))
+        self.assertGreaterEqual(rel["ribs"][0][0], -0.62 - EPS)
+        self.assertLessEqual(rel["ribs"][-1][1], 0.03 + EPS)
+        self.assertLessEqual(rel["depth"], 0.09 + EPS)
+        self.assertAlmostEqual(rel["backing_y"] - rel["face_y"], rel["depth"])
+        _, relief, faces = GEOM["finish"]["05_relief"]
+        c, (gw, gd) = rel["chamfer"], rel["groove"]
+        face = sorted((round(min(p[0] for p in pts), 6), round(max(p[0] for p in pts), 6))
+                      for pts, n, _, cc in faces if abs(cc[1] - rel["face_y"]) < EPS and n[1] < -0.999)
+        expect = []
+        for a, b in rel["ribs"]:
+            m = (a + b) / 2
+            expect += [(round(a + c, 6), round(m - gw / 2, 6)), (round(m + gw / 2, 6), round(b - c, 6))]
+        self.assertEqual(face, expect)
+        grooves = [cc for pts, n, _, cc in faces if abs(cc[1] - (rel["face_y"] + gd)) < EPS and n[1] < -0.999]
+        self.assertEqual(len(grooves), len(rel["ribs"]))
+        s = math.sqrt(0.5)
+        chamfers = [n for _, n, _, _ in faces if abs(abs(n[0]) - s) < 1e-6 and abs(n[1] + s) < 1e-6]
+        self.assertEqual(len(chamfers), 2 * len(rel["ribs"]))
+        sides = [cc for pts, n, _, cc in faces if abs(abs(n[0]) - 1) < 1e-9
+                 and abs(min(p[1] for p in pts) - (rel["face_y"] + c)) < EPS
+                 and abs(max(p[1] for p in pts) - rel["backing_y"]) < EPS]
+        self.assertEqual(len(sides), 2 * len(rel["ribs"]))      # sides run back to the backing
+        by = rel["backing_y"]
+        backing = plane_area(faces, 1, by, -1, (rel["x"][0], by, zc0), (rel["block"][0], by, zc1))
+        self.assertGreater(backing / ((rel["block"][0] - rel["x"][0]) * (zc1 - zc0)), 0.99)
+        stone = GEOM["finish"]["05_stone"][2]   # 84 mm return behind a rounded arris at x=-0.72
+        ret = [pts for pts, n, _, cc in stone if abs(cc[0] - rel["x"][0]) < EPS and n[0] > 0.999]
+        self.assertEqual(len(ret), 3)
+        for pts in ret:
+            ys = [p[1] for p in pts]
+            self.assertAlmostEqual(min(ys), Y1 + rel["round"])
+            self.assertAlmostEqual(max(ys), Y1 + rel["pocket_depth"] - B.AIR)
+        arcs = [n for _, n, _, cc in stone if rel["x"][0] - rel["round"] < cc[0] < rel["x"][0]
+                and 0.1 < n[0] < 0.99 and n[1] < -0.1 and abs(n[2]) < 1e-9]
+        self.assertEqual(len(arcs), 4 * 3)
+        veneer = GEOM["finish"]["05_veneer"][2]   # the deep block returns at x=0.03 behind a chamfer
+        block = [pts for pts, n, _, cc in veneer if abs(cc[0] - rel["block"][0]) < EPS and n[0] < -0.999]
+        self.assertEqual(len(block), 1)
+        self.assertAlmostEqual(max(p[1] for p in block[0]), Y1 + rel["pocket_depth"] - B.AIR)
+
+    def test_neighbour_zones_stay_clear(self):
+        for stage, objects in GEOM.items():
+            for name, (_, _, faces) in objects.items():
+                for label, (lo, hi) in neighbours().items():
+                    bad = [p for p in probe_points(faces) if in_box(p, lo, hi)]
+                    self.assertEqual(bad[:3], [], f"{stage} {name} enters the {label}")
+        for stage in ("finish", "home"):    # the wall for the relief of 06 stays a flat plane
+            parts = B.geometry(SPEC, stage)
+            self.assertEqual(M.protrusion(parts, M.RELIEF06, Y1), 0.0, stage)
+            (x0, _, z0), (x1, _, z1) = M.RELIEF06
+            faces = [f for _, _, fs in GEOM[stage].values() for f in fs]
+            flat = plane_area(faces, 1, Y1, -1, (x0, Y1, z0), (x1, Y1, z1)) / ((x1 - x0) * (z1 - z0))
+            self.assertGreater(flat, 0.95, stage)
+
+
+class BaseTests(unittest.TestCase):
+    def test_kicker_and_isolation_gap(self):
+        base = L["base"]
+        _, kicker, faces = GEOM["shell"]["05_kicker"]
+        ks, top = base["kicker_set"], Z0 + base["kicker"] - B.FORM_GAP / 2
+        fronts = [pts for pts, n, _, c in faces if abs(c[1] - (Y1 + ks)) < EPS and n[1] < -0.999]
+        self.assertEqual(len(fronts), 1)
+        zs = [p[2] for p in fronts[0]]
+        self.assertAlmostEqual(min(zs), base["trap_floor"])
+        self.assertAlmostEqual(max(zs), top)
+        for x, sign in ((X0 - ks, 1), (X1 + ks, -1)):
+            self.assertEqual(len([c for _, n, _, c in faces if abs(c[0] - x) < EPS and n[0] * sign > 0.999]), 1)
+        bays = GEOM["shell"]["05_floor_concrete"][1].verts
+        self.assertAlmostEqual(max(v[1] for v in bays), Y1 + ks - base["isolation"])
+        self.assertAlmostEqual(min(v[0] for v in bays), X0 - ks + base["isolation"])
+        self.assertAlmostEqual(max(v[0] for v in bays), X1 + ks - base["isolation"])
+        form = GEOM["shell"]["05_formwork"][1].verts
+        self.assertAlmostEqual(min(v[2] for v in form), Z0 + base["kicker"] + B.FORM_GAP / 2)
+
+    def test_trap_behind_every_shadow_gap(self):
+        base = L["base"]
+        tb, tf, top = base["trap_back"], base["trap_floor"], base["kicker_top"]
+        xl, xr = X0 - B.SKIN - B.TRAP, X1 + B.SKIN + B.TRAP
+        walls = GEOM["finish"]["05_walls"][2]
+        back = plane_area(walls, 1, tb, -1, (X0, tb, tf), (X1, tb, top))
+        self.assertAlmostEqual(back / ((X1 - X0) * (top - tf)), 1.0, places=6)
+        for x, sign in ((xl, 1), (xr, -1)):
+            side = plane_area(walls, 0, x, sign, (x, Y0, tf), (x, Y1, top))
+            self.assertAlmostEqual(side / ((Y1 - Y0) * (top - tf)), 1.0, places=6)
+        clad, (p0, p1) = B.CLAD_T + EPS, L["relief"]["pocket"]   # deep pieces fill the pocket
+        empty = [((xl, Y1 + clad, tf), (p0, tb, top)), ((p1, Y1 + clad, tf), (xr, tb, top)),
+                 ((p0, Y1, tf), (p1, tb, L["cladding"]["z"][0])),
+                 ((xl, Y0, tf), (X0 - clad, tb, top)), ((X1 + clad, Y0, tf), (xr, tb, top))]
+        for stage in ("finish", "home"):
+            for name, (_, _, faces) in GEOM[stage].items():
+                bad = [p for p in probe_points(faces) if any(in_box(p, lo, hi) for lo, hi in empty)]
+                self.assertEqual(bad[:3], [], f"{stage} {name} fills the trap")
+
+
+class SiteTests(unittest.TestCase):
+    def test_site_traces_stay_by_the_left_wall(self):
+        isl = M.cont("island")
+        for name in ("05_stack", "05_sample"):
+            verts = GEOM["shell"][name][1].verts
+            lo = [min(v[k] for v in verts) for k in range(3)]
+            hi = [max(v[k] for v in verts) for k in range(3)]
+            self.assertGreaterEqual(lo[0], X0 - 0.001, name)
+            self.assertLess(hi[0], X0 + 0.80, name)
+            self.assertGreaterEqual(lo[1], isl["y"][1] - EPS, name)       # behind the island line
+            self.assertLess(hi[1], Y1 - 0.10, name)
+            self.assertGreaterEqual(isl["x"][0] - hi[0], 1.20, name)      # the passage stays open
+        sample = GEOM["shell"]["05_sample"][1].verts
+        self.assertAlmostEqual(min(v[2] for v in sample), Z0 - 0.0005)   # stands on the floor
+        self.assertAlmostEqual(min(v[0] for v in sample), X0 - 0.0005)   # leans on the formwork
+        foot = max(v[0] for v in sample if v[2] < 0.01) - X0
+        head = max(v[2] for v in sample)
+        self.assertTrue(4 < math.degrees(math.atan2(foot, head)) < 10)
+        stack = GEOM["shell"]["05_stack"]
+        self.assertEqual(len(set(stack[1].element)), 4)                  # two bearers, two sheets
+        tops = sorted({round(c[2], 6) for _, n, _, c in stack[2] if n[2] > 0.999})
+        self.assertLess(tops[-1], 0.10)
+
+
 if __name__ == "__main__":
     result = unittest.main(exit=False, verbosity=2).result
     if result.wasSuccessful():
@@ -453,12 +771,13 @@ if __name__ == "__main__":
             parts = B.geometry(SPEC, stage)
             print(stage, sum(len(b.verts) for _, _, b in parts), "verts",
                   sum(len(b.faces) for _, _, b in parts), "faces")
-        print("light line clearance above the camera sight line: %.3f m"
-              % NicheTests.clearance)
-        print("fixture zone corners: rays meet the soffit >= %.3f m before the lip"
-              % NicheTests.corner)
-        print("parquet boards %d, rows %d, length %.3f..%.3f m, min stagger %.3f m"
-              % LayoutTests.summary)
+        print("light line clearance above the camera sight line: %.3f m" % NicheTests.clearance)
+        print("fixture zone corners: rays meet the soffit >= %.3f m before the lip" % NicheTests.corner)
+        print("soffit z=%.2f covers >= %.4f of the plan up to the niche" % (CEIL, NicheTests.level))
+        print("parquet boards %d, rows %d, length %.3f..%.3f m, min stagger %.3f m" % LayoutTests.summary)
+        print("tie cones open %d, plugged %d" % LayoutTests.ties)
+        for stage, (share, a, b) in RoomTests.floor.items():
+            print("floor %s: flat top %.4f, under the island %d/%d" % (stage, share, a, b))
         low = min(RoomTests.coverage.values())
         print("lowest room-plane coverage %.3f" % low)
     sys.exit(0 if result.wasSuccessful() else 1)

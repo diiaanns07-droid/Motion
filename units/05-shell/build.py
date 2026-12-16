@@ -1,14 +1,19 @@
 """05 · Архитектура комнаты (room shell).
 
-Concrete envelope with window reveals, a cast ceiling niche for the hidden
-back-wall light, formwork joints and tie holes (shell, drawing), and parquet,
-oak veneer and stone cladding with shadow gaps (finish, home).
+Concrete envelope with window reveals, a glazing pocket in the head and a cast
+ceiling niche for the hidden back-wall light. Shell and drawing show formwork
+with one construction joint on the mullion axis x=-2.4, plugged and open tie
+cones, the slab edge (kicker) at the foot of the walls, two stacked sheets and a
+leaning stone sample by the left wall. Finish and home show parquet, stone with
+a deep rounded reveal at x=-0.72, five oak ribs on a recessed backing, oak
+veneer and a light trap at the foot of every wall.
 
 Only bpy.data is used: no operators, files, network or clock. Every random
 value comes from a hash of spec.seed, so a surface is identical in every state
-that shows it. Dimensions are metres derived from spec.room and spec.panes.
-`layout(spec)` and `geometry(spec, stage)` are pure Python and run without
-Blender, for the tests and for units 08 and 10.
+that shows it. Dimensions are metres from spec.room, spec.panes and
+spec.continuity; an older spec without continuity falls back to the same
+values. `layout(spec)` and `geometry(spec, stage)` are pure Python and run
+without Blender, for the tests and for units 08 and 10.
 """
 import hashlib
 import math
@@ -16,11 +21,12 @@ import math
 STATES = ("shell", "drawing", "finish", "home")
 RAW = ("shell", "drawing")
 
-NICHE_DEPTH = 0.30   # niche height above the main soffit
-NICHE_WIDTH = 0.40   # niche opening, measured from the back wall
+NICHE_DEPTH = 0.30   # fallback for continuity.soffit_z: niche height above the soffit
+NICHE_WIDTH = 0.40   # fallback for continuity.cove_start_y, measured from the back wall
 SKIN = 0.025         # wall and ceiling skin in front of the structure
 FLOOR_SKIN = 0.030   # raw floor bays or parquet above the slab
-CLAD_T = 0.020       # cladding thickness, 5 mm air gap to the concrete
+AIR = 0.001          # behind cladding: no coplanar faces and no cavity that carries light
+CLAD_T = SKIN - AIR  # 24 mm cladding
 SHADOW = 0.020       # shadow gap under and above the cladding
 WALL_T = 0.375       # concrete behind the skin
 SLAB_T = 0.30
@@ -29,17 +35,31 @@ SILL = 0.10          # concrete threshold under the glazing
 OVERRUN = 0.05       # slabs pass the walls, so end faces stay outside the room
 POST_EMBED = 0.010   # mullion sits this far inside the jamb, no coplanar faces
 NOSING = 0.05        # unjointed edge of the niche, closes every soffit joint
+HEAD_POCKET = (0.065, 0.080)  # half width and height of the glazing pocket in the head
 
-FORM_BEVEL, FORM_GAP = 0.003, 0.001                # chamfer strip joint
-TIE, TIE_DEPTH, TIE_TAPER, TIE_PITCH = 0.024, 0.016, 0.003, 0.6
-SAW = 0.004                                        # saw cut in the raw floor
+KICKER, KICKER_SET, ISOLATION = 0.060, 0.006, 0.008  # slab edge at the wall foot
+TRAP = 0.060         # cut into the wall foot behind the skin: a light trap when clad
+POCKET = 0.060       # back wall recess behind the deep stone, the ribs and the block
+PARQUET_GAP = 0.004  # parquet stops short of the wall planes, over the trap
+
+FORM_BEVEL, FORM_GAP = 0.0015, 0.001     # ordinary formwork joint, 4 mm wide
+MAIN_BEVEL, MAIN_GAP = 0.010, 0.002      # the one construction joint, 22 mm wide
+MAIN_AXIS = -2.4                         # wanted axis, snapped to a mullion axis
+TIE_PITCH = 0.6
+TIE_OPEN, TIE_BOTTOM, TIE_DEPTH = 0.032, 0.020, 0.008     # open tie cone
+PLUG, PLUG_DEPTH, OPEN_SHARE = 0.027, (0.0015, 0.003), 0.30
+SAW, MAIN_SAW = 0.003, 0.008             # saw cuts in the raw floor
 BOARD, BOARD_GAP, BOARD_BEVEL = 0.18, 0.0003, 0.0015
 BOARD_MIN, BOARD_LO, BOARD_HI, STAGGER = 0.40, 1.20, 2.40, 0.30
-EXPANSION = 0.010
-VENEER_PITCH, VENEER_JOINT = 0.56, 0.005
-STONE_W, STONE_H, STONE_JOINT = 1.30, 1.00, 0.003  # targets, fitted to walls
-SPLIT_TARGET = -0.75  # stone behind the island, veneer behind the sofa
-PROFILE_T = 0.0015    # aluminium profile at the back of the floor shadow gap
+EXPANSION = 0.010    # parquet gap at the glass line
+VENEER_PITCH, VENEER_JOINT = 0.56, 0.008
+STONE_W, STONE_H, STONE_JOINT = 1.30, 1.00, 0.006  # targets, fitted to walls
+CLAD_BEVEL = 0.0015
+SPLIT_TARGET = -0.75  # fallback for continuity.stone_x: stone behind the island
+
+RIBS, RIB_W, RIB_ZONE = 5, 0.050, (0.10, 0.75)  # zone measured from the stone end
+RIB_FACE, BACKING_SET = 0.030, 0.060    # rib face before, backing behind the wall plane
+RIB_CHAMFER, GROOVE, STONE_ROUND = 0.003, (0.012, 0.008), 0.016
 
 
 def rand01(seed, *keys):
@@ -59,11 +79,15 @@ def breaks(a0, a1, pitch, origin, min_piece=0.1):
 
 
 def pieces(cuts, joint, end0=None, end1=None):
-    """Element intervals between cuts, joints centred on the interior cuts."""
-    end0 = joint / 2 if end0 is None else end0
-    end1 = joint / 2 if end1 is None else end1
+    """Element intervals between cuts, joints centred on the interior cuts.
+
+    `joint` is a width or a function of the cut position.
+    """
+    width = joint if callable(joint) else (lambda c: joint)
+    end0 = width(cuts[0]) / 2 if end0 is None else end0
+    end1 = width(cuts[-1]) / 2 if end1 is None else end1
     last = len(cuts) - 2
-    return [(a + (joint / 2 if i else end0), b - (joint / 2 if i < last else end1))
+    return [(a + (width(a) / 2 if i else end0), b - (width(b) / 2 if i < last else end1))
             for i, (a, b) in enumerate(zip(cuts, cuts[1:]))]
 
 
@@ -92,15 +116,20 @@ def layout(spec):
 
 
 def _layout(spec):
-    r = spec["room"]
+    r, c = spec["room"], spec.get("continuity", {})
     (x0, x1), (y0, y1), (z0, z1) = r["x"], r["y"], r["z"]
     edges = spec["panes"]["edges"]
     half = spec["panes"]["post_width"] / 2 - POST_EMBED
-    ceil = z1 - NICHE_DEPTH
-    niche_y = y1 - NICHE_WIDTH
+    ceil = c.get("soffit_z", z1 - NICHE_DEPTH)
+    niche_y = c.get("cove_start_y", y1 - NICHE_WIDTH)
+    ly, lz = c.get("cove_yz", (y1 - 0.20, ceil + 0.14))
+    split = c.get("stone_x", (x0, None))[1]
+    if split is None:
+        split = x1 - VENEER_PITCH * round((x1 - SPLIT_TARGET) / VENEER_PITCH)
+    glass = sum(c.get("glass_y", (y0, y0))) / 2
     module = edges[1] - edges[0]
     inner = [e for e in edges if x0 + 0.1 < e < x1 - 0.1]
-    split = round(x1 - VENEER_PITCH * round((x1 - SPLIT_TARGET) / VENEER_PITCH), 9)
+    main = min(inner, key=lambda e: abs(e - MAIN_AXIS))
     stone_w = (split - x0) / max(1, round((split - x0) / STONE_W))
     clad = (z0 + SHADOW, z1 - SHADOW)
     stone_h = (clad[1] - clad[0]) / max(1, round((clad[1] - clad[0]) / STONE_H))
@@ -109,47 +138,122 @@ def _layout(spec):
     nosing_y = niche_y - NOSING
     sheet = (nosing_y - y0) / 2
     side_pitch = (y1 - y0) / max(1, round((y1 - y0) / 1.4))
+    zk = z0 + KICKER
+    head = (glass - HEAD_POCKET[0], glass + HEAD_POCKET[0])
+    veneer_grid = breaks(split, x1, VENEER_PITCH, x1)
+    rib0, rib1 = split + RIB_ZONE[0], split + RIB_ZONE[1]
+    block = (rib1, min(v for v in veneer_grid if v > rib1 + 0.1))
+    pitch = (rib1 - rib0) / RIBS
+    back_stone = breaks(x0, split, stone_w, x0)
+    fw = {
+        "back_x": [x0] + inner + [x1],
+        "back_z": [zk, round((z0 + ceil) / 2, 9), ceil, z1],
+        "side_y": breaks(y0, y1, side_pitch, y0),
+        "side_z": [zk, round((z0 + ceil) / 2, 9), ceil],
+        "niche_end": {"y": (niche_y, y1), "z": (ceil, z1)},
+        "ceiling_x": breaks(x0 - SKIN, x1 + SKIN, module / 2, edges[0]),
+        "ceiling_y": ([head[1], y0 + sheet, nosing_y],
+                      [head[1], y0 + sheet / 2, y0 + 1.5 * sheet, nosing_y]),
+        "nosing_y": (nosing_y, niche_y),
+        "main_axis": main, "main_joint": 2 * MAIN_BEVEL + MAIN_GAP,
+        "joint": 2 * FORM_BEVEL + FORM_GAP, "tie": TIE_OPEN, "tie_pitch": TIE_PITCH,
+        "tie_open": TIE_OPEN, "tie_bottom": TIE_BOTTOM, "tie_depth": TIE_DEPTH,
+        "plug": PLUG, "plug_depth": PLUG_DEPTH,
+    }
+    plan = _form_plan(_rounded(fw), spec.get("seed", 0))
+    holes = [h for p in plan for h in p[-1]]
+    fw["tie_counts"] = {"open": sum(h[4] == TIE_DEPTH for h in holes),
+                        "plugged": sum(h[4] != TIE_DEPTH for h in holes)}
     return {
         "room": {"x": (x0, x1), "y": (y0, y1), "z": (z0, z1)},
         "ceiling": ceil,
         "niche": {"x": (x0, x1), "y": (niche_y, y1), "z": (ceil, z1)},
-        "light_line": {"y": y1 - 0.20, "z": ceil + 0.14},
-        "light_clearance": {"x": (x0 + 0.1, x1 - 0.1), "y": (y1 - 0.30, y1 - 0.10),
-                            "z": (ceil + 0.08, z1 - 0.08)},
+        "light_line": {"y": ly, "z": lz},
+        "light_clearance": {"x": (x0 + 0.1, x1 - 0.1), "y": (ly - 0.10, ly + 0.10),
+                            "z": (lz - 0.06, lz + 0.08)},
         "reveals": {"jambs": (edges[0] - half, edges[-1] + half),
                     "y": (y0 - REVEAL, y0), "head": ceil, "sill": z0},
-        "formwork": {
-            "back_x": [x0] + inner + [x1],
-            "back_z": [z0, round((z0 + ceil) / 2, 9), ceil, z1],
-            "side_y": breaks(y0, y1, side_pitch, y0),
-            "side_z": [z0, round((z0 + ceil) / 2, 9), ceil],
-            "niche_end": {"y": (niche_y, y1), "z": (ceil, z1)},
-            "ceiling_x": breaks(x0 - SKIN, x1 + SKIN, module / 2, edges[0]),
-            "ceiling_y": ([y0, y0 + sheet, nosing_y],
-                          [y0, y0 + sheet / 2, y0 + 1.5 * sheet, nosing_y]),
-            "nosing_y": (nosing_y, niche_y),
-            "joint": 2 * FORM_BEVEL + FORM_GAP, "tie": TIE, "tie_pitch": TIE_PITCH,
-        },
-        "saw_cuts": {"x": [x0 - SKIN] + inner + [x1 + SKIN],
-                     "y": [y0, round((y0 + y1) / 2, 9), y1 + SKIN], "width": SAW},
-        "parquet": {"x": breaks(x0 - SKIN + EXPANSION, x1 + SKIN - EXPANSION, BOARD,
+        "head_pocket": {"x": (edges[0] - half, edges[-1] + half), "y": head,
+                        "z": (ceil, ceil + HEAD_POCKET[1])},
+        "formwork": fw,
+        "base": {"kicker": KICKER, "kicker_top": zk, "kicker_set": KICKER_SET,
+                 "isolation": ISOLATION, "trap": (z0 - FLOOR_SKIN, zk),
+                 "trap_back": y1 + SKIN + TRAP, "trap_floor": z0 - FLOOR_SKIN,
+                 "trap_depth": SKIN + TRAP, "parquet_end": y1 - PARQUET_GAP},
+        "saw_cuts": {"x": [x0 - KICKER_SET + ISOLATION] + inner + [x1 + KICKER_SET - ISOLATION],
+                     "y": [y0, round((y0 + y1) / 2, 9), y1 + KICKER_SET - ISOLATION],
+                     "width": SAW, "main": main, "main_width": MAIN_SAW},
+        "parquet": {"x": breaks(x0 + PARQUET_GAP, x1 - PARQUET_GAP, BOARD,
                                 (x0 + x1) / 2 + BOARD / 2),
-                    "y": (y0 + EXPANSION, y1 + SKIN - EXPANSION),
+                    "y": (y0 + EXPANSION, y1 - PARQUET_GAP),
                     "board": BOARD, "lengths": (BOARD_LO, BOARD_HI), "min": BOARD_MIN,
                     "stagger": STAGGER, "bevel": BOARD_BEVEL},
         "cladding": {
             "z": clad, "side_top": side_top, "split_x": split,
-            "back_stone_x": breaks(x0, split, stone_w, x0),
-            "back_veneer_x": breaks(split, x1, VENEER_PITCH, split),
+            "back_stone_x": [x0 - SKIN + AIR] + back_stone[1:],
+            "back_veneer_x": [block[1]] + [v for v in veneer_grid if block[1] + 1e-9 < v < x1 - 1e-9]
+                             + [x1 + SKIN - AIR],
             "stone_z": stone_rows,
             "side_stone_z": [z for z in stone_rows if z < side_top - 0.1] + [side_top],
             "left_stone_y": breaks(y0, y1, stone_w, y1),
             "right_veneer_y": breaks(y0, y1, VENEER_PITCH, y1),
-            "veneer_joint": VENEER_JOINT, "stone_joint": STONE_JOINT,
+            "veneer_joint": VENEER_JOINT, "stone_joint": STONE_JOINT, "bevel": CLAD_BEVEL,
+            "veneer_visible": VENEER_JOINT + 2 * CLAD_BEVEL,
+            "stone_visible": STONE_JOINT + 2 * CLAD_BEVEL,
             "stone_size": (round(stone_w, 9), round(stone_h, 9)),
-            "veneer_pitch": VENEER_PITCH, "shadow_gap": SHADOW, "thickness": CLAD_T,
+            "veneer_pitch": VENEER_PITCH, "shadow_gap": SHADOW, "thickness": CLAD_T, "air": AIR,
         },
+        "relief": {"x": (split, block[0]), "block": block, "pocket": (back_stone[-2], block[1]),
+                   "pocket_depth": SKIN + POCKET,
+                   "ribs": [(rib0 + k * pitch, rib0 + k * pitch + RIB_W) for k in range(RIBS)],
+                   "pitch": pitch, "width": RIB_W, "face_y": y1 - RIB_FACE,
+                   "backing_y": y1 + BACKING_SET, "depth": RIB_FACE + BACKING_SET,
+                   "chamfer": RIB_CHAMFER, "groove": GROOVE, "round": STONE_ROUND},
+        "site": {"stack": ((x0 + 0.20, y1 - 1.30), (x0 + 0.76, y1 - 0.15)), "shift": (0.012, 0.018),
+                 "bearers": (y1 - 1.20, y1 - 0.25), "sheet": 0.018,
+                 "sample_y": (y1 - 1.00, y1 - 0.55), "sample": (0.90, 0.020, 7.0)},
     }
+
+
+def _form_plan(fw, seed):
+    """Formwork panels with their joints, chamfers and tie cones, in frame coordinates."""
+    main, g = fw["main_axis"], FORM_GAP / 2
+
+    def gap(c):
+        return (MAIN_GAP if abs(c - main) < 1e-9 else FORM_GAP) / 2
+
+    def bev(c):
+        return MAIN_BEVEL if abs(c - main) < 1e-9 else FORM_BEVEL
+
+    plan = []
+
+    def add(frame, name, i, j, u0, u1, v0, v1, cut0, cut1, ties=True):
+        hu, hv = (tie_centres(u0, u1), tie_centres(v0, v1)) if ties else ((), ())
+        holes = []
+        for k, (cu, cv) in enumerate((a, b) for a in hu for b in hv):
+            if rand01(seed, "tie-open", name, i, j, k) < OPEN_SHARE:
+                holes.append((cu, cv, TIE_OPEN / 2, TIE_BOTTOM / 2, TIE_DEPTH))
+            else:
+                d = PLUG_DEPTH[0] + (PLUG_DEPTH[1] - PLUG_DEPTH[0]) * rand01(seed, "plug", name, i, j, k)
+                holes.append((cu, cv, TIE_OPEN / 2, PLUG / 2, round(d, 6)))
+        ga, gb = (gap(u0), gap(u1)) if cut0 is None else (cut0, cut1)
+        ba, bb = (bev(u0), bev(u1)) if cut0 is None else (FORM_BEVEL, FORM_BEVEL)
+        plan.append((frame, name, i, j, (u0 + ga, u1 - gb, v0 + g, v1 - g),
+                     (ba, bb, FORM_BEVEL, FORM_BEVEL), tuple(holes)))
+
+    bx, bz = fw["back_x"], fw["back_z"]
+    for i, (a, b) in enumerate(zip(bx, bx[1:])):
+        for j, (c, d) in enumerate(zip(bz, bz[1:])):
+            add("back", "back", i, j, a, b, c, d, None, None)
+    sy, sz = fw["side_y"], fw["side_z"]
+    for i, (a, b) in enumerate(zip(sy, sy[1:])):
+        for j, (c, d) in enumerate(zip(sz, sz[1:])):
+            add("left", "left", i, j, a, b, c, d, g, g)
+            add("right", "right", i, j, -b, -a, c, d, g, g)
+    (n0, n1), (m0, m1) = fw["niche_end"]["y"], fw["niche_end"]["z"]
+    add("left", "left-niche", 0, 0, n0, n1, m0, m1, g, g, ties=False)
+    add("right", "right-niche", 0, 0, -n1, -n0, m0, m1, g, g, ties=False)
+    return plan
 
 
 class Frame:
@@ -175,31 +279,36 @@ def _newell(pts):
     return nx, ny, nz
 
 
+def _inset(profile, d):
+    """Counter-clockwise convex polygon with every edge moved inwards by d."""
+    n, normals = len(profile), []
+    for k in range(n):
+        (ua, wa), (ub, wb) = profile[k], profile[(k + 1) % n]
+        ln = math.hypot(ub - ua, wb - wa)
+        normals.append(((wa - wb) / ln, (ub - ua) / ln))
+    out = []
+    for k in range(n):
+        (pu, pw), (au, aw), (bu, bw) = profile[k], normals[k - 1], normals[k]
+        s = d / (1.0 + au * bu + aw * bw)
+        out.append((pu + s * (au + bu), pw + s * (aw + bw)))
+    return out
+
+
 def _uv(p, want, offset):
+    """Planar metre UVs on the plane closest to the face; ties keep the face plane."""
     a, b, c = p
-    if want[2]:
+    k = max(range(3), key=lambda i: (abs(want[i]), i == 2))
+    if k == 2:
         return a + offset[0], b + offset[1]
-    if want[0]:
+    if k == 0:
         return c + offset[0], b + offset[1]
     return a + offset[0], c + offset[1]
-
-
-def _cuts(a0, a1, bevel, holes):
-    pts = [a0] + ([a0 + bevel] if bevel else [])
-    hole_cells = set()
-    for c in sorted(holes):
-        lo, hi = c - TIE / 2, c + TIE / 2
-        if not (pts[-1] < lo and hi < a1 - bevel - 1e-9):
-            raise ValueError("tie hole outside its panel")
-        hole_cells.add(len(pts))
-        pts += [lo, hi]
-    return pts + ([a1 - bevel] if bevel else []) + [a1], hole_cells
 
 
 class Builder:
     """Polygons with per-face element id, random value and metre UVs.
 
-    Vertices are shared only inside one part (a box, board or panel), so
+    Vertices are shared only inside one part (a box, board, panel or rib), so
     separate parts never fuse into non-manifold edges.
     """
 
@@ -240,45 +349,93 @@ class Builder:
                 want = tuple(sign if i == a else 0.0 for i in range(3))
                 self.face(pts, [(p[b], p[d]) for p in pts], want, rand)
 
-    def tile(self, fr, u0, u1, v0, v1, depth, bevel=0.0, holes=((), ()), back=False,
-             rand=0.0, offset=(0.0, 0.0)):
-        """Panel whose face lies at w=0 with a chamfered rim and square tie pockets.
+    def hexa(self, corners, rand=0.0):
+        """Closed hexahedron from 8 corners indexed i + 2j + 4k."""
+        self.part += 1
+        mid = tuple(sum(p[c] for p in corners) / 8 for c in range(3))
+        for a in range(3):
+            b, d = (a + 1) % 3, (a + 2) % 3
+            for s in (0, 1):
+                idx = []
+                for pb, pd in ((0, 0), (1, 0), (1, 1), (0, 1)):
+                    bits = [0, 0, 0]
+                    bits[a], bits[b], bits[d] = s, pb, pd
+                    idx.append(bits[0] + 2 * bits[1] + 4 * bits[2])
+                pts = [corners[i] for i in idx]
+                want = tuple(sum(p[c] for p in pts) / 4 - mid[c] for c in range(3))
+                self.face(pts, [_uv(p, want, (0.0, 0.0)) for p in pts], want, rand)
 
-        Sides run back to w=-depth. Without `back` the panel sits on concrete
-        and needs no hidden rear face.
+    def tile(self, fr, u0, u1, v0, v1, depth, bevel=0.0, holes=(), back=False,
+             rand=0.0, offset=(0.0, 0.0)):
+        """Panel with its face at w=0, 45° chamfers per edge and conical tie pockets.
+
+        bevel is one width or (u0, u1, v0, v1) widths. holes are
+        (u, v, face radius, bottom radius, depth) of octagonal cones. Sides run
+        back to w=-depth; without `back` the panel sits on a surface that closes it.
         """
         self.part += 1
-        ub, hole_i = _cuts(u0, u1, bevel, holes[0])
-        vb, hole_j = _cuts(v0, v1, bevel, holes[1])
+        e0, e1, f0, f1 = bevel if isinstance(bevel, (tuple, list)) else (bevel,) * 4
+        us, vs = {u0, u1, u0 + e0, u1 - e1}, {v0, v1, v0 + f0, v1 - f1}
+        for eu, uu, su in ((e0, u0, 1), (e1, u1, -1)):      # mitre kinks of unequal chamfers
+            for ev, vv, sv in ((f0, v0, 1), (f1, v1, -1)):
+                if eu > ev:
+                    us.add(uu + su * (eu - ev))
+                elif ev > eu:
+                    vs.add(vv + sv * (ev - eu))
+        rings = []
+        for cu, cv, ro, rb, d in holes:
+            a, b = ro * math.cos(math.pi / 8), ro * math.sin(math.pi / 8)
+            uq = [round(cu + s, 9) for s in (-a, -b, b, a)]
+            vq = [round(cv + s, 9) for s in (-a, -b, b, a)]
+            us.update(uq)
+            vs.update(vq)
+            rings.append((cu, cv, uq, vq, rb, d))
+        ub = sorted({round(x, 9) for x in us})
+        vb = sorted({round(x, 9) for x in vs})
         nu, nv = len(ub) - 1, len(vb) - 1
-        rim = -bevel if bevel else 0.0
+
+        def w_at(u, v):
+            return round(min(0.0, u - u0 - e0, u1 - u - e1, v - v0 - f0, v1 - v - f1), 9) + 0.0
 
         def point(i, j):
-            border = i in (0, nu) or j in (0, nv)
-            return ub[i], vb[j], rim if border else 0.0
+            return ub[i], vb[j], w_at(ub[i], vb[j])
 
         def emit(local, want):
             self.face([fr(*p) for p in local], [_uv(p, want, offset) for p in local],
                       fr.vec(*want), rand)
 
+        owner = {}
+        for n, (_, _, uq, vq, _, _) in enumerate(rings):
+            iu, jv = [ub.index(x) for x in uq], [vb.index(x) for x in vq]
+            if iu[3] - iu[0] != 3 or jv[3] - jv[0] != 3 or iu[0] == 0 or jv[0] == 0 \
+                    or iu[3] == nu or jv[3] == nv:
+                raise ValueError("tie pocket crosses a chamfer or another grid line")
+            for di in range(3):
+                for dj in range(3):
+                    owner[(iu[0] + di, jv[0] + dj)] = (di, dj)
         up = (0.0, 0.0, 1.0)
         for i in range(nu):
             for j in range(nv):
-                ij = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)]
-                c = [point(*k) for k in ij]
-                if i in hole_i and j in hole_j:
-                    self._pocket(emit, ub[i], ub[i + 1], vb[j], vb[j + 1])
-                elif bevel and i in (0, nu - 1) and j in (0, nv - 1):
-                    s = next(n for n, (a, b) in enumerate(ij) if a in (0, nu) and b in (0, nv))
-                    o, n1, inner, n3 = (c[(s + k) % 4] for k in range(4))
-                    emit([o, n1, inner], up)   # mitred corner of the chamfer
-                    emit([o, inner, n3], up)
-                else:
+                c = [point(i, j), point(i + 1, j), point(i + 1, j + 1), point(i, j + 1)]
+                if (i, j) in owner:
+                    di, dj = owner[(i, j)]
+                    if di == 1 or dj == 1:
+                        continue                       # inside the cone opening
+                    k = {(0, 0): 0, (2, 0): 1, (2, 2): 2, (0, 2): 3}[(di, dj)]
+                    emit([c[(k + 3) % 4], c[k], c[(k + 1) % 4]], up)
+                    continue
+                w = [p[2] for p in c]
+                if abs(w[0] + w[2] - w[1] - w[3]) < 1e-12:
                     emit(c, up)
+                else:                                  # mitred chamfer corner
+                    k = max(range(4), key=lambda m: w[m])
+                    emit([c[k], c[(k + 1) % 4], c[(k + 2) % 4]], up)
+                    emit([c[k], c[(k + 2) % 4], c[(k + 3) % 4]], up)
 
         def side(line, want):
             for (a0, b0), (a1, b1) in zip(line, line[1:]):
-                emit([(a0, b0, rim), (a1, b1, rim), (a1, b1, -depth), (a0, b0, -depth)], want)
+                emit([(a0, b0, w_at(a0, b0)), (a1, b1, w_at(a1, b1)),
+                      (a1, b1, -depth), (a0, b0, -depth)], want)
 
         side([(u, v0) for u in ub], (0.0, -1.0, 0.0))
         side([(u, v1) for u in ub], (0.0, 1.0, 0.0))
@@ -288,16 +445,48 @@ class Builder:
             ring = ([(u, v0) for u in ub] + [(u1, v) for v in vb[1:]]
                     + [(u, v1) for u in reversed(ub[:-1])] + [(u0, v) for v in reversed(vb[1:-1])])
             emit([(a, b, -depth) for a, b in ring], (0.0, 0.0, -1.0))
+        for cu, cv, uq, vq, rb, d in rings:
+            ring = [(uq[3], vq[1]), (uq[3], vq[2]), (uq[2], vq[3]), (uq[1], vq[3]),
+                    (uq[0], vq[2]), (uq[0], vq[1]), (uq[1], vq[0]), (uq[2], vq[0])]
+            a, b = rb * math.cos(math.pi / 8), rb * math.sin(math.pi / 8)
+            low = [(cu + a, cv - b), (cu + a, cv + b), (cu + b, cv + a), (cu - b, cv + a),
+                   (cu - a, cv + b), (cu - a, cv - b), (cu - b, cv - a), (cu + b, cv - a)]
+            for k in range(8):
+                ang = math.pi * k / 4
+                emit([ring[k] + (0.0,), ring[(k + 1) % 8] + (0.0,), low[(k + 1) % 8] + (-d,),
+                      low[k] + (-d,)], (-math.cos(ang), -math.sin(ang), 0.5))
+            emit([p + (-d,) for p in low], up)
 
-    @staticmethod
-    def _pocket(emit, a0, a1, b0, b1):
-        t, d = TIE_TAPER, -TIE_DEPTH
-        top = [(a0, b0, 0.0), (a1, b0, 0.0), (a1, b1, 0.0), (a0, b1, 0.0)]
-        low = [(a0 + t, b0 + t, d), (a1 - t, b0 + t, d), (a1 - t, b1 - t, d), (a0 + t, b1 - t, d)]
-        wants = [(0.0, 1.0, 0.0), (-1.0, 0.0, 0.0), (0.0, -1.0, 0.0), (1.0, 0.0, 0.0)]
-        for s in range(4):
-            emit([top[s], top[(s + 1) % 4], low[(s + 1) % 4], low[s]], wants[s])
-        emit(low, (0.0, 0.0, 1.0))
+    def prism(self, fr, profile, v0, v1, caps=None, open_edges=(), bevel=0.0, rand=0.0,
+              offset=(0.0, 0.0)):
+        """Counter-clockwise (u, w) profile extruded along v from v0 to v1.
+
+        caps split a concave profile into convex index lists; open edges get no face.
+        bevel chamfers both ends at 45° all round; it needs a closed convex profile.
+        """
+        self.part += 1
+        if bevel and (open_edges or caps):
+            raise ValueError("a bevelled prism needs a closed convex profile")
+
+        def emit(local, want):
+            self.face([fr(*p) for p in local], [_uv(p, want, offset) for p in local],
+                      fr.vec(*want), rand)
+
+        n = len(profile)
+        inner = _inset(profile, bevel) if bevel else profile
+        rings = [(inner, v0), (profile, v0 + bevel), (profile, v1 - bevel), (inner, v1)]
+        rings = rings if bevel else [rings[1], rings[2]]
+        for (pa, va), (pb, vb) in zip(rings, rings[1:]):
+            for k in range(n):
+                if k in open_edges:
+                    continue
+                (ua, wa), (ub, wb) = profile[k], profile[(k + 1) % n]
+                ln = math.hypot(ub - ua, wb - wa)
+                quad = [pa[k] + (va,), pa[(k + 1) % n] + (va,), pb[(k + 1) % n] + (vb,), pb[k] + (vb,)]
+                emit([(u, v, w) for u, w, v in quad], ((wb - wa) / ln, 0.0, (ua - ub) / ln))
+        for poly in caps or [list(range(n))]:
+            emit([(rings[0][0][i][0], v0, rings[0][0][i][1]) for i in poly], (0.0, -1.0, 0.0))
+            emit([(rings[-1][0][i][0], v1, rings[-1][0][i][1]) for i in poly], (0.0, 1.0, 0.0))
 
 
 def _frames(L):
@@ -308,6 +497,7 @@ def _frames(L):
         "back": Frame((0.0, y1, 0.0), (1, 0, 0), (0, 0, 1), (0, -1, 0)),
         "left": Frame((x0, 0.0, 0.0), (0, 1, 0), (0, 0, 1), (1, 0, 0)),
         "right": Frame((x1, 0.0, 0.0), (0, -1, 0), (0, 0, 1), (-1, 0, 0)),
+        "backing": Frame((0.0, L["relief"]["backing_y"], 0.0), (1, 0, 0), (0, 0, 1), (0, -1, 0)),
     }
 
 
@@ -316,75 +506,126 @@ def _offset(seed, *keys):
 
 
 def _common(L, seed):
-    """Structure present in every state: slabs, walls, reveals, cast soffit."""
+    """Structure present in every state: slabs, walls with trap and pocket, soffit."""
     (x0, x1), (y0, y1), (z0, z1) = L["room"]["x"], L["room"]["y"], L["room"]["z"]
     ceil, niche_y = L["ceiling"], L["niche"]["y"][0]
     j0, j1 = L["reveals"]["jambs"]
+    (h0, h1), hz = L["head_pocket"]["y"], L["head_pocket"]["z"][1]
     F, fw, g = _frames(L), L["formwork"], FORM_GAP / 2
     xa, xb, yb = x0 - SKIN - WALL_T, x1 + SKIN + WALL_T, y1 + SKIN + WALL_T
-    zb = z0 - FLOOR_SKIN - SLAB_T
+    zb, zs, zk = z0 - FLOOR_SKIN - SLAB_T, z0 - FLOOR_SKIN, L["base"]["kicker_top"]
+    xl, xr, yc = x0 - SKIN, x1 + SKIN, y1 + SKIN
+    xtl, xtr, yt = xl - TRAP, xr + TRAP, yc + TRAP
+    p0, p1 = L["relief"]["pocket"]
+    low = ceil + SKIN
 
     slab = Builder()
-    slab.box((xa - OVERRUN, y0 - SILL, zb), (xb + OVERRUN, yb + OVERRUN, z0 - FLOOR_SKIN))
+    slab.box((xa - OVERRUN, y0 - SILL, zb), (xb + OVERRUN, yb + OVERRUN, zs))
     slab.tile(F["floor"], j0, j1, y0 - SILL, y0 - SAW / 2, FLOOR_SKIN, rand=rand01(seed, "sill"))
 
-    roof = Builder()   # slab above the niche and the cast lowered soffit
+    roof = Builder()   # slab above the niche, lowered soffit with the glazing pocket
     roof.box((xa - OVERRUN, y0 - REVEAL, z1), (xb + OVERRUN, yb + OVERRUN, z1 + SLAB_T))
-    roof.box((xa - OVERRUN, y0 - REVEAL, ceil + SKIN), (xb + OVERRUN, niche_y, z1))
+    roof.box((xa - OVERRUN, y0 - REVEAL, low), (j0, niche_y, z1))
+    roof.box((j1, y0 - REVEAL, low), (xb + OVERRUN, niche_y, z1))
+    roof.box((j0, y0 - REVEAL, low), (j1, h0, z1))
+    roof.box((j0, h1, low), (j1, niche_y, z1))
+    roof.box((j0, h0, hz), (j1, h1, z1))
 
-    walls = Builder()
-    walls.box((xa, y1 + SKIN, zb), (xb, yb, z1))
-    walls.box((xa, y0, zb), (x0 - SKIN, yb, z1))
-    walls.box((x1 + SKIN, y0, zb), (xb, yb, z1))
-    walls.box((xa, y0 - REVEAL, zb), (j0, y0, ceil + SKIN))   # pier, jamb reveal at j0
-    walls.box((j1, y0 - REVEAL, zb), (xb, y0, ceil + SKIN))
+    walls = Builder()  # the foot of every wall is cut back: kicker or light trap
+    walls.box((xa, yt, zb), (xb, yb, z1))
+    walls.box((xa, yc, zk), (p0, yt, z1))
+    walls.box((p1, yc, zk), (xb, yt, z1))
+    walls.box((xa, y0, zb), (xtl, yb, z1))
+    walls.box((xtl, y0, zk), (xl, yt, z1))
+    walls.box((xtr, y0, zb), (xb, yb, z1))
+    walls.box((xr, y0, zk), (xtr, yt, z1))
+    walls.box((xa, y0 - REVEAL, zb), (j0, y0, low))   # pier, jamb reveal at j0
+    walls.box((j1, y0 - REVEAL, zb), (xb, y0, low))
+
+    main = fw["main_axis"]
+
+    def gap(c):
+        return MAIN_GAP if abs(c - main) < 1e-9 else FORM_GAP
+
+    def bev(c):
+        return MAIN_BEVEL if abs(c - main) < 1e-9 else FORM_BEVEL
 
     soffit = Builder()  # staggered formwork sheets, the same seed in all states
-    for i, (a, b) in enumerate(pieces(fw["ceiling_x"], FORM_GAP, 0.0, 0.0)):
+    cx = fw["ceiling_x"]
+    for i, (a, b) in enumerate(pieces(cx, gap, 0.0, 0.0)):
         for j, (c, d) in enumerate(pieces(fw["ceiling_y"][i % 2], FORM_GAP)):
-            soffit.tile(F["ceiling"], a, b, -d, -c, SKIN, FORM_BEVEL,
+            soffit.tile(F["ceiling"], a, b, -d, -c, SKIN, (bev(cx[i]), bev(cx[i + 1]), FORM_BEVEL, FORM_BEVEL),
                         rand=rand01(seed, "ceiling", i, j), offset=_offset(seed, "ceiling", i, j))
+    for k, (a, b) in enumerate(((xl, j0 - g), (j1 + g, xr))):   # beside the glazing pocket
+        soffit.tile(F["ceiling"], a, b, -(h1 - g), -(y0 + g), SKIN, FORM_BEVEL,
+                    rand=rand01(seed, "pocket-side", k), offset=_offset(seed, "pocket-side", k))
     n0, n1 = fw["nosing_y"]   # one piece over the full width, flush with the lip
-    soffit.tile(F["ceiling"], x0 - SKIN, x1 + SKIN, -n1, -n0 - g, SKIN, FORM_BEVEL,
+    soffit.tile(F["ceiling"], xl, xr, -n1, -n0 - g, SKIN, FORM_BEVEL,
                 rand=rand01(seed, "nosing"), offset=_offset(seed, "nosing"))
-    soffit.tile(F["ceiling"], j0 + g, j1 - g, -y0 + g, REVEAL - y0 - g, SKIN, FORM_BEVEL,
+    soffit.tile(F["ceiling"], j0 + g, j1 - g, -(h0 - g), REVEAL - y0 - g, SKIN, FORM_BEVEL,
                 rand=rand01(seed, "head"), offset=_offset(seed, "head"))
     return [("05_slab_floor", "concrete", slab), ("05_slab_ceiling", "concrete", roof),
             ("05_walls", "concrete", walls), ("05_soffit", "concrete", soffit)]
 
 
 def _raw(L, seed):
-    """Shell and drawing: power-floated floor with saw cuts, formwork walls."""
-    y1, z1 = L["room"]["y"][1], L["room"]["z"][1]
-    ceil, niche_y = L["ceiling"], L["niche"]["y"][0]
-    F, fw, sc, g = _frames(L), L["formwork"], L["saw_cuts"], FORM_GAP / 2
+    """Shell and drawing: floated floor, kicker, formwork with ties, site traces."""
+    (x0, x1), (y0, y1), (z0, z1) = L["room"]["x"], L["room"]["y"], L["room"]["z"]
+    F, fw, sc, base, site = _frames(L), L["formwork"], L["saw_cuts"], L["base"], L["site"]
+    zs, zk = base["trap"]
+    yc, yt = y1 + SKIN, base["trap_back"]
+    xtl, xtr = x0 - SKIN - TRAP, x1 + SKIN + TRAP
+    p0, p1 = L["relief"]["pocket"]
+    g = FORM_GAP / 2
+
+    def cut(c):
+        return MAIN_SAW if abs(c - sc["main"]) < 1e-9 else SAW
 
     floor = Builder()
-    for i, (a, b) in enumerate(pieces(sc["x"], SAW, 0.0, 0.0)):
+    for i, (a, b) in enumerate(pieces(sc["x"], cut, 0.0, 0.0)):
         for j, (c, d) in enumerate(pieces(sc["y"], SAW, SAW / 2, 0.0)):
             floor.tile(F["floor"], a, b, c, d, FLOOR_SKIN,
                        rand=rand01(seed, "bay", i, j), offset=_offset(seed, "bay", i, j))
 
-    form = Builder()
+    cast = Builder()   # kicker set back under the formwork, filler of the back recess
+    ks, top = KICKER_SET, zk - g
+    cast.box((xtl, y1 + ks, zs), (xtr, yt, top), rand=rand01(seed, "kicker", 0))
+    cast.box((xtl, y0, zs), (x0 - ks, yt, top), rand=rand01(seed, "kicker", 1))
+    cast.box((x1 + ks, y0, zs), (xtr, yt, top), rand=rand01(seed, "kicker", 2))
+    cast.box((p0, yc, zk), (p1, yt, z1 - g), rand=rand01(seed, "kicker", 3))
 
-    def panel(fr, name, i, j, u0, u1, v0, v1):
-        hu, hv = tie_centres(u0, u1), tie_centres(v0, v1)
-        form.tile(fr, u0 + g, u1 - g, v0 + g, v1 - g, SKIN, FORM_BEVEL,
-                  holes=(hu, hv) if hu and hv else ((), ()),
+    form = Builder()
+    for frame, name, i, j, (u0, u1, v0, v1), bev, holes in _form_plan(fw, seed):
+        form.tile(F[frame], u0, u1, v0, v1, SKIN, bev, holes=holes,
                   rand=rand01(seed, name, i, j), offset=_offset(seed, name, i, j))
 
-    bx, bz = fw["back_x"], fw["back_z"]
-    for i, (a, b) in enumerate(zip(bx, bx[1:])):
-        for j, (c, d) in enumerate(zip(bz, bz[1:])):
-            panel(F["back"], "back", i, j, a, b, c, d)
-    sy, sz = fw["side_y"], fw["side_z"]
-    for i, (a, b) in enumerate(zip(sy, sy[1:])):
-        for j, (c, d) in enumerate(zip(sz, sz[1:])):
-            panel(F["left"], "left", i, j, a, b, c, d)
-            panel(F["right"], "right", i, j, -b, -a, c, d)
-    panel(F["left"], "left-niche", 0, 0, niche_y, y1, ceil, z1)
-    panel(F["right"], "right-niche", 0, 0, -y1, -niche_y, ceil, z1)
-    return [("05_floor_concrete", "concrete", floor), ("05_formwork", "concrete", form)]
+    stack = Builder()   # two sheets on bearers, square to the left wall
+    (sx0, sy0), (sx1, sy1) = site["stack"]
+    t = site["sheet"]
+    for k, y in enumerate(site["bearers"]):
+        stack.box((sx0 - 0.03, y - 0.0225, z0 - 0.001), (sx1 + 0.03, y + 0.0225, z0 + 0.0445),
+                  rand=rand01(seed, "bearer", k))
+    for k, (dx, dy) in enumerate(((0.0, 0.0), site["shift"])):
+        zt = z0 + 0.044 + (k + 1) * t - 0.0005 * k
+        fr = Frame((0.0, 0.0, zt), (1, 0, 0), (0, 1, 0), (0, 0, 1))
+        stack.tile(fr, sx0 + dx, sx1 + dx, sy0 + dy, sy1 + dy, t, CLAD_BEVEL, back=True,
+                   rand=rand01(seed, "sheet", k), offset=_offset(seed, "sheet", k))
+
+    sample = Builder()  # stone sample leaning on the formwork of the left wall
+    length, thick, lean = site["sample"]
+    (ya, yb_), th = site["sample_y"], math.radians(lean)
+    xw, zb = x0 - 0.0005, z0 - 0.0005
+    nx, nz = math.cos(th), math.sin(th)
+    corners = []
+    for k in (0, 1):
+        for j in (0, 1):
+            for i in (0, 1):
+                bx, bz = (xw + length * math.sin(th), zb) if j == 0 else (xw, zb + length * math.cos(th))
+                corners.append((bx + k * thick * nx, (ya, yb_)[i], bz + k * thick * nz))
+    sample.hexa(corners, rand=rand01(seed, "sample"))
+    return [("05_floor_concrete", "concrete", floor), ("05_kicker", "concrete", cast),
+            ("05_formwork", "concrete", form), ("05_stack", "oak", stack),
+            ("05_sample", "stone", sample)]
 
 
 def _board_row(seed, row, span, previous):
@@ -411,10 +652,17 @@ def _board_row(seed, row, span, previous):
     return best[1], best[1][1:-1]
 
 
+def _stone_end(a, b, depth, r):
+    """Plan profile of a deep stone plate: chamfer at a, rounded arris and reveal at b."""
+    arc = [(b - r + r * math.cos(t), -r + r * math.sin(t)) for t in (k * math.pi / 8 for k in range(5))]
+    return [(a, -depth), (b, -depth)] + arc + [(a + CLAD_BEVEL, 0.0), (a, -CLAD_BEVEL)]
+
+
 def _finish(L, seed):
-    """Finish and home: parquet, veneer and stone with shadow gaps."""
-    (x0, x1), (y0, y1), (z0, _) = L["room"]["x"], L["room"]["y"], L["room"]["z"]
-    F, cl, pq = _frames(L), L["cladding"], L["parquet"]
+    """Finish and home: parquet, stone with a deep reveal, oak ribs and veneer."""
+    (y0, y1), z1 = L["room"]["y"], L["room"]["z"][1]
+    F, cl, pq, rel = _frames(L), L["cladding"], L["parquet"], L["relief"]
+    ceil, niche_y = L["ceiling"], L["niche"]["y"][0]
 
     floor, previous = Builder(), []
     for i, (a, b) in enumerate(pieces(pq["x"], BOARD_GAP, 0.0, 0.0)):
@@ -423,32 +671,51 @@ def _finish(L, seed):
             floor.tile(F["floor"], a, b, c, d, FLOOR_SKIN, BOARD_BEVEL,
                        rand=rand01(seed, "board", i, j), offset=_offset(seed, "board", i, j))
 
-    oak, stone = Builder(), Builder()
+    oak, stone, relief = Builder(), Builder(), Builder()
+    sj, vj, cb, deep = STONE_JOINT, VENEER_JOINT, CLAD_BEVEL, rel["pocket_depth"] - AIR
 
-    def clad(target, fr, name, i, j, u0, u1, v0, v1):
-        target.tile(fr, u0, u1, v0, v1, CLAD_T, back=True,
+    def clad(target, fr, name, i, j, u0, u1, v0, v1, bev, depth=CLAD_T):
+        target.tile(fr, u0, u1, v0, v1, depth, bev, back=True,
                     rand=rand01(seed, name, i, j), offset=_offset(seed, name, i, j))
 
     zc0, zc1 = cl["z"]
-    for i, (a, b) in enumerate(pieces(cl["back_stone_x"], STONE_JOINT)):
-        for j, (c, d) in enumerate(pieces(cl["stone_z"], STONE_JOINT, 0.0, 0.0)):
-            clad(stone, F["back"], "back-stone", i, j, a, b, c, d)
-    for i, (a, b) in enumerate(pieces(cl["back_veneer_x"], VENEER_JOINT)):
-        clad(oak, F["back"], "back-veneer", i, 0, a, b, zc0, zc1)
-    for i, (a, b) in enumerate(pieces(cl["left_stone_y"], STONE_JOINT)):
-        for j, (c, d) in enumerate(pieces(cl["side_stone_z"], STONE_JOINT, 0.0, 0.0)):
-            clad(stone, F["left"], "left-stone", i, j, a, b, c, d)
-    for i, (a, b) in enumerate(pieces(cl["right_veneer_y"], VENEER_JOINT)):
-        clad(oak, F["right"], "right-veneer", i, 0, -b, -a, zc0, cl["side_top"])
+    cols = pieces(cl["back_stone_x"], sj, 0.0, 0.0)
+    for i, (a, b) in enumerate(cols):
+        for j, (c, d) in enumerate(pieces(cl["stone_z"], sj, 0.0, 0.0)):
+            if i < len(cols) - 1:
+                clad(stone, F["back"], "back-stone", i, j, a, b, c, d, cb)
+            else:   # the column at the reveal is 84 mm deep, its arris is rounded
+                stone.prism(F["back"], _stone_end(a, b, deep, rel["round"]), c, d, bevel=cb,
+                            rand=rand01(seed, "back-stone", i, j),
+                            offset=_offset(seed, "back-stone", i, j))
+    bx0, bx1 = rel["block"]
+    clad(oak, F["back"], "back-veneer", 0, 0, bx0, bx1 - vj / 2, zc0, zc1,
+         (rel["chamfer"], cb, 0.0, 0.0), depth=deep)
+    for i, (a, b) in enumerate(pieces(cl["back_veneer_x"], vj, vj / 2, 0.0)):
+        clad(oak, F["back"], "back-veneer", i + 1, 0, a, b, zc0, zc1, (cb, cb, 0.0, 0.0))
+    for i, (a, b) in enumerate(pieces(cl["left_stone_y"], sj, sj / 2, sj)):
+        for j, (c, d) in enumerate(pieces(cl["side_stone_z"], sj, 0.0, 0.0)):
+            clad(stone, F["left"], "left-stone", i, j, a, b, c, d, cb)
+    clad(stone, F["left"], "left-niche", 0, 0, niche_y + AIR, y1 - sj, ceil, zc1, cb)
+    for i, (a, b) in enumerate(pieces(cl["right_veneer_y"], vj, vj / 2, vj)):
+        clad(oak, F["right"], "right-veneer", i, 0, -b, -a, zc0, cl["side_top"], (cb, cb, 0.0, 0.0))
+    clad(oak, F["right"], "right-niche", 0, 0, -(y1 - vj), -(niche_y + AIR), ceil, zc1,
+         (cb, cb, 0.0, 0.0))
 
-    profile = Builder()   # back of the floor shadow gap
-    zp = (z0 - FLOOR_SKIN, z0 + SHADOW + 0.010)
-    profile.box((x0 - SKIN + PROFILE_T, y1 + SKIN - PROFILE_T, zp[0]),
-                (x1 + SKIN - PROFILE_T, y1 + SKIN, zp[1]))
-    profile.box((x0 - SKIN, y0, zp[0]), (x0 - SKIN + PROFILE_T, y1 + SKIN, zp[1]))
-    profile.box((x1 + SKIN - PROFILE_T, y0, zp[0]), (x1 + SKIN, y1 + SKIN, zp[1]))
+    xs, xe = rel["x"]   # recessed backing between the stone reveal and the deep block
+    relief.tile(F["backing"], xs + AIR, xe - AIR, zc0, zc1, CLAD_T, back=True,
+                rand=rand01(seed, "backing"), offset=_offset(seed, "backing"))
+    h, c = rel["depth"], rel["chamfer"]
+    gw, gd = rel["groove"]
+    for k, (a, b) in enumerate(rel["ribs"]):
+        m = (a + b) / 2
+        profile = [(a, 0.0), (b, 0.0), (b, h - c), (b - c, h), (m + gw / 2, h), (m + gw / 2, h - gd),
+                   (m - gw / 2, h - gd), (m - gw / 2, h), (a + c, h), (a, h - c)]
+        relief.prism(F["backing"], profile, zc0, zc1,
+                     caps=[[0, 1, 5, 6], [1, 2, 3, 4, 5], [0, 6, 7, 8, 9]], open_edges=(0,),
+                     rand=rand01(seed, "rib", k), offset=_offset(seed, "rib", k))
     return [("05_floor_parquet", "parquet", floor), ("05_veneer", "oak", oak),
-            ("05_stone", "stone", stone), ("05_shadow_profile", "aluminum", profile)]
+            ("05_relief", "oak", relief), ("05_stone", "stone", stone)]
 
 
 def geometry(spec, stage):
