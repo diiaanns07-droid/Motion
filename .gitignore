@@ -1,0 +1,36 @@
+# Source-only public workspace. New paths require explicit review.
+*
+!*/
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/CLAUDE.md
+!/AGENTS.md
+!/spec/*.json
+!/core/*.py
+!/tools/*.py
+!/tasks/*.md
+!/units/*/*.py
+!/units/*/*.md
+!/units/*/*.json
+!/units/*/*.mjs
+!/units/*/*.html
+!/units/*/*.css
+!/tests/*.py
+# Local outputs and private inputs are never tracked.
+/build/
+/private/
+/renders/
+/references/
+/assets/
+/.env*
+**/__pycache__/
+**/node_modules/
+*.blend*
+*.mp4
+*.png
+*.jpg
+*.webp
+*.zip
+*.wav
+*.exr
