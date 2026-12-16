@@ -1,8 +1,11 @@
 """Offline QA for unit 02 without Blender.
 
 Mesh checks, contact distances, the contract camera, a small ray tracer with
-refraction through the glass panes, and a minimal bpy stand-in for build(ctx).
-Standard library only. None of this is a substitute for a render review.
+refraction through closed panes and straight passage through optical planes,
+an exact plan-section visibility analysis, Blender-style split normals, a
+thin-plate model of the material 07 glass response and a minimal bpy
+stand-in for build(ctx). Standard library only. None of this is a substitute
+for a render review.
 """
 import importlib.util
 import math
@@ -294,6 +297,17 @@ def fresnel(cos_i, n=1.52):
     return (rs + rp) / 2
 
 
+def plate(cos_i, n=1.52):
+    """One surface as the 07 glass answers it: a whole pane, two interfaces, incoherent."""
+    r = fresnel(cos_i, n)
+    return 2 * r / (1 + r)
+
+
+def stack(r, count):
+    """Reflectance of `count` identical non-absorbing plates of reflectance r, incoherent."""
+    return count * r / (1 + (count - 1) * r) if count else 0.0
+
+
 class Scene:
     def __init__(self, solids):
         self.solids = solids
@@ -333,7 +347,10 @@ class Scene:
         return best
 
     def trace(self, o, d, ior=1.52, limit=16):
-        """Follow the refracted ray through glass. Returns (end, events, final direction)."""
+        """Follow the ray through glass: refracted by closed panes, straight through open planes.
+
+        Returns (end, events, final direction); an event is (name, entering, cos_i),
+        entering is None for an optical plane."""
         events = []
         for _ in range(limit):
             hit = self.first(o, d)
@@ -343,6 +360,10 @@ class Scene:
             p = (o[0] + t * d[0], o[1] + t * d[1], o[2] + t * d[2])
             if s.role != "glass":
                 return s.role, events, d
+            if not s.part.get("closed", True):
+                events.append((s.name, None, abs(dot(d, n))))
+                o = (p[0] + 1e-7 * d[0], p[1] + 1e-7 * d[1], p[2] + 1e-7 * d[2])
+                continue
             entering = dot(d, n) < 0
             eta = 1 / ior if entering else ior
             nn = n if entering else (-n[0], -n[1], -n[2])
@@ -355,6 +376,143 @@ class Scene:
             d = unit((eta * d[0] + c * nn[0], eta * d[1] + c * nn[1], eta * d[2] + c * nn[2]))
             o = (p[0] + 1e-7 * d[0], p[1] + 1e-7 * d[1], p[2] + 1e-7 * d[2])
         return "limit", events, d
+
+
+def open_edges(faces):
+    """Directed edges without a reversed partner: the boundary of an open surface."""
+    directed = {(a, b) for f in faces for a, b in zip(f, f[1:] + f[:1])}
+    return sorted((a, b) for a, b in directed if (b, a) not in directed)
+
+
+def crosses(A, B):
+    """An edge of one solid or plane passes through a face of the other."""
+    return any(_segment_hits(p, q, t) for X, Y in ((A, B), (B, A)) for p, q in X.edges for t in Y.tris)
+
+
+def corner_normals(part):
+    """Split normals as Blender computes them: a flat face keeps its own normal on every
+    corner; a smooth corner averages, weighted by corner angle, the faces around the
+    vertex that are reachable across smooth edges (an edge next to a flat face is sharp)."""
+    v, faces, smooth = part["verts"], part["faces"], part["smooth"]
+    fn = [unit(newell([v[k] for k in f])) for f in faces]
+    edge_faces = {}
+    for fi, f in enumerate(faces):
+        for a, b in zip(f, f[1:] + f[:1]):
+            edge_faces.setdefault((min(a, b), max(a, b)), []).append(fi)
+
+    def angle(fi, vk):
+        f = faces[fi]
+        j = f.index(vk)
+        a, b = sub(v[f[j - 1]], v[vk]), sub(v[f[(j + 1) % len(f)]], v[vk])
+        return math.acos(max(-1.0, min(1.0, dot(unit(a), unit(b)))))
+
+    out = []
+    for fi, f in enumerate(faces):
+        corners = []
+        for vk in f:
+            if not smooth[fi]:
+                corners.append(fn[fi])
+                continue
+            fan, todo = {fi}, [fi]
+            while todo:
+                g = faces[todo.pop()]
+                j = g.index(vk)
+                for nb in (g[j - 1], g[(j + 1) % len(g)]):
+                    shared = edge_faces[(min(vk, nb), max(vk, nb))]
+                    if len(shared) == 2 and all(smooth[h] for h in shared):
+                        for h in shared:
+                            if h not in fan:
+                                fan.add(h)
+                                todo.append(h)
+            acc = [0.0, 0.0, 0.0]
+            for h in fan:
+                w = angle(h, vk)
+                acc = [acc[i] + w * fn[h][i] for i in range(3)]
+            corners.append(unit(tuple(acc)))
+        out.append(corners)
+    return out
+
+
+# Plan section: posts, gaskets, seals and optical planes are vertical in the
+# picture, so one horizontal slice decides every row of a column exactly.
+
+def slice_z(part, z):
+    """Section of a part by the plane z: [((x0, y0), (x1, y1), face index)]."""
+    out, v = [], part["verts"]
+    for fi, f in enumerate(part["faces"]):
+        pts = [v[k] for k in f]
+        if any(abs(p[2] - z) < 1e-9 for p in pts):
+            raise ValueError("slice height %.6f touches a vertex of %s" % (z, part["name"]))
+        hits = []
+        for p, q in zip(pts, pts[1:] + pts[:1]):
+            if (p[2] - z) * (q[2] - z) < 0:
+                t = (z - p[2]) / (q[2] - p[2])
+                hits.append((p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])))
+        hits.sort()
+        out += [(a, b, fi) for a, b in zip(hits[::2], hits[1::2])]
+    return out
+
+
+class Plan:
+    """Exact visibility from a camera position in plan, parameterised by the point
+    xi where a ray crosses the glass line y=0."""
+    def __init__(self, parts, z):
+        self.segs = [(a, b, part, fi) for part in parts for a, b, fi in slice_z(part, z)]
+
+    def signature(self):
+        return sorted((part["name"], fi, round(a[0], 12), round(a[1], 12), round(b[0], 12), round(b[1], 12))
+                      for a, b, part, fi in self.segs)
+
+    def intervals(self, cam, lo, hi, extra=()):
+        """Elementary intervals (xi0, xi1, hits) of [lo, hi]; hits are (t, point, segment)
+        in ray order, so the ray of every xi inside meets exactly these segments.
+        `extra` adds cuts, for example at a post axis."""
+        cx, cy = cam
+
+        def xi(p):
+            return cx + (p[0] - cx) * -cy / (p[1] - cy)
+        shadows, cuts = [], {lo, hi} | {c for c in extra if lo < c < hi}
+        for seg in self.segs:
+            a, b = sorted((xi(seg[0]), xi(seg[1])))
+            if b > lo and a < hi:
+                shadows.append((a, b, seg))
+                cuts.update(c for c in (a, b) if lo < c < hi)
+        cuts = sorted(cuts)
+        out = []
+        for x0, x1 in zip(cuts, cuts[1:]):
+            if x1 - x0 < 1e-12:
+                continue
+            xm = (x0 + x1) / 2
+            dx, dy = xm - cx, -cy
+            hits = []
+            for a, b, seg in shadows:
+                if a < xm < b:
+                    (px, py), (qx, qy) = seg[0], seg[1]
+                    ex, ey = qx - px, qy - py
+                    den = dx * ey - dy * ex
+                    t = ((px - cx) * ey - (py - cy) * ex) / den
+                    hits.append((t, (cx + t * dx, cy + t * dy), seg))
+            hits.sort(key=lambda h: h[0])
+            out.append((x0, x1, hits))
+        return out
+
+
+def classify(hits):
+    """(first role, optical planes before the end, end): end is 'room' or an opaque role."""
+    planes = 0
+    for _, _, seg in hits:
+        part = seg[2]
+        if part["role"] == "glass" and not part.get("closed", True):
+            planes += 1
+            continue
+        return (hits[0][2][2]["role"], planes, part["role"])
+    return (hits[0][2][2]["role"] if hits else "room", planes, "room")
+
+
+def screen(frame, xi, width):
+    """Pixel column position of the point (xi, 0) at image width `width`."""
+    x, y, _, shift = contract.pose(frame)
+    return width * (0.5 - shift + (xi - x) / -y * LENS / SENSOR)
 
 
 # Minimal bpy stand-in: only bpy.data exists, so any bpy.ops or context use fails.

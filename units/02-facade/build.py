@@ -1,11 +1,16 @@
 """Unit 02 - facade and glazing.
 
 A stick-built aluminium facade on the plane y=0: a mullion on every axis of
-spec.panes.edges, an insulated glass unit with two panes in every bay, EPDM
-gaskets, sill and head frames recessed into the slabs with a drained rebate
-and weep slots, and an external sill flashing with a drip. The geometry is
-plain Python data, so it can be checked without Blender; build(ctx) only turns
-it into meshes.
+spec.panes.edges, an insulated glass unit in every bay, EPDM gaskets, sill and
+head frames recessed into the slabs with a drained rebate and weep slots, and
+an external sill flashing with a drip. The geometry is plain Python data, so it
+can be checked without Blender; build(ctx) only turns it into meshes.
+
+Glass has two modes. "optical" (the default, used for rendering) gives every
+pane one open face on spec.continuity.glass_y, -0.012 and +0.012, with the
+normal to the street: material 07 treats one face as a whole pane, so a ray
+into the room meets exactly two optical surfaces. "section" keeps the closed
+8 | 16 | 8 mm panes for checks of the section, edges, drainage and gaskets.
 
 Metres. X along the facade, Y into the room (street at y<0), Z up. The glass
 unit is centred on y=0. The mullion nose, 65 mm wide, crosses that plane, so
@@ -18,18 +23,34 @@ PREFIX = "02_"
 CORE_WIDTH = 0.065   # task 02: opaque core on every axis
 CLEAR = 0.0002       # gap between separate parts: no shared or coincident faces
 LIP_SEGMENTS = 6     # half circle of a gasket lip, see NOTES.md
+EDGE_ANGLES = (0, 3, 15, 30, 45, 60, 75, 87, 90)  # satin quarter round, degrees; narrow end
+                     # strips keep the smooth normals within 1.5 degrees of the flat neighbours
+CAP_EDGE = 0.005     # radius of the satin edge (or leg of the comparison chamfer)
+CAP_RIB = 0.002      # flat between the groove and the satin edge
+CAP_GROOVE = 0.005   # 90 degree V groove: two facets, darkened by a double reflection
+GASKET_REVEAL = 0.006  # outer gasket beyond the 85 mm cap: >= 2 px at 960 on the near side, and on
+                       # both sides in a frontal view; an oblique view hides the far one behind the cap
+GLASS_Y = (-0.012, 0.012)  # optical planes when the spec has no continuity.glass_y
+GLASS_MODES = ("optical", "section")
+EDGE_MODES = ("satin", "chamfer")
 
 
 def section(spec):
     """Section dimensions in metres, derived from the shot spec."""
     floor, ceiling = spec["room"]["z"]
-    s = {"floor": floor, "ceiling": ceiling, "mirror": floor + ceiling}
+    cont = spec.get("continuity") or {}
+    soffit = cont.get("soffit_z", ceiling)           # 05 ceiling at the facade; old spec: room top
+    gy = tuple(cont.get("glass_y", GLASS_Y))
+    s = {"floor": floor, "ceiling": ceiling, "soffit": soffit, "mirror": floor + soffit, "glass_y": gy}
     s["core"] = CORE_WIDTH / 2
     s["post"] = spec["panes"]["post_width"] / 2
-    pane, cavity, gasket = 0.008, 0.016, 0.004          # IGU 8 | 16 | 8
+    pane, gasket = 0.008, 0.004                          # IGU 8 | 16 | 8 around the optical planes
+    cavity = gy[1] - gy[0] - pane
+    if not 0.008 <= cavity <= 0.03:
+        raise ValueError("continuity.glass_y leaves a %.1f mm cavity" % (cavity * 1000))
     s.update(pane=pane, cavity=cavity, gasket=gasket, lip=gasket / 2, seal=0.012)
-    s["glass_out"] = (-cavity / 2 - pane, -cavity / 2)
-    s["glass_in"] = (cavity / 2, cavity / 2 + pane)
+    s["glass_out"] = (gy[0] - pane / 2, gy[0] + pane / 2)
+    s["glass_in"] = (gy[1] - pane / 2, gy[1] + pane / 2)
     s["gasket_out"] = (s["glass_out"][0] - CLEAR - gasket, s["glass_out"][0] - CLEAR)
     s["gasket_in"] = (s["glass_in"][1] + CLEAR, s["glass_in"][1] + CLEAR + gasket)
     s["cap_in"] = s["gasket_out"][0] - CLEAR             # inner face of the pressure cap
@@ -39,13 +60,14 @@ def section(spec):
     s["cap_face"] = -0.070
     s["back"] = 0.140
     s["glass_edge"] = s["core"] + 0.0015                 # edge clearance to the core
-    s["gasket_span"] = (s["core"] + 0.0005, s["post"])   # foot, lip centre on the cap edge
+    s["lip_end"] = s["post"] + GASKET_REVEAL             # outer limit of the gasket lips
+    s["gasket_span"] = (s["core"] + 0.0005, s["lip_end"] - s["lip"])   # foot, lip centre
     # Vertical section: frames recessed below the floor and above the ceiling.
     s["daylight"] = floor - 0.003
     s["glass_bottom"] = s["daylight"] - 0.022
     s["block"] = (s["glass_bottom"] - CLEAR - 0.005, s["glass_bottom"] - CLEAR)
     s["pocket"] = s["block"][0] - CLEAR
-    s["rebate"] = (-cavity / 2, s["pocket"] - 0.006)     # drained groove, open to the outside
+    s["rebate"] = (s["glass_out"][1], s["pocket"] - 0.006)  # drained groove, open to the outside
     s["frame_bottom"] = floor - 0.100
     s["frame_back_top"] = floor - 0.040
     s["sill_cap_face"] = -0.045
@@ -98,9 +120,36 @@ def mullion_profile(s):
     return _chamfer(loop, {0: .001, 2: .001, 3: .001, 5: .003, 6: .003, 8: .001, 9: .001, 11: .001})
 
 
-def cap_profile(s):
-    p, f, i = s["post"], s["cap_face"], s["cap_in"]
-    return _chamfer(_rect(-p, p, f, i), {0: .003, 1: .003, 2: .001, 3: .001})
+def _cap(s, edge="satin"):
+    """Pressure cap in (u, y): loop and one label per edge, edge k runs from point k to k + 1.
+
+    Across the 85 mm street face: a V groove, a 2 mm rib and a satin quarter
+    round on each side. The round is smooth shaded, so the reflected direction
+    sweeps continuously over 90 degrees and a highlight slides instead of
+    switching on and off; "chamfer" is the flat 45 degree facet it replaced.
+    The 3 degree strips at both ends of the round act as support segments.
+    """
+    if edge not in EDGE_MODES:
+        raise ValueError("edge must be one of %s" % (EDGE_MODES,))
+    p, f, i, r, w = s["post"], s["cap_face"], s["cap_in"], CAP_EDGE, CAP_GROOVE
+    g1 = p - r - CAP_RIB
+    g0 = g1 - w
+    half = [(g0, f), ((g0 + g1) / 2, f + w / 2), (g1, f), (p - r, f)]
+    tags = ["groove", "groove", "rib"]
+    angles = EDGE_ANGLES if edge == "satin" else (0, 90)
+    for a in angles[1:]:
+        t = math.radians(a)
+        half.append((p - r + r * math.sin(t), f + r - r * math.cos(t)))
+    tags += ["edge"] * (len(angles) - 1)
+    half += [(p, i - 0.001), (p - 0.001, i)]
+    tags += ["side", "corner"]
+    loop = half + [(-u, y) for u, y in reversed(half)]
+    labels = tags + ["back"] + tags[::-1] + ["face"]
+    return loop, labels
+
+
+def cap_profile(s, edge="satin"):
+    return _cap(s, edge)[0]
 
 
 def gasket_profile(s, band):
@@ -208,24 +257,34 @@ def _ring(outer, inner, s0, s1, place):
     return verts, faces
 
 
-def _part(name, obj, pivot, role, material, orient, mesh):
+def _plane(x0, x1, y, z0, z1):
+    """One open quad in the plane y, counter-clockwise from the street: normal -Y."""
+    return [(x0, y, z0), (x1, y, z0), (x1, y, z1), (x0, y, z1)], [(0, 1, 2, 3)]
+
+
+def _part(name, obj, pivot, role, material, orient, mesh, smooth=None, labels=None, closed=True):
     verts, faces = mesh
     return {"name": name, "object": obj, "pivot": pivot, "role": role,
-            "material": material, "orient": orient, "verts": verts, "faces": faces}
+            "material": material, "orient": orient, "verts": verts, "faces": faces,
+            "smooth": list(smooth) if smooth else [False] * len(faces),
+            "labels": labels, "closed": closed}
 
 
-def _post(s, i, e):
+def _post(s, i, e, edge="satin"):
     obj, pivot, m = "%spost%d" % (PREFIX, i), (e, 0.0, 0.0), s["mirror"]
 
     def place(u, y, z):
         return (e + u, y, z)
 
     zb, cb = s["frame_bottom"], s["sill_cap_bottom"]
-    gb = s["daylight"] - (s["post"] - s["gasket_span"][0])
+    gb = s["daylight"] - (s["gasket_span"][1] - s["gasket_span"][0])
+    loop, labels = _cap(s, edge)
+    side = ["end", "end"] + labels
     parts = [_part(obj + "_core", obj + "_core", pivot, "core", "aluminum", "v",
                    _prism(mullion_profile(s), zb, m - zb, place)),
              _part(obj + "_cap", obj + "_cap", pivot, "cap", "aluminum", "v",
-                   _prism(cap_profile(s), cb, m - cb, place))]
+                   _prism(loop, cb, m - cb, place),
+                   smooth=[edge == "satin" and t == "edge" for t in side], labels=side)]
     for side, tag in ((1, "r"), (-1, "l")):
         for band, face in ((s["gasket_out"], "out"), (s["gasket_in"], "in")):
             loop = _ccw([(side * a, b) for a, b in gasket_profile(s, band)])
@@ -242,29 +301,34 @@ def _across(z, x, y):
     return (x, y, z)
 
 
-def _bay(s, i, a, b):
+def _bay(s, i, a, b, glass="optical"):
     obj, pivot, m = "%sbay%d" % (PREFIX, i), ((a + b) / 2, 0.0, 0.0), s["mirror"]
     x0, x1 = a + s["glass_edge"], b - s["glass_edge"]
     gb, gt = s["glass_bottom"], m - s["glass_bottom"]
     parts = []
-    for tag, (y0, y1) in (("out", s["glass_out"]), ("in", s["glass_in"])):
-        parts.append(_part(obj + "_glass_" + tag, obj + "_glass_" + tag, pivot, "glass", "glass", "v",
-                           _prism(_rect(y0, y1, gb, gt), x0, x1, _along)))
+    for tag, y, (y0, y1) in zip(("out", "in"), s["glass_y"], (s["glass_out"], s["glass_in"])):
+        name = obj + "_glass_" + tag
+        if glass == "section":
+            parts.append(_part(name, name, pivot, "glass", "glass", "v",
+                               _prism(_rect(y0, y1, gb, gt), x0, x1, _along)))
+        else:
+            parts.append(_part(name, name, pivot, "glass", "glass", "plane",
+                               _plane(x0, x1, y, gb, gt), closed=False))
     inset, w = 0.0005, 0.0005 + s["seal"]
-    half = s["cavity"] / 2 - CLEAR
     parts.append(_part(obj + "_edge_seal", obj + "_edge_seal", pivot, "seal", "rubber", "ring",
                        _ring(_rect(gb + inset, gt - inset, x0 + inset, x1 - inset),
-                             _rect(gb + w, gt - w, x0 + w, x1 - w), -half, half, _across)))
+                             _rect(gb + w, gt - w, x0 + w, x1 - w),
+                             s["glass_out"][1] + CLEAR, s["glass_in"][0] - CLEAR, _across)))
     quarter = (x1 - x0) / 4
     for k, xc in enumerate((x0 + quarter, x1 - quarter)):
         parts.append(_part("%s_setting_block_%d" % (obj, k), obj + "_setting_blocks", pivot, "block",
                            "rubber", "h", _prism(_rect(s["glass_out"][0], s["glass_in"][1], *s["block"]),
                                                  xc - 0.05, xc + 0.05, _along)))
     fx0, fx1 = a + s["post"] + 0.0005, b - s["post"] - 0.0005
-    gx0, gx1 = a + s["post"] + s["lip"] + CLEAR, b - s["post"] - s["lip"] - CLEAR
+    gx0, gx1 = a + s["lip_end"] + CLEAR, b - s["lip_end"] - CLEAR
     sill_gaskets = []
     for band, face in ((s["gasket_out"], "out"), (s["gasket_in"], "in")):
-        loop = _ccw([(bb, s["daylight"] - s["post"] + aa) for aa, bb in gasket_profile(s, band)])
+        loop = _ccw([(bb, s["daylight"] - s["gasket_span"][1] + aa) for aa, bb in gasket_profile(s, band)])
         sill_gaskets.append((face, loop))
     parts += [
         _part(obj + "_sill", obj + "_sill", pivot, "sill", "aluminum", "h",
@@ -283,15 +347,22 @@ def _bay(s, i, a, b):
     return parts
 
 
-def facade_parts(spec):
-    """Every closed part of the facade, in world coordinates."""
+def facade_parts(spec, glass="optical", edge="satin"):
+    """Every part of the facade in world coordinates.
+
+    glass="optical": two open planes per bay, the rendering mode.
+    glass="section": closed 8 | 16 | 8 mm panes, every part a closed solid.
+    edge="chamfer" only reproduces the variant compared in NOTES.md.
+    """
+    if glass not in GLASS_MODES:
+        raise ValueError("glass must be one of %s" % (GLASS_MODES,))
     s = section(spec)
     edges = spec["panes"]["edges"]
     parts = []
     for i, e in enumerate(edges):
-        parts += _post(s, i, e)
+        parts += _post(s, i, e, edge)
     for i, (a, b) in enumerate(zip(edges, edges[1:])):
-        parts += _bay(s, i, a, b)
+        parts += _bay(s, i, a, b, glass)
     f = s["flashing"]
     parts.append(_part(PREFIX + "sill_flashing", PREFIX + "sill_flashing", (0.0, 0.0, 0.0), "flashing",
                        "aluminum", "h", _prism(_offset(f["line"], f["thickness"] / 2),
@@ -338,7 +409,8 @@ def _rubber(bpy):
     return mat
 
 
-def build(ctx):
+def build(ctx, glass="optical"):
+    """Link the facade to ctx["collection"]. glass="section" is for checks, not for the render."""
     bpy, spec = ctx["bpy"], ctx["spec"]
     if ctx["stage"] not in spec["panes"]["states"]:
         raise ValueError("unknown stage %r" % (ctx["stage"],))
@@ -346,22 +418,23 @@ def build(ctx):
     mats = {"aluminum": lib["aluminum"], "glass": lib["glass"],
             "rubber": lib.get("rubber") or _rubber(bpy)}
     groups = {}
-    for part in facade_parts(spec):
+    for part in facade_parts(spec, glass):
         groups.setdefault(part["object"], []).append(part)
     made = []
     for name, parts in groups.items():
         px, py, pz = parts[0]["pivot"]
-        verts, faces, uvs = [], [], []
+        verts, faces, uvs, smooth = [], [], [], []
         for part in parts:
             base = len(verts)
             verts += [(x - px, y - py, z - pz) for x, y, z in part["verts"]]
+            smooth += part["smooth"]
             for face in part["faces"]:
                 faces.append(tuple(base + k for k in face))
                 for u, v in _box_uv([part["verts"][k] for k in face]):
                     uvs += (u, v)
         mesh = bpy.data.meshes.new(name)
         mesh.from_pydata(verts, [], faces)
-        mesh.polygons.foreach_set("use_smooth", [False] * len(faces))
+        mesh.polygons.foreach_set("use_smooth", smooth)
         layer = mesh.uv_layers.new(name="UVMap")
         if getattr(layer, "uv", None) is not None:
             layer.uv.foreach_set("vector", uvs)
