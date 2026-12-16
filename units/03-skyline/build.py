@@ -5,7 +5,16 @@ data and the light statistics can be tested outside Blender. Geometry and light
 never read ctx["stage"]: every state rebuilds the same city from spec.seed and
 the lot ids, so the reflection does not jump at a pane boundary.
 
-Local frame of a building: origin at the lot centre on the datum GROUND_Z,
+Round 2 keeps the three facade families, the room pockets and the light baked on
+face corners. Light is grouped by apartments, stairwells and partly drawn curtains,
+shop rows are broken up, a few deep amber lamps and rare cool kitchens appear, some
+openings show a dark partition and others only a band of lit ceiling. The far line
+fades and loses saturation with distance, facade groups behind the projection of
+spec.continuity.hero stay dark, one ground surface runs from the street edge into
+the blocks and the level of detail follows the window size on screen. Values come
+from spec.continuity when present, with compact fallbacks for the first-round base.
+
+Local frame of a building: origin at the lot centre on the ground level,
 +X along the facade, +Y towards the camera, +Z up, metres, unit scale.
 """
 import importlib.util
@@ -16,26 +25,41 @@ import zlib
 from dataclasses import dataclass, field
 
 # ------------------------------------------------------------------ parameters
-GROUND_Z = 0.0           # building datum; the street height of unit 04 is not in spec yet
-BELOW_GRADE = 1.0        # dark plinth below the datum hides a seam with a lower ground
-STREET_FAR_Y = -55.0     # far edge of the street domain (task 04)
-STREET_CLEAR = 1.0       # fronts stay at y <= STREET_FAR_Y - STREET_CLEAR
+GROUND_Z = -0.30         # fallback ground: road_z + curb of spec.continuity.street
+BELOW_GRADE = 1.0        # dark plinth below the ground hides any seam with the street
+STREET_FAR_Y = -55.0     # fallback street_end_y; the ground surface of 03 starts here
+STREET_CLEAR = 1.0       # fronts stay at y <= street end - STREET_CLEAR
 VIEW_MARGIN = 1.0        # side facades get windows only if seen from the room/camera x range
-WINDOW_RADIANCE = 4.0    # emission strength applied to the per-corner light attribute
-BEACON_RADIANCE = 25.0   # red obstruction lights on tall roofs
+WINDOW_RADIANCE = 0.36   # emission strength of the light attribute (round 2, two glass layers)
+BEACON_RADIANCE = 8.0    # red obstruction lights on tall roofs
 FACE_BUDGET = 400_000    # checked on the estimate, before any mesh exists
 MAX_ROOF_ITEMS = 8       # objects per building = 1 shell + roof items
 ROOF_GRID = 0.5          # roof kit snapping grid
 MODULE = 0.05            # bays, windows and sills snap to 5 cm
-GLAZING = True           # thin transparent/glossy pane inside every reveal
+GLAZING = True           # thin transparent/glossy pane inside every reveal at full detail
 LIGHT_ATTR = "03_light"  # FLOAT_COLOR on face corners, scene-linear RGB
 CURTAIN_DEPTH = 0.12     # a drawn curtain right behind the glass
-LOD1_DEPTH = 0.15        # budget fallback: shallow pocket instead of a room
+PARTITION_DEPTH = 0.7    # a dark partition close behind the glass
+LOD1_DEPTH = 0.15        # shallow pocket instead of a room
 PARAPET_T = 0.3          # parapet wall thickness
 WALL = 0.3               # least solid wall at corners and behind the deepest room
 SLAB = 0.25              # structure between a ceiling and the next floor line
 FINISH = 0.05            # finished floor above the floor line
 FLUO_TINT = 0.006        # chromaticity shift towards green for fluorescent tubes
+FAR_START = 100.0        # mirrored depth (m) where the far line starts to fade
+FADE_LENGTH = 400.0      # e-folding length of window radiance beyond FAR_START
+DESAT_LENGTH = 200.0     # saturation lost towards the dusk haze beyond FAR_START
+HAZE_LENGTH = 200.0      # growth length of the haze lift on far facades
+HAZE_RGB = (0.62, 0.74, 1.0)   # dusk haze tint, normalised to luminance 1 in code
+HAZE_MAX = 0.045         # radiance lift of far facades, about 60 % of the pilot sky
+LOD_PX = (14.0, 5.0)     # window width on a 1920 px frame: rooms above, pockets above, else flat
+REF_WIDTH = 1920
+RUN_CAP = 5              # longest run of lit office windows on one floor
+HERO_HALO = 3.0          # dark disk around spec.continuity.hero, in ball radii
+REF_CAM = (0.0, -1.8, 1.45)    # camera reference when the contract cannot be loaded
+LENS_K = 32.0 / 36.0           # lens / sensor fallback
+HERO_FALLBACK = {"center": (3.40, 2.38, 1.34), "radius": 0.085}
+STREET_FALLBACK = {"street_end_y": -55.0, "road_z": -0.45, "curb": 0.15, "first_front_y": -58.0}
 
 FACADE, INTERIOR, GLASS, BEACON = range(4)
 FAMILIES = ("loft", "slab", "tower")
@@ -58,12 +82,14 @@ FAMILY = {
                  margin=1.2, parapet=1.0, partition=0.15, facade="stone"),
 }
 PALETTE = {  # (weight, lowest K, highest K)
-    "home": ((0.66, 2500, 3100), (0.24, 3300, 4200), (0.10, 5000, 6500)),
+    "home": ((0.76, 2600, 3200), (0.21, 3300, 4000), (0.03, 5000, 6200)),
     "office": ((0.20, 3000, 3300), (0.55, 3500, 4400), (0.25, 4700, 6000)),
-    "shop": ((0.55, 2800, 3300), (0.37, 3500, 4200), (0.08, 4800, 5600)),
+    "shop": ((0.60, 2800, 3300), (0.35, 3400, 4000), (0.05, 4800, 5600)),
 }
-HOME_STYLES = ((0.45, "ceiling"), (0.45, "lamp"), (0.10, "tv"))
+HOME_STYLES = ((0.30, "ceiling"), (0.32, "lamp"), (0.23, "strip"), (0.11, "partition"), (0.04, "tv"))
 OFFICE_STATES = ((0.18, "full"), (0.35, "partial"), (0.17, "dim"), (0.30, "dark"))
+OFFICE_ZONES = ((0.62, "ceiling"), (0.22, "strip"), (0.16, None))
+SHOP_MODES = ((0.40, "open"), (0.30, "late"), (0.20, "closed"), (0.10, "partition"))
 ROOF_KIT = {  # half footprint x, y at rotation 0; pivot at the bottom centre
     "stair": (2.2, 1.6), "lift": (1.3, 1.3), "hvac": (1.2, 0.65), "cooling": (1.6, 1.6),
     "tank": (1.42, 1.42), "mast": (0.55, 0.45), "vents": (0.6, 0.6),
@@ -249,6 +275,10 @@ class Window:
     kelvin: float = 0.0
     tint: float = 0.0
     power: float = 0.0
+    share: float = 0.0     # partly drawn curtain: covered share of the width, sign = side
+    fade: float = 1.0      # far line: radiance factor by distance
+    desat: float = 0.0     # far line: blend towards the dusk haze
+    room_max: float = 0.0  # deepest room that stays inside its zone
 
 
 @dataclass
@@ -271,7 +301,9 @@ class Building:
     roof: list = field(default_factory=list)      # (kind, x, y, z, quarter turns)
     beacons: list = field(default_factory=list)   # (x, y, z) box centres
     crown: bool = False
-    lod: int = 2
+    lod: int = 2           # 2 rooms, 1 shallow pockets, 0 flat lit cells
+    lod_px: float = 0.0    # window width on a 1920 px frame at the closest approach
+    far: bool = False      # facade takes the haze material of the far line
 
 
 @dataclass
@@ -296,6 +328,17 @@ def _pt(fr, s, z, d=0.0):
     """Point at s along the facade, height z, depth d behind the facade plane."""
     (ox, oy), (ux, uy), (nx, ny), _ = fr
     return (ox + ux * s - nx * d, oy + uy * s - ny * d, z)
+
+
+def _world(b, v, side, s, z, d=0.0):
+    """World position of a facade point of building b."""
+    x, y, zz = _pt(_frame(v, side), s, z, d)
+    return x + b.origin[0], y + b.origin[1], zz + b.origin[2]
+
+
+def _depth(y):
+    """Depth of a city point in the mirrored camera, about the same over the whole shot."""
+    return -y - REF_CAM[1]
 
 
 def _fit_floors(height, parapet, lo, nom, hi):
@@ -366,7 +409,8 @@ def _units(count, r, sizes, breaks=()):
     return out
 
 
-def plan_building(lot, seed, view_x=(-7.0, 7.0), report=None, variant=0):
+def plan_building(lot, seed, view_x=(-7.0, 7.0), report=None, variant=0, ground_z=GROUND_Z,
+                  street_end=STREET_FAR_Y):
     """Deterministic plan for one lot; the same id and seed always give the same building."""
     report = [] if report is None else report
     lid = lot["id"]
@@ -376,7 +420,7 @@ def plan_building(lot, seed, view_x=(-7.0, 7.0), report=None, variant=0):
     if min(width, depth) < 4.0 or height < 4.0:
         report.append("lot %s: skipped, smaller than 4 m" % lid)
         return None
-    y_lim = STREET_FAR_Y - STREET_CLEAR
+    y_lim = street_end - STREET_CLEAR
     y1 = min(0.5 * depth, y_lim - oy)
     if y1 < 0.5 * depth:
         report.append("lot %s: front clipped to y=%g, behind the street" % (lid, y_lim))
@@ -428,7 +472,7 @@ def plan_building(lot, seed, view_x=(-7.0, 7.0), report=None, variant=0):
         mech = set(range(step, n - 2, step))
     shops = fam == "loft" or (fam == "slab" and rs.random() < 0.3)
 
-    b = Building(lid, key, ("%03d" % key) if 0 <= key < 1000 else str(key), fam, (ox, oy, GROUND_Z),
+    b = Building(lid, key, ("%03d" % key) if 0 <= key < 1000 else str(key), fam, (ox, oy, ground_z),
                  width, depth, height, fh, n, win_w, win_h, p["facade"], vols)
 
     for vi, v in enumerate(vols):
@@ -505,8 +549,9 @@ def _limit_depths(v, wins):
     front = [w for w in wins if w.side == "front"]
     band = 0.0
     for w in front:
-        w.depth = max(0.05, min(w.depth, (v.y1 - v.y0) - w.reveal - WALL))
-        band = max(band, w.reveal + w.depth)
+        w.room_max = max(0.05, (v.y1 - v.y0) - w.reveal - WALL)
+        w.depth = max(0.05, min(w.depth, w.room_max))
+        band = max(band, w.reveal + w.room_max)    # amber lamps may deepen a room later
     if front:
         clear_left = fr_front[3] - max(w.rs1 for w in front)
         clear_right = min(w.rs0 for w in front)
@@ -524,15 +569,21 @@ def _limit_depths(v, wins):
         limit = half - w.reveal - 0.05
         if in_band:
             limit = min(limit, clear - w.reveal - 0.05)
+        w.room_max = max(0.01, limit)
         w.depth = max(0.01, min(w.depth, limit))
 
 
 # ------------------------------------------------------------------ light
-def _lit(w, kelvin, power, style, tint=0.0, curtain=False):
+def _lit(w, kelvin, power, style, tint=0.0, curtain=False, share=0.0):
     w.state = "curtain" if curtain else "open"
     w.style = "curtain" if curtain else style
-    w.kelvin = _clamp(kelvin, 2300.0, 7000.0)
+    w.kelvin = _clamp(kelvin, 1900.0, 7000.0)
     w.tint, w.power = tint, power
+    w.share = 0.0 if curtain else share
+
+
+def _dark(w):
+    w.state, w.style, w.power, w.share = "dark", "ceiling", 0.0, 0.0
 
 
 def _runs(ws):
@@ -547,81 +598,156 @@ def _runs(ws):
 
 
 def _light_home(ws, r, p_home, activity, dead):
+    """An apartment lights together: one lamp colour, partly drawn curtains, strips of
+    ceiling, a dark partition and now and then a cool kitchen window."""
     p = _clamp(p_home * math.exp(0.8 * activity), 0.03, 0.75) * (0.1 if dead else 1.0)
     for unit in _runs(ws):
-        if r.random() < p:
-            cls = _pick(r, PALETTE["home"])
-            kelvin = _uni(r, cls[1], cls[2])
-            style = _pick(r, HOME_STYLES)[1]
-            power = _clamp(math.exp(0.35 * _normal(r)), 0.45, 2.2)
-            if style == "tv":
-                kelvin, power = _uni(r, 6000, 7000), power * 0.6
-            main = int(r.random() * len(unit))
-            for i, w in enumerate(unit):
-                if i != main and r.random() >= 0.65:
-                    continue
-                k2, s2 = kelvin, style
-                if i != main and r.random() < 0.25:          # another room, another lamp
-                    c2 = _pick(r, PALETTE["home"])
-                    k2, s2 = _uni(r, c2[1], c2[2]), _pick(r, HOME_STYLES[:2])[1]
-                _lit(w, k2 + 90.0 * _normal(r), power * _uni(r, 0.85, 1.15), s2,
-                     curtain=r.random() < 0.3)
-        else:
+        if r.random() >= p:
             for w in unit:
                 if r.random() < 0.025:
                     _lit(w, _uni(r, 2400, 2800), 0.3, "lamp")
+            continue
+        cls = _pick(r, PALETTE["home"])
+        kelvin = _uni(r, cls[1], cls[2])
+        style = _pick(r, HOME_STYLES)[1]
+        power = _clamp(math.exp(0.3 * _normal(r)), 0.5, 1.6)
+        if style == "tv":
+            kelvin, power = _uni(r, 6000, 7000), power * 0.6
+        main = int(r.random() * len(unit))
+        kitchen = -1
+        if len(unit) > 1 and r.random() < 0.12:
+            kitchen = (main + 1 + int(r.random() * (len(unit) - 1))) % len(unit)
+        for i, w in enumerate(unit):
+            if i == kitchen:
+                _lit(w, _uni(r, 5000, 6000), power * 1.1, "ceiling")
+                continue
+            if i != main and r.random() >= 0.75:
+                continue
+            own = style if (i == main or r.random() < 0.7) else _pick(r, HOME_STYLES[:3])[1]
+            full = r.random() < 0.12
+            share = 0.0
+            if not full and r.random() < 0.22:
+                share = _uni(r, 0.35, 0.7) * (1.0 if r.random() < 0.5 else -1.0)
+            _lit(w, kelvin + 80.0 * _normal(r), power * _uni(r, 0.9, 1.1), own, curtain=full, share=share)
+
+
+def _cap_runs(styles, cap=RUN_CAP):
+    """A dark core or meeting room ends any run of lit office windows longer than cap.
+
+    Blinds are not enough: seen from below, an upper floor shows its whole lit ceiling."""
+    run = 0
+    for i, style in enumerate(styles):
+        run = run + 1 if style else 0
+        if run > cap:
+            styles[i], run = None, 0
 
 
 def _light_office(ws, r, state):
+    """Floor states with inertia; a full floor is a sequence of 3-6 window zones."""
     cls = _pick(r, PALETTE["office"])
     kelvin = _uni(r, cls[1], cls[2])
     tint = FLUO_TINT if r.random() < 0.4 else 0.0
-    power = _clamp(1.1 * math.exp(0.25 * _normal(r)), 0.6, 1.8)
+    power = _clamp(math.exp(0.2 * _normal(r)), 0.6, 1.4)
     n, dim = len(ws), 1.0
-    lit = [False] * n
+    styles = [None] * n
     if state == "full":
-        lit = [r.random() < 0.96 for _ in ws]
+        i = 0
+        while i < n:
+            size = 3 + int(r.random() * 4)
+            zone = _pick(r, OFFICE_ZONES)[1]
+            for j in range(i, min(n, i + size)):
+                styles[j] = zone if r.random() < 0.95 else None
+            i += size
     elif state in ("partial", "dim"):
         spans = 1 if (state == "dim" or r.random() < 0.7) else 2
         lo, hi = (0.08, 0.2) if state == "dim" else (0.2, 0.5)
-        dim = 0.35 if state == "dim" else 1.0
+        dim = 0.4 if state == "dim" else 1.0
         for _ in range(spans):
+            zone = "strip" if state == "dim" else ("ceiling" if r.random() < 0.7 else "strip")
             length = max(1 if state == "dim" else 2, int(n * _uni(r, lo, hi)))
             start = int(r.random() * max(1, n - length + 1))
             for i in range(start, min(n, start + length)):
-                lit[i] = lit[i] or r.random() < 0.95
+                if r.random() < 0.95:
+                    styles[i] = zone
     else:
-        lit = [r.random() < 0.015 for _ in ws]
+        styles = ["ceiling" if r.random() < 0.015 else None for _ in ws]
         dim = 0.6
-    for w, on in zip(ws, lit):
-        if on:
-            _lit(w, kelvin + 60.0 * _normal(r), power * dim * _uni(r, 0.92, 1.08), "ceiling", tint)
+    _cap_runs(styles)
+    for w, style in zip(ws, styles):
+        if style:
+            _lit(w, kelvin + 60.0 * _normal(r), power * dim * _uni(r, 0.92, 1.08), style, tint)
 
 
 def _light_shop(ws, r):
+    """Shop units differ: open, late display, closed shutter or a lit partition behind the
+    glass; two open shops never stand side by side."""
+    prev = None
     for unit in _runs(ws):
-        if r.random() < 0.8:
-            cls = _pick(r, PALETTE["shop"])
-            kelvin = _uni(r, cls[1], cls[2])
-            power = _clamp(1.8 * math.exp(0.25 * _normal(r)), 1.2, 2.6)
-            for w in unit:
-                _lit(w, kelvin + 50.0 * _normal(r), power * _uni(r, 0.95, 1.05), "shop")
+        mode = _pick(r, SHOP_MODES)[1]
+        if mode == "open" and prev == "open":
+            mode = "late"
+        prev = mode
+        if mode == "closed":
+            continue
+        cls = _pick(r, PALETTE["shop"])
+        kelvin = _uni(r, cls[1], cls[2])
+        if mode == "open":
+            style, power = "shop", _clamp(1.2 * math.exp(0.2 * _normal(r)), 0.9, 1.5)
+        elif mode == "late":
+            style, power = "lamp", _uni(r, 0.35, 0.6)
+        else:
+            style, power = "partition", _uni(r, 0.6, 0.9)
+        for w in unit:
+            _lit(w, kelvin + 50.0 * _normal(r), power * _uni(r, 0.95, 1.05), style)
 
 
 def _light_lobby(ws, r):
-    kelvin, power = _uni(r, 3100, 3600), _uni(r, 1.1, 1.5)
-    for w in ws:
-        if r.random() < 0.9:
+    """A lit middle of the lobby; the rest of the ground floor stays dim."""
+    n = len(ws)
+    width = max(1, int(round(n * _uni(r, 0.3, 0.5))))
+    start = max(0, min(n - width, (n - width) // 2 + int(round(_uni(r, -1.5, 1.5)))))
+    kelvin, power = _uni(r, 3100, 3600), _uni(r, 0.9, 1.2)
+    for i, w in enumerate(ws):
+        if start <= i < start + width:
             _lit(w, kelvin, power, "shop")
+        elif r.random() < 0.25:
+            _lit(w, kelvin, 0.4, "strip")
 
 
-def _light_stair(ws, r, cool):
-    for w in ws:
-        if r.random() < 0.85:
+def _light_stairs(b, seed, cool):
+    """A stairwell is one vertical group: either lit on every landing or on a timer,
+    when a short run of landings follows somebody up the stairs."""
+    columns = {}
+    for w in b.windows:
+        if w.kind == "stair":
+            columns.setdefault((w.vol, w.side, w.col), []).append(w)
+    for key in sorted(columns):
+        ws = sorted(columns[key], key=lambda w: w.floor)
+        r = _rng(seed, b.key, "stair", *key)
+        if r.random() < 0.5:
+            length = min(len(ws), 2 + int(r.random() * 3))
+            start = int(r.random() * max(1, len(ws) - length + 1))
+            on = set(range(start, start + length))
+        else:
+            on = {i for i in range(len(ws)) if r.random() < 0.9}
+        for i, w in enumerate(ws):
+            if i not in on:
+                continue
             if cool:
                 _lit(w, _uni(r, 4200, 5000), _uni(r, 0.45, 0.65), "ceiling", FLUO_TINT)
             else:
                 _lit(w, _uni(r, 2600, 3000), _uni(r, 0.45, 0.65), "ceiling")
+
+
+def _amber(b, seed):
+    """A few deep amber lamps per building: the warmest light at the back of the deepest rooms."""
+    r = _rng(seed, b.key, "amber")
+    pool = [w for w in b.windows if w.kind == "home" and w.state == "open"
+            and w.style in ("lamp", "ceiling") and not w.share]
+    for _ in range(min(len(pool), 1 + int(r.random() * 3))):
+        w = pool.pop(int(r.random() * len(pool)))
+        w.kelvin, w.style, w.power = _uni(r, 2000, 2300), "lamp", _uni(r, 1.05, 1.3)
+        w.depth = max(w.depth, w.room_max)
 
 
 def _light(b, seed):
@@ -648,7 +774,8 @@ def _light(b, seed):
     stair_cool = rl.random() < 0.55
     floors = {}
     for w in b.windows:
-        floors.setdefault(w.floor, []).append(w)
+        if w.kind != "stair":
+            floors.setdefault(w.floor, []).append(w)
     for k in sorted(floors):
         rk = _rng(seed, b.key, "light", k)
         groups = {}
@@ -661,10 +788,10 @@ def _light(b, seed):
                 _light_office(ws, rk, states[k])
             elif kind == "shop":
                 _light_shop(ws, rk)
-            elif kind == "lobby":
-                _light_lobby(ws, rk)
             else:
-                _light_stair(ws, rk, stair_cool)
+                _light_lobby(ws, rk)
+    _light_stairs(b, seed, stair_cool)
+    _amber(b, seed)
 
 
 # ------------------------------------------------------------------ roof
@@ -710,8 +837,96 @@ def _roof(b, seed):
 
 
 # ------------------------------------------------------------------ city
-def plan_city(lots, seed, view_x=(-7.0, 7.0)):
-    """Plan all lots; output order and every building depend on ids, not on list order."""
+def _far_line(b):
+    """Fade and desaturate windows with distance; far facades take the haze material."""
+    for w in b.windows:
+        y = _world(b, b.volumes[w.vol], w.side, 0.5 * (w.s0 + w.s1), 0.5 * (w.z0 + w.z1))[1]
+        extra = max(0.0, _depth(y) - FAR_START)
+        w.fade = math.exp(-extra / FADE_LENGTH)
+        w.desat = 1.0 - math.exp(-extra / DESAT_LENGTH)
+    b.far = _depth(b.origin[1] + b.volumes[0].y1) > FAR_START
+
+
+def _screen_lod(b, viewer):
+    """Rooms only where a window is wide enough on a 1920 px frame to show them."""
+    k = viewer.k if viewer else LENS_K
+    near = viewer.y_max if viewer else REF_CAM[1]
+    depth = -(b.origin[1] + b.volumes[0].y1) - near
+    b.lod_px = b.win_w * k / depth * REF_WIDTH
+    b.lod = 2 if b.lod_px >= LOD_PX[0] else 1 if b.lod_px >= LOD_PX[1] else 0
+
+
+def _darken_groups(b, marked):
+    """Darken whole facade groups (apartment, shop, office zone, landing), never single holes."""
+    rows = {}
+    for w in b.windows:
+        rows.setdefault((w.floor, w.kind == "stair"), []).append(w)
+    for row in rows.values():
+        row.sort(key=lambda w: (w.vol, SIDE_RANK[w.side], w.s0))
+    done = set()
+    for w in marked:
+        row = rows[(w.floor, w.kind == "stair")]
+        if w.kind in ("home", "shop"):
+            group = [x for x in row if x.unit == w.unit]
+        elif w.kind == "stair":
+            group = [w]
+        else:
+            i = next(i for i, x in enumerate(row) if x is w)
+            group = row[max(0, i - 2):i + 3]
+        for x in group:
+            if x.state != "dark":
+                done.add(id(x))
+            _dark(x)
+    return len(done)
+
+
+def _hero_shadow(buildings, viewer):
+    """Keep dark every facade group whose reflection passes behind spec.continuity.hero.
+
+    The selection is made once in world space from the contract camera, so it is the
+    same in every state and no screen mask is involved."""
+    if viewer is None:
+        return 0
+    aspect = 16.0 / 9.0
+    samples = []
+    for f in range(1, viewer.frames + 1):
+        depth = viewer.hero[1] - viewer.poses[f - 1][1]
+        u, v = viewer.project(f, viewer.hero, mirror=False)
+        rad = HERO_HALO * viewer.hero_r * viewer.k / depth
+        if -rad < u < 1.0 + rad:
+            samples.append((f, u, v, rad))
+    if not samples:
+        return 0
+    v_lo = min(v - rad * aspect for _, _, v, rad in samples) - 0.01
+    v_hi = max(v + rad * aspect for _, _, v, rad in samples) + 0.01
+    darkened = 0
+    for b in buildings:
+        marked = []
+        for w in b.windows:
+            if w.state == "dark":
+                continue
+            vol = b.volumes[w.vol]
+            corners = [_world(b, vol, w.side, s, z) for s, z in ((w.s0, w.z0), (w.s1, w.z0), (w.s1, w.z1), (w.s0, w.z1))]
+            vs = [viewer.project(samples[0][0], c)[1] for c in corners]
+            if max(vs) < v_lo or min(vs) > v_hi:
+                continue
+            for f, u, v, rad in samples:
+                uv = [viewer.project(f, c) for c in corners]
+                us, vs = [p[0] for p in uv], [p[1] for p in uv]
+                du = max(min(us) - u, 0.0, u - max(us))
+                dv = max(min(vs) - v, 0.0, v - max(vs)) / aspect
+                if du * du + dv * dv <= rad * rad:
+                    marked.append(w)
+                    break
+        darkened += _darken_groups(b, marked)
+    return darkened
+
+
+def plan_city(lots, seed, view_x=(-7.0, 7.0), viewer=None, ground_z=GROUND_Z, street_end=STREET_FAR_Y):
+    """Plan all lots; output order and every building depend on ids, not on list order.
+
+    Without a viewer (first-round call) the camera reference REF_CAM stands in and the
+    dark disk behind the hero is skipped."""
     report, buildings, seen = [], [], {}
     for lot in sorted(lots, key=lambda lot: (_key(lot["id"]), str(lot["id"]))):
         key = _key(lot["id"])
@@ -719,18 +934,25 @@ def plan_city(lots, seed, view_x=(-7.0, 7.0)):
         seen[key] = variant + 1
         if variant:
             report.append("lot %s: duplicate id, variant %d" % (lot["id"], variant))
-        b = plan_building(lot, seed, view_x, report, variant)
+        b = plan_building(lot, seed, view_x, report, variant, ground_z, street_end)
         if b is not None:
+            _far_line(b)
+            _screen_lod(b, viewer)
             buildings.append(b)
+    dark = _hero_shadow(buildings, viewer)
+    if dark:
+        report.append("hero: %d windows kept dark behind spec.continuity.hero" % dark)
     faces = {id(b): estimate_faces(b) for b in buildings}
     total = sum(faces.values())
     for b in sorted(buildings, key=lambda b: -(b.origin[0] ** 2 + b.origin[1] ** 2)):
+        while total > FACE_BUDGET and b.lod > 0:
+            b.lod -= 1
+            new = estimate_faces(b)
+            total += new - faces[id(b)]
+            faces[id(b)] = new
+            report.append("lot %s: level of detail %d (face budget)" % (b.id, b.lod))
         if total <= FACE_BUDGET:
             break
-        b.lod = 1
-        new = estimate_faces(b)
-        total += new - faces[id(b)]
-        report.append("lot %s: shallow pockets instead of rooms (face budget)" % b.id)
     return City(buildings, report, total)
 
 
@@ -780,6 +1002,10 @@ def _glow(style, face, t, h):
     """Relative luminance in a lit room; t: 0 window plane..1 back wall, h: 0 floor..1 ceiling."""
     if style == "curtain":
         return {"back": 0.8, "ceil": 0.35, "side": 0.35, "floor": 0.2}.get(face, 0.25)
+    if style == "strip":       # dark back wall: from the street only a band of lit ceiling reads
+        return {"back": 0.05, "ceil": 0.95 - 0.45 * t, "side": 0.08 + 0.22 * h, "floor": 0.04}.get(face, 0.1)
+    if style == "partition":   # a dark partition right behind the glass, light spills over it
+        return {"back": 0.03, "ceil": 0.6, "side": 0.1 * h, "floor": 0.03}.get(face, 0.06)
     if style == "lamp":
         return {"back": 0.9 - 0.35 * h, "ceil": 0.2 + 0.3 * t, "side": 0.2 + 0.35 * t - 0.1 * h,
                 "floor": 0.25 + 0.35 * t}.get(face, 0.2)
@@ -792,50 +1018,106 @@ def _glow(style, face, t, h):
             "floor": 0.2 + 0.15 * t}.get(face, 0.25)
 
 
-def _cavity(m, fr, w, s_pts, z_pts, lod):
-    """Reveal, inner frame and a closed room pocket behind one opening."""
+def _haze_rgb():
+    r, g, b = HAZE_RGB
+    lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    return (r / lum, g / lum, b / lum)
+
+
+def window_rgb(w):
+    """Scene-linear colour of a lit window before the room glow: lamp colour, power,
+    and the far line pulled towards the dusk haze."""
+    base, haze, m = kelvin_rgb(w.kelvin, w.tint), _haze_rgb(), w.desat
+    scale = w.power * w.fade
+    return tuple(((1.0 - m) * c + m * h) * scale for c, h in zip(base, haze))
+
+
+def _flat_glow(style, h):
+    """Glow of an opening without a room: strips and partitions keep a lit head."""
+    if style in ("strip", "partition"):
+        return _glow(style, "back", 0.5, h) * (1.0 - h) + _glow(style, "ceil", 0.0, h) * h
+    return _glow(style, "back", 0.5, 0.5)
+
+
+def _cavity(m, fr, w, s_pts, z_pts, lod, haze=None):
+    """Opening at the chosen detail: a room pocket, a shallow pocket or a flat lit cell."""
     r, s0, s1, z0, z1 = w.reveal, w.s0, w.s1, w.z0, w.z1
     u, n = (fr[1][0], fr[1][1], 0.0), (fr[2][0], fr[2][1], 0.0)
     nu, nn = (-u[0], -u[1], 0.0), (-n[0], -n[1], 0.0)
     lit = w.state != "dark"
-    rgb = _mul(kelvin_rgb(w.kelvin, w.tint), w.power) if lit else ZERO
+    rgb = window_rgb(w) if lit else ZERO
+    if lod <= 0:
+        pts = ([(s, z0) for s in s_pts] + [(s1, z) for z in z_pts[1:-1]] + [(s, z1) for s in reversed(s_pts)]
+               + [(s0, z) for z in reversed(z_pts[1:-1])])
+        light = [_mul(rgb, _flat_glow(w.style, (z - z0) / (z1 - z0))) for _, z in pts]
+        m.face([_pt(fr, s, z) for s, z in pts], INTERIOR, "room", n, light)
+        return
     deep = r if lod >= 2 else r + LOD1_DEPTH
-    m.face([_pt(fr, s, z0) for s in s_pts] + [_pt(fr, s1, z0, deep), _pt(fr, s0, z0, deep)], FACADE, "reveal", UP)
-    m.face([_pt(fr, s, z1) for s in s_pts] + [_pt(fr, s1, z1, deep), _pt(fr, s0, z1, deep)], FACADE, "reveal", DOWN)
-    m.face([_pt(fr, s0, z) for z in z_pts] + [_pt(fr, s0, z1, deep), _pt(fr, s0, z0, deep)], FACADE, "reveal", u)
-    m.face([_pt(fr, s1, z) for z in z_pts] + [_pt(fr, s1, z1, deep), _pt(fr, s1, z0, deep)], FACADE, "reveal", nu)
-    if lod < 2:
-        m.face([_pt(fr, s0, z0, deep), _pt(fr, s1, z0, deep), _pt(fr, s1, z1, deep), _pt(fr, s0, z1, deep)],
-               INTERIOR, "room", n, _mul(rgb, _glow(w.style, "back", 0.5, 0.5)))
-    else:
-        d = min(w.depth, CURTAIN_DEPTH) if w.state == "curtain" else w.depth
-        a0, a1, b0, b1, e = w.rs0, w.rs1, w.rz0, w.rz1, r + d
-        outer = [(a0, b0), (a1, b0), (a1, b1), (a0, b1)]
-        inner = [(s0, z0), (s1, z0), (s1, z1), (s0, z1)]
-        frame = _mul(rgb, _glow(w.style, "frame", 0.0, 0.0))
-        for i in range(4):
-            j = (i + 1) % 4
-            m.face([_pt(fr, *outer[i], r), _pt(fr, *outer[j], r), _pt(fr, *inner[j], r), _pt(fr, *inner[i], r)],
-                   INTERIOR, "frame", nn, frame)
 
-        def room(kind, pts, normal):
-            light = [_mul(rgb, _glow(w.style, kind, (dd - r) / d, (z - b0) / (b1 - b0))) for _, z, dd in pts]
-            m.face([_pt(fr, s, z, dd) for s, z, dd in pts], INTERIOR, "room", normal, light)
+    def reveal(pts, normal):
+        m.face(pts, FACADE, "reveal", normal, [haze(p) for p in pts] if haze else None)
+    reveal([_pt(fr, s, z0) for s in s_pts] + [_pt(fr, s1, z0, deep), _pt(fr, s0, z0, deep)], UP)
+    reveal([_pt(fr, s, z1) for s in s_pts] + [_pt(fr, s1, z1, deep), _pt(fr, s0, z1, deep)], DOWN)
+    reveal([_pt(fr, s0, z) for z in z_pts] + [_pt(fr, s0, z1, deep), _pt(fr, s0, z0, deep)], u)
+    reveal([_pt(fr, s1, z) for z in z_pts] + [_pt(fr, s1, z1, deep), _pt(fr, s1, z0, deep)], nu)
+    if lod == 1:
+        back = [(s0, z0), (s1, z0), (s1, z1), (s0, z1)]
+        m.face([_pt(fr, s, z, deep) for s, z in back], INTERIOR, "room", n,
+               [_mul(rgb, _flat_glow(w.style, (z - z0) / (z1 - z0))) for _, z in back])
+        return
+    d = {"curtain": min(w.depth, CURTAIN_DEPTH)}.get(w.state, w.depth)
+    if w.style == "partition":
+        d = min(d, PARTITION_DEPTH)
+    a0, a1, b0, b1, e = w.rs0, w.rs1, w.rz0, w.rz1, r + d
+    outer = [(a0, b0), (a1, b0), (a1, b1), (a0, b1)]
+    inner = [(s0, z0), (s1, z0), (s1, z1), (s0, z1)]
+    frame = _mul(rgb, _glow(w.style, "frame", 0.0, 0.0))
+    for i in range(4):
+        j = (i + 1) % 4
+        m.face([_pt(fr, *outer[i], r), _pt(fr, *outer[j], r), _pt(fr, *inner[j], r), _pt(fr, *inner[i], r)],
+               INTERIOR, "frame", nn, frame)
 
-        room("floor", [(a0, b0, r), (a1, b0, r), (a1, b0, e), (a0, b0, e)], UP)
-        room("ceil", [(a0, b1, r), (a1, b1, r), (a1, b1, e), (a0, b1, e)], DOWN)
-        room("side", [(a0, b0, r), (a0, b1, r), (a0, b1, e), (a0, b0, e)], u)
-        room("side", [(a1, b0, r), (a1, b1, r), (a1, b1, e), (a1, b0, e)], nu)
-        room("back", [(a0, b0, e), (a1, b0, e), (a1, b1, e), (a0, b1, e)], n)
+    def room(kind, pts, normal):
+        light = [_mul(rgb, _glow(w.style, kind, (dd - r) / d, (z - b0) / (b1 - b0))) for _, z, dd in pts]
+        m.face([_pt(fr, s, z, dd) for s, z, dd in pts], INTERIOR, "room", normal, light)
+
+    room("floor", [(a0, b0, r), (a1, b0, r), (a1, b0, e), (a0, b0, e)], UP)
+    room("ceil", [(a0, b1, r), (a1, b1, r), (a1, b1, e), (a0, b1, e)], DOWN)
+    room("side", [(a0, b0, r), (a0, b1, r), (a0, b1, e), (a0, b0, e)], u)
+    room("side", [(a1, b0, r), (a1, b1, r), (a1, b1, e), (a1, b0, e)], nu)
+    room("back", [(a0, b0, e), (a1, b0, e), (a1, b1, e), (a0, b1, e)], n)
+    if w.share and lit and w.state != "curtain":
+        cut = s0 + abs(w.share) * (s1 - s0) if w.share > 0 else s1 - abs(w.share) * (s1 - s0)
+        c0, c1 = (a0 + 0.001, cut) if w.share > 0 else (cut, a1 - 0.001)
+        g = r + min(0.05, 0.5 * d)
+        cloth = _mul((rgb[0], rgb[1] * 0.9, rgb[2] * 0.75), 0.8)
+        m.face([_pt(fr, c0, b0 + 0.001, g), _pt(fr, c1, b0 + 0.001, g), _pt(fr, c1, b1 - 0.001, g),
+                _pt(fr, c0, b1 - 0.001, g)], INTERIOR, "curtain", n, cloth)
     if GLAZING:
         g = 0.5 * r
         m.face([_pt(fr, s0, z0, g), _pt(fr, s1, z0, g), _pt(fr, s1, z1, g), _pt(fr, s0, z1, g)],
                GLASS, "glass", n)
 
 
+def _haze_light(b):
+    """Per-corner haze for the far facade material, None for near facades."""
+    if not b.far:
+        return None
+    haze, oy = _haze_rgb(), b.origin[1]
+
+    def light(p):
+        extra = max(0.0, _depth(p[1] + oy) - FAR_START)
+        return _mul(haze, HAZE_MAX * (1.0 - math.exp(-extra / HAZE_LENGTH)))
+    return light
+
+
 def building_mesh(b):
     """Closed shell per volume with window pockets, parapet, deck and roof lights."""
     m = Mesh()
+    haze = _haze_light(b)
+
+    def shell(pts, role, normal):
+        m.face(pts, FACADE, role, normal, [haze(p) for p in pts] if haze else None)
     for vi, v in enumerate(b.volumes):
         wins = [w for w in b.windows if w.vol == vi]
         zl = _zlines(v, wins)
@@ -849,30 +1131,29 @@ def building_mesh(b):
                 s_lines, spans, runs = _facade_layout(length, zl, sw)
                 for j, i0, i1 in runs:
                     row = s_lines[i0:i1 + 1]
-                    m.face([_pt(fr, s, zl[j]) for s in row] + [_pt(fr, s, zl[j + 1]) for s in reversed(row)],
-                           FACADE, "wall", out)
+                    shell([_pt(fr, s, zl[j]) for s in row] + [_pt(fr, s, zl[j + 1]) for s in reversed(row)],
+                          "wall", out)
                 for w, (i0, i1, j0, j1) in zip(sw, spans):
-                    _cavity(m, fr, w, s_lines[i0:i1 + 1], zl[j0:j1 + 1], b.lod)
+                    _cavity(m, fr, w, s_lines[i0:i1 + 1], zl[j0:j1 + 1], b.lod, haze)
             else:
                 s_lines = [0.0, length]
-                m.face([_pt(fr, 0.0, z) for z in zl] + [_pt(fr, length, z) for z in reversed(zl)],
-                       FACADE, "wall", out)
-            m.face([_pt(fr, s, v.z1) for s in s_lines] + [_pt(fr, length - PARAPET_T, v.z1, PARAPET_T),
-                                                         _pt(fr, PARAPET_T, v.z1, PARAPET_T)],
-                   FACADE, "roof", UP)
-            m.face([_pt(fr, PARAPET_T, v.deck, PARAPET_T), _pt(fr, length - PARAPET_T, v.deck, PARAPET_T),
-                    _pt(fr, length - PARAPET_T, v.z1, PARAPET_T), _pt(fr, PARAPET_T, v.z1, PARAPET_T)],
-                   FACADE, "roof", (-out[0], -out[1], 0.0))
+                shell([_pt(fr, 0.0, z) for z in zl] + [_pt(fr, length, z) for z in reversed(zl)], "wall", out)
+            shell([_pt(fr, s, v.z1) for s in s_lines] + [_pt(fr, length - PARAPET_T, v.z1, PARAPET_T),
+                                                         _pt(fr, PARAPET_T, v.z1, PARAPET_T)], "roof", UP)
+            shell([_pt(fr, PARAPET_T, v.deck, PARAPET_T), _pt(fr, length - PARAPET_T, v.deck, PARAPET_T),
+                   _pt(fr, length - PARAPET_T, v.z1, PARAPET_T), _pt(fr, PARAPET_T, v.z1, PARAPET_T)],
+                  "roof", (-out[0], -out[1], 0.0))
             bottom += [_pt(fr, s, v.z0) for s in s_lines[:-1]]
             inner.append(_pt(fr, PARAPET_T, v.deck, PARAPET_T))
-        m.face(inner, FACADE, "roof", UP)
-        m.face(bottom, FACADE, "roof", DOWN)
+        shell(inner, "roof", UP)
+        shell(bottom, "roof", DOWN)
     red = (1.0, 0.03, 0.01)
     for x, y, z in b.beacons:
         _box(m, x - 0.12, x + 0.12, y - 0.12, y + 0.12, z - 0.12, z + 0.12, BEACON, "beacon", red)
     if b.crown:
         v = b.volumes[-1]
-        light = _mul(kelvin_rgb(5600.0), 1.2)
+        light = _mul(kelvin_rgb(5600.0), 1.2 * math.exp(-max(0.0, _depth(b.origin[1] + v.y1) - FAR_START)
+                                                        / FADE_LENGTH))
         _box(m, v.x0 + 0.4, v.x1 - 0.4, v.y1 - 0.14, v.y1 - 0.06, v.z1 + 0.001, v.z1 + 0.07,
              INTERIOR, "crown", light)
     return m
@@ -881,19 +1162,57 @@ def building_mesh(b):
 def estimate_faces(b):
     """Face count from the plan alone (same grid code as building_mesh, no vertices)."""
     total = 0
-    per_window = (13 if b.lod >= 2 else 5) + (1 if GLAZING else 0)
     for vi, v in enumerate(b.volumes):
         wins = [w for w in b.windows if w.vol == vi]
         zl = _zlines(v, wins)
         for side in SIDES:
             sw = [w for w in wins if w.side == side]
             if sw:
-                total += len(_facade_layout(_frame(v, side)[3], zl, sw)[2]) + per_window * len(sw)
+                total += len(_facade_layout(_frame(v, side)[3], zl, sw)[2])
+                for w in sw:
+                    if b.lod >= 2:
+                        total += 13 + GLAZING + bool(w.share and w.state == "open")
+                    else:
+                        total += 5 if b.lod == 1 else 1
             else:
                 total += 1
             total += 2
         total += 2
     return total + 6 * len(b.beacons) + 6 * b.crown
+
+
+def _reach(viewer, y):
+    """Half width of the reflected view at world y over the whole shot."""
+    if viewer is None:
+        return 0.9 * _depth(y) + 10.0
+    best = 0.0
+    for x, cy, _, shift in viewer.poses[::4]:
+        depth = -y - cy
+        for u in (0.0, 1.0):
+            best = max(best, abs(x + (u - 0.5 + shift) * depth / viewer.k))
+    return best
+
+
+def ground_mesh(city, viewer=None, street_end=STREET_FAR_Y, ground_z=GROUND_Z):
+    """One cheap surface from the street edge into the blocks, in world coordinates.
+
+    Row depths grow by 1.35 so every row spans about the same height on screen; the
+    first row starts exactly at street_end and nothing reaches the street of 04."""
+    backs = [b.origin[1] + b.volumes[0].y0 for b in city.buildings]
+    sides = [abs(b.origin[0]) + 0.5 * b.width for b in city.buildings]
+    far = min(backs + [street_end - 150.0]) - 60.0
+    ys, d = [street_end], _depth(street_end)
+    while ys[-1] > far:
+        d *= 1.35
+        ys.append(-REF_CAM[1] - d)
+    ys.append(-REF_CAM[1] - 2500.0)          # thin horizon filler behind the last block
+    widest = max(sides + [0.0])
+    rows = [(y, max(_reach(viewer, y), widest) + 25.0) for y in ys]
+    m = Mesh()
+    for (y0, x0), (y1, x1) in zip(rows, rows[1:]):
+        m.face([(-x0, y0, ground_z), (x0, y0, ground_z), (x1, y1, ground_z), (-x1, y1, ground_z)],
+               0, "ground", UP)
+    return m
 
 
 def kit_mesh(kind):
@@ -945,11 +1264,14 @@ def describe(city):
         rows.append(dict(id=b.id, family=b.family, floors=b.floors, floor_h=round(b.floor_h, 3),
                          window=(round(b.win_w, 3), round(b.win_h, 3)), windows=len(b.windows),
                          lit=len(lit), roof=len(b.roof), objects=1 + len(b.roof),
-                         faces=estimate_faces(b), lod=b.lod))
+                         faces=estimate_faces(b), lod=b.lod, window_px=round(b.lod_px, 1), far=b.far))
     return rows
 
 
 # ------------------------------------------------------------------ Blender
+_CONTRACTS = {}
+
+
 def _load_contract(root):
     path = os.path.join(str(root), "core", "contract.py")
     spec = importlib.util.spec_from_file_location("_motion_contract_03", path)
@@ -958,15 +1280,59 @@ def _load_contract(root):
     return module
 
 
+def _contract(root):
+    if root is None:
+        return None
+    key = str(root)
+    if key not in _CONTRACTS:
+        try:
+            _CONTRACTS[key] = _load_contract(root)
+        except (OSError, ImportError, AttributeError):
+            _CONTRACTS[key] = None
+    return _CONTRACTS[key]
+
+
+class Viewer:
+    """Contract camera path for art direction in world space (never a screen mask)."""
+
+    def __init__(self, spec, poses):
+        self.poses = poses
+        self.frames = len(poses)
+        self.k = spec["camera"]["lens"] / spec["camera"]["sensor"]
+        hero = spec.get("continuity", {}).get("hero", HERO_FALLBACK)
+        self.hero = tuple(float(c) for c in hero["center"])
+        self.hero_r = float(hero["radius"])
+        self.y_max = max(p[1] for p in poses)
+
+    def project(self, frame, point, mirror=True):
+        """Image UV from the top left, as core.contract.project of the second-round base."""
+        x, y, z, shift = self.poses[frame - 1]
+        depth = (-point[1] if mirror else point[1]) - y
+        scale = self.k / depth
+        return 0.5 - shift + (point[0] - x) * scale, 0.5 - (point[2] - z) * scale * 16.0 / 9.0
+
+
+def make_viewer(spec, root=None):
+    """Viewer from core.contract.pose, or None when the contract cannot be loaded."""
+    contract = _contract(root)
+    if contract is None:
+        return None
+    return Viewer(spec, [tuple(contract.pose(f)) for f in range(1, spec["frames"] + 1)])
+
+
+def street_params(spec):
+    """Shared street edge of 01, 03 and 04; first-round fallback when continuity is absent."""
+    out = dict(STREET_FALLBACK)
+    out.update(spec.get("continuity", {}).get("street", {}))
+    return out
+
+
 def view_range(spec, root=None):
     """x range of every viewpoint that can see the city through the glass, plus a margin."""
     xs = list(spec["room"]["x"])
-    if root is not None:
-        try:
-            pose = _load_contract(root).pose
-            xs += [pose(f)[0] for f in range(1, spec["frames"] + 1)]
-        except (OSError, ImportError, AttributeError):
-            pass    # the room range already contains the camera path
+    contract = _contract(root)
+    if contract is not None:
+        xs += [contract.pose(f)[0] for f in range(1, spec["frames"] + 1)]
     return min(xs) - VIEW_MARGIN, max(xs) + VIEW_MARGIN
 
 
@@ -1051,6 +1417,43 @@ def _beacon_material(bpy):
     return mat
 
 
+def _far_facade_material(bpy):
+    """Dark facade lifted towards the dusk haze by the per-corner attribute."""
+    mat, nt = _material(bpy, "03_far_facade")
+    if nt is None:
+        return mat
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    attr = nt.nodes.new("ShaderNodeAttribute")
+    attr.attribute_name = LIGHT_ATTR
+    if hasattr(attr, "attribute_type"):
+        attr.attribute_type = 'GEOMETRY'
+    emit = nt.nodes.new("ShaderNodeEmission")
+    emit.inputs["Strength"].default_value = 1.0
+    base = nt.nodes.new("ShaderNodeBsdfDiffuse")
+    base.inputs["Color"].default_value = (0.06, 0.06, 0.07, 1.0)
+    add = nt.nodes.new("ShaderNodeAddShader")
+    nt.links.new(attr.outputs["Color"], emit.inputs["Color"])
+    nt.links.new(emit.outputs[0], add.inputs[0])
+    nt.links.new(base.outputs[0], add.inputs[1])
+    nt.links.new(add.outputs[0], out.inputs["Surface"])
+    _quiet_emitter(mat)
+    mat.diffuse_color = (0.08, 0.09, 0.11, 1.0)
+    return mat
+
+
+def _ground_material(bpy):
+    """Packed snow between the street edge and the blocks; diffuse only."""
+    mat, nt = _material(bpy, "03_ground")
+    if nt is None:
+        return mat
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    base = nt.nodes.new("ShaderNodeBsdfDiffuse")
+    base.inputs["Color"].default_value = (0.42, 0.45, 0.5, 1.0)
+    nt.links.new(base.outputs[0], out.inputs["Surface"])
+    mat.diffuse_color = (0.42, 0.45, 0.5, 1.0)
+    return mat
+
+
 def _uvs(m):
     """Planar UVs in metres along the dominant axis, so metric textures keep their scale."""
     out = []
@@ -1084,21 +1487,29 @@ def _datablock(bpy, name, m, slots):
 
 
 def build(ctx):
-    """Create the skyline in ctx["collection"]; identical for every stage."""
+    """Create the skyline and its ground in ctx["collection"]; identical for every stage."""
     bpy, spec, coll = ctx["bpy"], ctx["spec"], ctx["collection"]
     if ctx["stage"] not in spec["panes"]["states"]:
         raise ValueError("unknown stage %r" % ctx["stage"])
     lots = ctx.get("lots") or spec["example_lots"]
-    city = plan_city(lots, int(spec.get("seed", 0)), view_range(spec, ctx.get("root")))
+    root = ctx.get("root")
+    street = street_params(spec)
+    ground = street["road_z"] + street["curb"]
+    viewer = make_viewer(spec, root)
+    city = plan_city(lots, int(spec.get("seed", 0)), view_range(spec, root), viewer=viewer,
+                     ground_z=ground, street_end=street["street_end_y"])
     lib = ctx["materials"]
     mats = {name: lib.get(name) for name in ("concrete", "aluminum", "stone", "oak")}
     mats["@interior"] = _interior_material(bpy)
     mats["@glazing"] = _glazing_material(bpy)
     mats["@beacon"] = _beacon_material(bpy)
+    mats["@far_facade"] = _far_facade_material(bpy)
+    mats["@ground"] = _ground_material(bpy)
     kit, objects = {}, 0
     for b in city.buildings:
+        facade = mats["@far_facade"] if b.far else mats[b.facade]
         me = _datablock(bpy, "03_bldg_" + b.tag, building_mesh(b),
-                        [mats[b.facade], mats["@interior"], mats["@glazing"], mats["@beacon"]])
+                        [facade, mats["@interior"], mats["@glazing"], mats["@beacon"]])
         shell = bpy.data.objects.new(me.name, me)
         coll.objects.link(shell)
         shell.location = b.origin
@@ -1115,9 +1526,14 @@ def build(ctx):
             ob.location = (x, y, z)
             ob.rotation_euler = (0.0, 0.0, q * 0.5 * math.pi)
             objects += 1
-    if objects > 20 * max(1, len(city.buildings)):
+    gm = _datablock(bpy, "03_ground", ground_mesh(city, viewer, street["street_end_y"], ground),
+                    [mats["@ground"]])
+    floor = bpy.data.objects.new("03_ground", gm)
+    coll.objects.link(floor)
+    objects += 1
+    if objects > 20 * max(1, len(city.buildings)) + 1:
         raise RuntimeError("object budget exceeded: %d" % objects)
     for line in city.report:
         print("03_skyline:", line)
-    return dict(buildings=len(city.buildings), objects=objects, meshes=len(city.buildings) + len(kit),
+    return dict(buildings=len(city.buildings), objects=objects, meshes=len(city.buildings) + len(kit) + 1,
                 faces=city.faces, report=list(city.report))

@@ -3,6 +3,7 @@
     python units/03-skyline/test_skyline.py            # unit tests
     python units/03-skyline/test_skyline.py --preview  # schematic reflection into build/03-skyline/
     python units/03-skyline/test_skyline.py --fuzz     # 40 random layouts and seeds
+    python units/03-skyline/measure.py                 # screen-space estimate, see measure.py
 
 The fake bpy below only knows the data API the module is allowed to use (no ops,
 no context, no scene or world), so a stray call fails here. It cannot prove that
@@ -32,8 +33,12 @@ def _load(name, path):
 
 sky = _load("skyline_03", HERE / "build.py")
 contract = _load("contract_03", ROOT / "core" / "contract.py")
+measure = _load("measure_03", HERE / "measure.py")
 SPEC = contract.SPEC
 VIEW = sky.view_range(SPEC, ROOT)
+VIEWER = sky.make_viewer(SPEC, ROOT)
+OPEN_ROLES = ("glass", "curtain")      # free quads inside an opening, not part of a shell
+wide_layout = measure.wide_layout
 STATES = SPEC["panes"]["states"]
 
 # Ten abstract lots in two rows across the street, gaps between all facades.
@@ -49,33 +54,6 @@ TEN = [
     dict(id=9, x=30, y=-132, width=20, depth=20, height=130),
     dict(id=10, x=70, y=-150, width=36, depth=24, height=21),
 ]
-
-
-def wide_layout(seed=7):
-    """About 70 lots in six rows at the scale described for unit 01: street wall at y=-58,
-    cross streets, rows as wide as the reflected view, low front row and rare towers."""
-    import random
-    r = random.Random(seed)
-    lots, front = [], -58.0
-    for row in range(6):
-        depth = r.choice((26, 30, 34))
-        reach = 4 + 0.69 * (abs(front - depth) + 1.86) * 1.125 * 1.15 + 12
-        x = -reach
-        while x < reach:
-            end = min(reach, x + r.choice((64, 72, 80, 88)))
-            while x < end - 10 - 2 * row:
-                w = min(r.uniform(10 + 2 * row, 26 + 4 * row), end - x)
-                if w < 8:
-                    break
-                tall = r.random() < (0.0, 0.06, 0.1, 0.14, 0.16, 0.12)[row]
-                h = r.uniform(62, 104) if tall else (15, 22, 30, 38, 46, 54)[row] * r.uniform(0.7, 1.3)
-                d = depth * r.uniform(0.55, 1.0)
-                lots.append(dict(id=10000 * (row + 1) + len(lots), x=round(x + w / 2, 1), y=front - d / 2,
-                                 width=round(w), depth=round(d), height=round(h)))
-                x += w + r.uniform(1, 3)
-            x = end + r.choice((14, 16, 18))
-        front -= depth + r.choice((16, 20, 24))
-    return lots
 
 
 # ------------------------------------------------------------------ fake bpy
@@ -253,7 +231,7 @@ def scene_digest(bpy, objects):
 
 # ------------------------------------------------------------------ helpers
 def plan(lots, seed=SPEC["seed"]):
-    return sky.plan_city(lots, seed, VIEW)
+    return sky.plan_city(lots, seed, VIEW, viewer=VIEWER)
 
 
 def building_digest(b):
@@ -395,7 +373,7 @@ class Contract(unittest.TestCase):
     def test_example_lots_standalone(self):
         bpy, objs, result = run_build([])        # empty lots fall back to spec.example_lots
         self.assertEqual(result["buildings"], len(SPEC["example_lots"]))
-        self.assertEqual(len({o.props.get("03_family") for o in objs if o.parent is None}), 2)
+        self.assertEqual(len({o.props["03_family"] for o in objs if "03_family" in o.props}), 2)
 
 
 class Massing(unittest.TestCase):
@@ -435,13 +413,13 @@ class Massing(unittest.TestCase):
     def test_closed_shells(self):
         for b in CITY.buildings:
             m = MESHES[b.tag]
-            solid = [f for f, role in zip(m.faces, m.roles) if role != "glass"]
+            solid = [f for f, role in zip(m.faces, m.roles) if role not in OPEN_ROLES]
             edges = directed_edges(solid)
             self.assertTrue(all(n == 1 for n in edges.values()), "edge used twice in one direction")
             self.assertTrue(all((b_, a) in edges for a, b_ in edges), "open edge")
             for comp in components(solid):
                 self.assertGreater(signed_volume(m.verts, comp), 0.0, "inward shell")
-            glass = [f for f, role in zip(m.faces, m.roles) if role == "glass"]
+            glass = [f for f, role in zip(m.faces, m.roles) if role in OPEN_ROLES]
             used = {i for f in solid for i in f}
             self.assertTrue(all(len(f) == 4 and not used.intersection(f) for f in glass))
 
@@ -451,21 +429,23 @@ class Massing(unittest.TestCase):
         self.assertEqual(CITY.faces, sum(len(m.faces) for m in MESHES.values()))
 
     def test_budget_fallback(self):
+        screen = {b.id: b.lod for b in CITY.buildings}
         old = sky.FACE_BUDGET
         try:
             sky.FACE_BUDGET = int(CITY.faces * 0.8)
             small = plan(TEN)
         finally:
             sky.FACE_BUDGET = old
-        lod1 = [b for b in small.buildings if b.lod == 1]
-        self.assertTrue(lod1 and len(lod1) < len(small.buildings) and small.faces <= int(CITY.faces * 0.8))
+        lowered = [b for b in small.buildings if b.lod < screen[b.id]]
+        kept = [b for b in small.buildings if b.lod == screen[b.id]]
+        self.assertTrue(lowered and kept and small.faces <= int(CITY.faces * 0.8))
         self.assertEqual(small.faces, sum(len(sky.building_mesh(b).faces) for b in small.buildings))
-        far = max(abs(complex(*b.origin[:2])) for b in small.buildings if b.lod == 2)
-        self.assertTrue(all(abs(complex(*b.origin[:2])) >= far for b in lod1))
-        for b in lod1:
+        near = max(abs(complex(*b.origin[:2])) for b in kept)
+        self.assertTrue(all(abs(complex(*b.origin[:2])) >= near for b in lowered))
+        for b in lowered:
             m = sky.building_mesh(b)
-            self.assertTrue(all(n == 1 for n in directed_edges(
-                [f for f, r in zip(m.faces, m.roles) if r != "glass"]).values()))
+            edges = directed_edges([f for f, r in zip(m.faces, m.roles) if r not in OPEN_ROLES])
+            self.assertTrue(all(n == 1 and (e[1], e[0]) in edges for e, n in edges.items()))
 
     def test_layout_01_scale(self):
         lots = wide_layout()
@@ -532,6 +512,8 @@ class Windows(unittest.TestCase):
 
 class Light(unittest.TestCase):
     def test_grouped_by_floor_not_uniform_noise(self):
+        """Floor grouping per building where the sample is large enough (100+ windows; with
+        nine floors of seven windows the ICC error is about 0.1), and for the whole city."""
         values = []
         for b in CITY.buildings:
             floors = floor_masks(b)
@@ -541,13 +523,16 @@ class Light(unittest.TestCase):
             values.append(icc(groups))
             lit = [x for g in floors.values() for x in g]
             p = sum(lit) / len(lit)
+            mean_run = statistics.mean(r for g in floors.values() for r in runs(g) or [0] if r)
+            self.assertGreater(mean_run, 1.15 / (1 - p), (b.id, mean_run, p))
+            if len(lit) < 100:
+                continue
             fr = [sum(g) / len(g) for g in groups if len(g) >= 6]
             dispersion = statistics.pvariance(fr) / (p * (1 - p) / statistics.mean(len(g) for g in groups))
             self.assertGreater(dispersion, 1.5, (b.id, dispersion))
-            mean_run = statistics.mean(r for g in floors.values() for r in runs(g) or [0] if r)
-            self.assertGreater(mean_run, 1.15 / (1 - p), (b.id, mean_run, p))
-        self.assertGreater(min(values), 0.05)
+            self.assertGreater(values[-1], 0.05, b.id)
         self.assertGreater(statistics.mean(values), 0.15)
+        self.assertGreaterEqual(sum(v > 0.05 for v in values), 0.8 * len(values))
 
     def test_no_repeated_pattern(self):
         """A tiled texture repeats one recognisable floor (3+ lit windows); chance pairs are allowed."""
@@ -579,11 +564,13 @@ class Light(unittest.TestCase):
     def test_moderate_warm_and_cool(self):
         lit = [w for b in CITY.buildings for w in b.windows if w.state != "dark"]
         kelvin = [w.kelvin for w in lit]
-        self.assertTrue(all(2300 <= k <= 7000 for k in kelvin))
+        self.assertTrue(all(1900 <= k <= 7000 for k in kelvin))
         warm = sum(k <= 3300 for k in kelvin) / len(kelvin)
         cool = sum(k >= 4600 for k in kelvin) / len(kelvin)
         self.assertTrue(0.3 <= warm <= 0.75 and 0.1 <= cool <= 0.4, (warm, cool))
-        self.assertTrue(all(0.1 <= w.power <= 2.7 for w in lit))
+        self.assertTrue(all(0.1 <= w.power <= 1.8 for w in lit))
+        home = [w for w in lit if w.kind == "home"]
+        self.assertLessEqual(sum(w.kelvin >= 4600 for w in home) / len(home), 0.12)    # rare cool kitchens
         for k in (2300, 2700, 4000, 6500, 7000):
             r, g, bl = sky.kelvin_rgb(k)
             self.assertAlmostEqual(0.2126 * r + 0.7152 * g + 0.0722 * bl, 1.0, places=6)
@@ -593,6 +580,8 @@ class Light(unittest.TestCase):
 
     def test_rooms_have_depth_cues(self):
         for b in CITY.buildings:
+            if b.lod < 2:
+                continue
             m = MESHES[b.tag]
             for role in ("room",):
                 lit = [f for f, r in zip(m.light, m.roles) if r == role and any(sum(c) > 0 for c in f)]
@@ -609,9 +598,10 @@ class Blender(unittest.TestCase):
         self.assertEqual(len(objs), len(bpy.data.objects))
         self.assertTrue(all(o.name.startswith("03_") and o.data.name.startswith("03_") for o in objs))
         self.assertTrue(all(name.startswith(("03_", "lib_")) for name in bpy.data.materials))
-        shells = [o for o in objs if o.parent is None]
+        shells = [o for o in objs if o.parent is None and o.name != "03_ground"]
         kits = [o for o in objs if o.parent is not None]
         self.assertEqual(len(shells), len(TEN))
+        self.assertEqual([o.name for o in objs if o.parent is None and o not in shells], ["03_ground"])
         self.assertTrue(all(o.rotation_euler == (0.0, 0.0, 0.0) and o.scale == (1.0, 1.0, 1.0) for o in shells))
         users = {}
         for o in kits:
@@ -623,7 +613,7 @@ class Blender(unittest.TestCase):
         self.assertLessEqual(len(users), len(sky.ROOF_KIT))
         self.assertGreater(len(kits), 2 * len(users))
         self.assertTrue(all(len(v) >= 2 for v in users.values()))
-        self.assertEqual(len(bpy.data.meshes), len(shells) + len(users))
+        self.assertEqual(len(bpy.data.meshes), len(shells) + len(users) + 1)
 
     def test_mesh_payload(self):
         bpy, objs, _ = run_build(TEN)
@@ -635,7 +625,7 @@ class Blender(unittest.TestCase):
             self.assertTrue(all(mat is not None for mat in me.materials))
             names = [lay.name for lay in me.layers]
             self.assertIn("UVMap", names)
-            if o.parent is None:
+            if o.parent is None and o.name != "03_ground":
                 self.assertIn(sky.LIGHT_ATTR, names)
                 colors = next(lay.values for lay in me.layers if lay.name == sky.LIGHT_ATTR)
                 self.assertTrue(all(v >= 0.0 for v in colors) and max(colors) > 0.5)
@@ -648,7 +638,7 @@ class Blender(unittest.TestCase):
         self.assertEqual(interior.cycles.emission_sampling, 'NONE')
         emit = [n for n in interior.node_tree.nodes if n.bl_idname == "ShaderNodeEmission"][0]
         self.assertEqual(emit.inputs["Strength"].default_value, sky.WINDOW_RADIANCE)
-        for name in ("03_interior", "03_glazing", "03_beacon"):
+        for name in ("03_interior", "03_glazing", "03_beacon", "03_far_facade", "03_ground"):
             tree = bpy.data.materials[name].node_tree
             out = [n for n in tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial"][0]
             self.assertTrue(any(b is out.inputs["Surface"] for _, b in tree.links))
@@ -704,6 +694,188 @@ class Kit(unittest.TestCase):
         self.assertIsInstance(warnings, list)
 
 
+class Round2(unittest.TestCase):
+    """Second-round review: ground, hero background, far line, screen detail, light groups."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.street = sky.street_params(SPEC)
+        cls.ground_z = cls.street["road_z"] + cls.street["curb"]
+        cls.ground = sky.ground_mesh(CITY, VIEWER, cls.street["street_end_y"], cls.ground_z)
+        cls.bare = sky.plan_city(TEN, SPEC["seed"], VIEW)        # first-round call: no hero cut
+
+    def test_ground_surface(self):
+        m, street_end = self.ground, self.street["street_end_y"]
+        ys = [v[1] for v in m.verts]
+        self.assertAlmostEqual(max(ys), street_end, places=6)
+        self.assertTrue(all(abs(v[2] - self.ground_z) < 1e-6 for v in m.verts))
+        self.assertLessEqual(len(m.faces), 30)
+        self.assertTrue(all(sky._newell([m.verts[i] for i in f])[2] > 0 for f in m.faces))
+        edges = directed_edges(m.faces)
+        self.assertTrue(all(n == 1 for n in edges.values()))
+        half = min(max(abs(v[0]) for v in m.verts if abs(v[1] - y) < 1e-6) for y in set(ys))
+        self.assertGreater(half, max(abs(b.origin[0]) + 0.5 * b.width for b in CITY.buildings))
+        self.assertLess(min(ys), min(b.origin[1] + b.volumes[0].y0 for b in CITY.buildings) - 50)
+
+    def test_nothing_on_the_street_of_04(self):
+        limit = self.street["street_end_y"]
+        for b in CITY.buildings:
+            top = max(v[1] for v in MESHES[b.tag].verts) + b.origin[1]
+            self.assertLessEqual(top, limit - sky.STREET_CLEAR + 1e-6, b.id)
+            self.assertAlmostEqual(b.origin[2], self.ground_z)
+            self.assertLess(b.volumes[0].z0, 0.0)            # the plinth reaches below the ground
+        self.assertLessEqual(max(v[1] for v in self.ground.verts), limit + 1e-9)
+
+    def test_hero_background_dark(self):
+        """Independent check with the contract projection: no lit opening in the dark disk."""
+        hero, radius = measure.HERO["center"], measure.HERO["radius"]
+        for city in (CITY, plan(SPEC["example_lots"]), plan(wide_layout())):
+            boxes = []
+            for b in city.buildings:
+                for w in b.windows:
+                    if w.state == "dark":
+                        continue
+                    v = b.volumes[w.vol]
+                    boxes.append([sky._world(b, v, w.side, s, z) for s, z in
+                                  ((w.s0, w.z0), (w.s1, w.z0), (w.s1, w.z1), (w.s0, w.z1))])
+            for f in range(1, SPEC["frames"] + 1):
+                cx, cy = measure.project(f, hero)
+                depth = hero[1] - contract.pose(f)[1]
+                r = sky.HERO_HALO * radius * SPEC["camera"]["lens"] / (depth * SPEC["camera"]["sensor"]) * measure.WIDTH
+                if not -r < cx < measure.WIDTH + r:
+                    continue
+                for corners in boxes:
+                    pts = [measure.project(f, c, True) for c in corners]
+                    dx = max(min(p[0] for p in pts) - cx, 0.0, cx - max(p[0] for p in pts))
+                    dy = max(min(p[1] for p in pts) - cy, 0.0, cy - max(p[1] for p in pts))
+                    self.assertGreater(dx * dx + dy * dy, r * r, f)
+
+    def test_far_line(self):
+        wide = plan(wide_layout())
+        rows = []
+        for b in wide.buildings:
+            for w in b.windows:
+                y = sky._world(b, b.volumes[w.vol], w.side, 0.5 * (w.s0 + w.s1), 0.5 * (w.z0 + w.z1))[1]
+                rows.append((sky._depth(y), w.fade, w.desat))
+        rows.sort()
+        self.assertTrue(all(a[1] >= b_[1] - 1e-9 and a[2] <= b_[2] + 1e-9 for a, b_ in zip(rows, rows[1:])))
+        self.assertTrue(rows[0][1] == 1.0 and rows[-1][1] < 0.6 and rows[-1][2] > 0.6)
+        line = measure.far_line(sky, wide, sky.WINDOW_RADIANCE)
+        near, far = line["<100 m"], line[">200 m"]
+        self.assertGreater(near[2] - far[2], 0.3)            # saturation drops with distance
+        self.assertGreater(near[1], far[1])                  # so does the window contrast
+        for b in CITY.buildings:
+            depth = sky._depth(b.origin[1] + b.volumes[0].y1)
+            self.assertEqual(b.far, depth > sky.FAR_START)
+            walls = [l for l, r in zip(MESHES[b.tag].light, MESHES[b.tag].roles) if r == "wall"]
+            lifted = max(sum(c) for face in walls for c in face)
+            self.assertTrue(lifted > 0 if b.far else lifted == 0, b.id)
+
+    def test_screen_detail(self):
+        for b in CITY.buildings:
+            want = 2 if b.lod_px >= sky.LOD_PX[0] else 1 if b.lod_px >= sky.LOD_PX[1] else 0
+            self.assertEqual(b.lod, want, b.id)
+        far = plan([dict(id=3, x=0, y=-260, width=30, depth=20, height=40),
+                    dict(id=4, x=60, y=-700, width=30, depth=20, height=40)])
+        self.assertEqual(sorted(b.lod for b in far.buildings), [0, 1])
+        for b in far.buildings:
+            m = sky.building_mesh(b)
+            self.assertEqual(len(m.faces), sky.estimate_faces(b))
+            self.assertFalse({"glass", "frame", "curtain"} & set(m.roles))
+            edges = directed_edges(m.faces)
+            self.assertTrue(all(n == 1 and (e[1], e[0]) in edges for e, n in edges.items()))
+
+    def test_light_groups(self):
+        city = self.bare
+        styles = {}
+        for b in city.buildings:
+            for w in b.windows:
+                if w.state != "dark":
+                    styles[w.style] = styles.get(w.style, 0) + 1
+            rows = {}
+            for w in sorted(b.windows, key=lambda w: (w.vol, sky.SIDE_RANK[w.side], w.s0)):
+                rows.setdefault((w.floor, w.kind), []).append(w)
+            for (floor, kind), ws in rows.items():
+                if kind == "office":
+                    flags = [w.state != "dark" for w in ws]
+                    self.assertLessEqual(max(runs(flags) or [0]), sky.RUN_CAP, (b.id, floor))
+                if kind == "shop":
+                    units = [u for u in sky._runs(ws)]
+                    opened = [all(w.style == "shop" for w in u) and u[0].state != "dark" for u in units]
+                    self.assertFalse(any(a and c for a, c in zip(opened, opened[1:])), (b.id, floor))
+            columns = {}
+            for w in b.windows:
+                if w.kind == "stair":
+                    columns.setdefault((w.vol, w.side, w.col), []).append(w)
+            for ws in columns.values():
+                flags = [w.state != "dark" for w in sorted(ws, key=lambda w: w.floor)]
+                timer = len(runs(flags)) <= 1 and sum(flags) <= 4
+                self.assertTrue(timer or sum(flags) >= 0.6 * len(flags), b.id)
+            homes = [w for w in b.windows if w.kind == "home" and w.state != "dark"]
+            amber = [w for w in homes if w.kelvin <= 2300 and w.style == "lamp"]
+            if len(homes) >= 5:
+                self.assertTrue(1 <= len(amber) <= 3, (b.id, len(amber)))
+        for style in ("strip", "partition", "curtain", "lamp", "ceiling", "shop"):
+            self.assertGreater(styles.get(style, 0), 0, style)
+        self.assertGreater(sum(1 for b in city.buildings for w in b.windows if w.share), 10)
+
+    def test_emission_equal_across_states(self):
+        light = {}
+        for stage in STATES:
+            bpy, objs, _ = run_build(TEN, stage)
+            light[stage] = (bpy.data.materials["03_interior"].node_tree.nodes,
+                            {me.name: next((lay.values for lay in me.layers if lay.name == sky.LIGHT_ATTR), None)
+                             for me in bpy.data.meshes.values()})
+        first = light[STATES[0]][1]
+        self.assertTrue(any(v for v in first.values()))
+        for stage in STATES[1:]:
+            self.assertEqual(light[stage][1], first, stage)
+        strengths = {stage: [n.inputs["Strength"].default_value for n in nodes if n.bl_idname == "ShaderNodeEmission"]
+                     for stage, (nodes, _) in light.items()}
+        self.assertEqual(len({tuple(v) for v in strengths.values()}), 1)
+        self.assertEqual(strengths[STATES[0]], [sky.WINDOW_RADIANCE])
+
+    def test_projection_matches_contract(self):
+        """On the second-round base core.contract.project exists; the module's copy must agree."""
+        project = getattr(contract, "project", None)
+        if project is None:
+            self.skipTest("first-round base: core.contract.project is absent")
+        for f in (1, 81, 145, 208, 288):
+            for point in ((-16.0, -76.0, 12.0), (30.0, -140.0, 0.4), tuple(VIEWER.hero)):
+                mirror = point[1] < 0
+                a, b_ = VIEWER.project(f, point, mirror), project(f, point, mirror=mirror)
+                self.assertAlmostEqual(a[0], b_[0], places=9)
+                self.assertAlmostEqual(a[1], b_[1], places=9)
+
+    def test_first_round_base(self):
+        """No spec.continuity and no contract module: compact fallbacks keep the build working."""
+        import copy
+        old = copy.deepcopy(SPEC)
+        old.pop("continuity", None)
+        self.assertEqual(sky.street_params(old), sky.STREET_FALLBACK)
+        self.assertEqual(sky.make_viewer(old, ROOT).hero, tuple(sky.HERO_FALLBACK["center"]))
+        bpy = fake_bpy()
+        coll = SimpleNamespace(name="03-skyline", objects=SimpleNamespace(linked=[]))
+        coll.objects.link = coll.objects.linked.append
+        result = sky.build(dict(bpy=bpy, scene=SimpleNamespace(), collection=coll, stage="shell", spec=old,
+                                materials=library(bpy), lots=[]))
+        self.assertEqual(result["buildings"], len(old["example_lots"]))
+        self.assertFalse(any("hero" in line for line in result["report"]))   # no contract, no cut
+        ground = bpy.data.meshes["03_ground"]
+        self.assertTrue(all(abs(v[2] - sky.GROUND_Z) < 1e-6 for v in ground.verts))
+
+    def test_screen_estimate(self):
+        """Estimate without glass or Blender (measure.py): centre calm, hero disk dark, top alive."""
+        city = plan(wide_layout())
+        for f in (115, 250, 279):
+            row = measure.measure_frame(sky, city, f, sky.WINDOW_RADIANCE)
+            self.assertLessEqual(row["centre_band_share"], 0.07, row)
+            self.assertLessEqual(row["bright_run_px"], 120, row)
+            self.assertGreaterEqual(row["top15_lit_windows"], 60, row)
+            if row["halo_lit_px"] is not None:
+                self.assertEqual(row["halo_lit_px"], 0, row)
+
+
 # ------------------------------------------------------------------ reflection preview
 def reflection_extent(city, frames=(1, 145, 288)):
     """Visible height range of each front facade in the mirrored contract camera."""
@@ -757,13 +929,21 @@ def _triangles(city):
                     if sum(x * x for x in n) < 1e-12:
                         continue
                     if role in ("beacon",):
-                        shade = ("emit", ((25.0, 0.75, 0.25),) * 3)
+                        shade = ("emit", ((sky.BEACON_RADIANCE, 0.03 * sky.BEACON_RADIANCE, 0.0),) * 3)
                     elif mesh is m and mat == sky.INTERIOR:
                         cl = [light[0], light[i], light[i + 1]]
                         shade = ("emit", tuple(tuple(v * sky.WINDOW_RADIANCE for v in col) for col in cl))
+                    elif mesh is m and b.far and mat == sky.FACADE:
+                        shade = ("emit", (light[0], light[i], light[i + 1]))     # haze lift, strength 1
                     else:
                         shade = ("diffuse", (alb[min(mat, len(alb) - 1)] or 0.3, n))
                     tris.append((a, b_, c_, shade))
+    street = sky.street_params(SPEC)
+    ground = sky.ground_mesh(city, VIEWER, street["street_end_y"], street["road_z"] + street["curb"])
+    for f in ground.faces:
+        pts = [ground.verts[i] for i in f]
+        for i in range(1, len(pts) - 1):
+            tris.append((pts[0], pts[i], pts[i + 1], ("diffuse", (measure.SNOW, (0.0, 0.0, 1.0)))))
     return tris
 
 
@@ -834,10 +1014,11 @@ def _cast(root, order, tris, o, d):
     return hit
 
 
-def preview(frames=(1, 145, 288), width=320, lots=None, crop=(0.0, 0.0, 1.0, 1.0), gain=0.25, tag="reflection"):
-    """Mirror the contract camera in the glass plane y=0 and trace emission only.
+def preview(frames=(1, 145, 288), width=320, lots=None, crop=(0.0, 0.0, 1.0, 1.0), gain=1.0, tag="reflection"):
+    """Mirror the contract camera in the glass plane y=0 and trace the city with its ground.
 
-    crop = (u0, v0, u1, v1) of the frame; gain stands in for glass reflectance and exposure.
+    Shown as the reflection of two glass layers over a dark interior at the shot exposure
+    (the display model of measure.py). crop = (u0, v0, u1, v1); gain scales scene radiance.
     """
     out_dir = ROOT / "build" / "03-skyline"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -859,27 +1040,26 @@ def preview(frames=(1, 145, 288), width=320, lots=None, crop=(0.0, 0.0, 1.0, 1.0
                      (v - 0.5) * cam["sensor"] * 9 / 16 / cam["lens"])
                 hit = _cast(root, order, tris, eye, d)
                 if hit is None:
-                    col = (0.016, 0.024, 0.048) if d[2] < 0 else (0.048, 0.072, 0.16)
+                    col = measure.SKY
                     sky_top += v > 0.75
+                    point = (eye[0] + 1e3 * d[0], eye[1] + 1e3 * d[1], eye[2] + 1e3 * d[2])
                 else:
                     tri, bu, bv = hit
-                    kind, data = tris[tri][3]
+                    a, b_, c_, (kind, data) = tris[tri]
+                    point = tuple(a[k] + bu * (b_[k] - a[k]) + bv * (c_[k] - a[k]) for k in range(3))
                     if kind == "emit":
                         col = tuple((1 - bu - bv) * data[0][k] + bu * data[1][k] + bv * data[2][k] for k in range(3))
-                        if sum(col) > 0.3:
+                        if sum(col) > 0.03:
                             lit += 1
                             warm += col[0] > 4.0 * col[2]          # below about 3400 K
                             cool += col[0] < 2.0 * col[2]          # above about 4500 K
                     else:
                         albedo, n = data
                         ln = math.sqrt(sum(c * c for c in n))
-                        up = max(0.0, n[2] / ln)
-                        col = tuple(albedo * c * (0.25 + 0.75 * up) for c in (0.048, 0.064, 0.12))
-                for c in col:
-                    c *= gain
-                    c = c / (1.0 + c)
-                    c = 12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
-                    pixels.append(max(0, min(255, int(round(c * 255)))))
+                        col = tuple(albedo * c * (0.35 + 0.65 * max(0.0, n[2] / ln)) for c in measure.SKY)
+                mirrored = (point[0], -point[1], point[2])
+                pixels += measure.display(tuple(gain * c for c in col), measure.reflectance(f, point if
+                                                                                              point[1] < 0 else mirrored))
         ppm = out_dir / ("%s_f%03d.ppm" % (tag, f))
         ppm.write_bytes(b"P6 %d %d 255\n" % (width, height) + bytes(pixels))
         png = ppm.with_suffix(".png")
@@ -909,11 +1089,11 @@ def fuzz(trials=40):
             lots.append(dict(id=i + 1 + 100 * r.randrange(3), x=x + w / 2, y=-61 - d / 2 - r.uniform(0, 80),
                              width=w, depth=d, height=h))
             x += w + r.uniform(2, 12)
-        city = sky.plan_city(lots, r.randrange(1, 10 ** 6), VIEW)
+        city = sky.plan_city(lots, r.randrange(1, 10 ** 6), VIEW, viewer=VIEWER)
         for b in city.buildings:
             buildings += 1
             m = sky.building_mesh(b)
-            solid = [f for f, role in zip(m.faces, m.roles) if role != "glass"]
+            solid = [f for f, role in zip(m.faces, m.roles) if role not in OPEN_ROLES]
             edges = directed_edges(solid)
             if any(n != 1 or (e[1], e[0]) not in edges for e, n in edges.items()):
                 bump(hard, "open or doubled edge")
