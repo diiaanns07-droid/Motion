@@ -385,7 +385,10 @@ class Round2(unittest.TestCase):
         f = M.folds(BY_NAME["06_throw"])
         self.assertIn(f["folds"], (2, 3))
         self.assertGreater(max(f["widths_m"]) / min(f["widths_m"]), 1.5)
-        self.assertGreater(f["hem_rise_mm"], 75.0)
+        # Round 3 asks for two short folds instead of three long ones: the hem keeps its
+        # 70 mm slant and must lift where each fold takes up cloth (was: total rise > 75 mm).
+        self.assertGreater(f["hem_rise_mm"], 65.0)
+        self.assertTrue(f["hem_lift_mm"] and min(f["hem_lift_mm"]) > 8.0, f)
         gaps = M.throw_gaps(U, BY_NAME["06_throw"], BY_NAME)
         for zone in ("arm top", "outer face"):
             self.assertGreaterEqual(gaps[zone]["min_mm"], 1.0, zone)
@@ -428,6 +431,164 @@ class Round2(unittest.TestCase):
         self.assertLess(tris(HOME), 200000)
         hidden = [p for p in HOME if p["name"].startswith(("06_table_leg", "06_table_foot"))]
         self.assertLess(tris(hidden), 2720)
+
+
+def _nearest(points, cell=0.01):
+    grid = defaultdict(list)
+    for p in points:
+        grid[tuple(int(math.floor(c / cell)) for c in p)].append(p)
+
+    def query(q, reach=1):
+        key = tuple(int(math.floor(c / cell)) for c in q)
+        best = float("inf")
+        for dx in range(-reach, reach + 1):
+            for dy in range(-reach, reach + 1):
+                for dz in range(-reach, reach + 1):
+                    for p in grid.get((key[0] + dx, key[1] + dy, key[2] + dz), ()):
+                        best = min(best, math.dist(p, q))
+        return best
+    return query
+
+
+class Round3(unittest.TestCase):
+    """Round 3: contact, load print, pillow face, two-layer throw, lamp fixing, relief."""
+
+    def local_seat(self, v):
+        seat = BY_NAME["06_sofa_seat_R"]["solid"]
+        return U._apply(U._transpose(seat["rot"]), U._sub(v, seat["loc"]))
+
+    def test_near_seat_load_print_is_asymmetric_and_within_allowance(self):
+        seat = BY_NAME["06_sofa_seat_R"]
+        local = [self.local_seat(v) for v in seat["verts"]]
+        top = max(p[2] for p in local)
+        cx, cy = U.IMPRINT["centre"]
+        region = [p for p in local if math.hypot(p[0] - cx, p[1] - cy) < 0.25 and p[2] > 0.12]
+        deepest = min(region, key=lambda p: p[2])
+        depth = top - deepest[2]
+        self.assertGreater(depth, 0.015)
+        self.assertLess(depth, 0.025)  # allowance: one seventh of the 175 mm cushion
+        # Asymmetric: the deepest point sits off the nominal centre along the long axis.
+        self.assertGreater(math.hypot(deepest[0] - cx, deepest[1] - cy), 0.025)
+        # The front roll dips in front of the print: the top welt is lower there.
+        cord = BY_NAME["06_sofa_seat_R_welt"]["verts"]
+        front = [self.local_seat([sum(cord[i + j][k] for j in range(10)) / 10 for k in range(3)])
+                 for i in range(0, len(cord), 10)]
+        front = [c for c in front if c[2] > 0.1 and c[1] < -0.5]
+        near = min(c[2] for c in front if abs(c[0] - cx) < 0.06)
+        far = max(c[2] for c in front if c[0] > 0.4)
+        self.assertGreater(far - near, 0.003)
+        self.assertAlmostEqual(min(p[2] for p in local), 0.0, places=6)
+
+    def test_pillow_face_bulges_creases_and_uneven_corners(self):
+        f = U.PILLOW_FACE
+        half, thick = 0.20, 0.13
+        warp = U.pillow_shape(half, thick, U._rng(7, "x"), "stuffed", face=f)
+        front, back = warp((0.0, 0.0, 1e-3))[2], -warp((0.0, 0.0, -1e-3))[2]
+        self.assertGreater(front / back, 1.3)
+        cx, cy = f["corner"][0] * half, f["corner"][1] * half
+
+        def height(angle, dist):
+            a = math.radians(angle)
+            return warp((cx + dist * math.cos(a), cy + dist * math.sin(a), 1e-3))[2]
+
+        between = 0.5 * (f["creases"][0] + f["creases"][1])
+        for crease in f["creases"]:
+            self.assertGreater(height(between, 0.06) - height(crease, 0.06), 0.002)
+        tips = [warp((sx * half, sy * half, 0.0))[1] - sy * half
+                for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1))]
+        self.assertGreater(max(tips) - min(tips), 0.006)
+
+    def test_seams_follow_their_cushions(self):
+        """No flying welts: every cord centre stays within 6 mm of its cushion surface."""
+        for p in HOME:
+            if not p["welt"]:
+                continue
+            body = BY_NAME[p["mount"]]
+            near = _nearest(body["verts"])
+            v = p["verts"]
+            worst = max(near([sum(v[i + j][k] for j in range(10)) / 10 for k in range(3)])
+                        for i in range(0, len(v), 10))
+            self.assertLess(worst, 0.006, p["name"])
+
+    def test_throw_two_layers_double_edge_and_taut_bend(self):
+        throw = BY_NAME["06_throw"]
+        comps = sorted(components(throw["faces"]), key=lambda c: min(min(f) for f in c))
+        self.assertEqual(len(comps), 3)  # lower layer, upper layer, rounded fold
+        layer = lambda c: [throw["verts"][i] for f in c for i in f]
+        under, over = layer(comps[0]), layer(comps[1])
+        stagger = min(v[1] for v in over) - min(v[1] for v in under)
+        self.assertGreater(stagger, 0.005)
+        self.assertLess(stagger, 0.012)
+        # Wide taut break over the outer cord: no folds yet, so every row of the upper layer's
+        # outer face runs straight across the width there (rows of 33 face points per ring).
+        cols, ring = 33, 2 * 33 + 2 * 3
+        count = len({i for f in comps[0] for i in f})
+        rows = (count - 2) // ring
+        spreads = []
+        for height in (0.44, 0.46, 0.48):
+            across = []
+            for j in range(2, cols - 2):
+                col = [throw["verts"][count + i * ring + j] for i in range(rows)]
+                for a, b in zip(col, col[1:]):
+                    if a[0] > 2.385 and b[0] > 2.385 and (a[2] - height) * (b[2] - height) <= 0 and a[2] != b[2]:
+                        across.append(a[0] + (b[0] - a[0]) * (height - a[2]) / (b[2] - a[2]))
+                        break
+            spreads.append(max(across) - min(across))
+        self.assertLess(max(spreads), 0.003, spreads)
+        gaps = M.throw_gaps(U, throw, BY_NAME)
+        self.assertLessEqual(gaps["seat"]["min_mm"], 3.0)
+        self.assertGreaterEqual(gaps["seat"]["min_mm"], 1.0)
+
+    def test_lamp_tube_stands_in_its_cup_and_clears_the_ball(self):
+        co, ci, c0, floor, c1 = U.LAMP["cup"]
+        tube = BY_NAME["06_lamp_diffuser"]
+        lo, hi = U.bounds(tube["verts"])
+        self.assertAlmostEqual(lo[2], floor - U.OVERLAP, places=6)
+        radius = 0.5 * (hi[0] - lo[0])
+        self.assertLess(radius, ci)
+        self.assertGreater(radius, ci - 0.001)
+        self.assertLess(c1 - lo[2], 0.03)  # the cup hides only the lowest 2 cm of the tube
+        gaps = M.lamp_and_ball(HOME)
+        self.assertGreater(min(gaps.values()), 30.0)
+
+    def test_relief_elements_are_pinned_and_close_to_their_support(self):
+        layers = [(c, sz, back, thick) for _, _, c, sz, _, thick, back, _ in U.RELIEF_PLANES]
+        d = U.RELIEF_DISC
+        layers.append((d["centre"], (2 * d["radius"],) * 2, d["back"], d["thick"]))
+        for centre, size, back, thick in layers:
+            pins = [pin for pin in U.RELIEF_PINS if abs(pin[0] - centre[0]) < 0.5 * size[0]
+                    and abs(pin[1] - centre[1]) < 0.5 * size[1] and abs(pin[2] - back) < 1e-9]
+            self.assertGreaterEqual(len(pins), 2 if size[0] > 0.3 and size[1] > 0.3 else 1, centre)
+            self.assertLessEqual(back, 0.040)
+        # Layers never cut into the one behind them where they overlap.
+        for a in layers:
+            for b in layers:
+                ox = abs(a[0][0] - b[0][0]) < 0.5 * (a[1][0] + b[1][0])
+                oz = abs(a[0][1] - b[0][1]) < 0.5 * (a[1][1] + b[1][1])
+                if a is not b and ox and oz and a[2] > b[2]:
+                    self.assertGreater(a[2] - (b[2] + b[3]), 0.0015)
+
+    def test_closeup_camera_matches_shared_reference(self):
+        # Ornament UV printed by tools/check_extension.py on the round 3 base.
+        for frame, uv in ((279, (0.57699, 0.53509)), (320, (0.55813, 0.53342)),
+                          (352, (0.52440, 0.51641)), (372, (0.50141, 0.50142)), (432, (0.5, 0.5))):
+            u, v, _, _ = M.view(frame, M.HERO)
+            self.assertAlmostEqual(u, uv[0], places=4)
+            self.assertAlmostEqual(v, uv[1], places=4)
+
+    def test_acceptance_frames_and_nearest_seam(self):
+        seam = M.nearest_seam(HOME)
+        self.assertEqual(sorted(seam), list(M.KEY3))
+        for f, info in seam.items():
+            self.assertAlmostEqual(info["px_1920"], 2 * info["px_960"], delta=0.02)
+            self.assertGreater(info["px_960"], 1.0, f)
+        widths = M.widths3(HOME)
+        for group in ("sofa", "throw", "pillow"):
+            self.assertIn(320, widths[group])
+
+    def test_round3_triangle_budget(self):
+        self.assertLess(tris(HOME), 200000)
+        self.assertLess(tris(FINISH), 3000)
 
 
 # ---------------------------------------------------------------- fake bpy for build(ctx)

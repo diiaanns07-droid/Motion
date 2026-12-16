@@ -3,6 +3,7 @@
 python units/06-furniture/measure.py                      # current build.py
 python units/06-furniture/measure.py --module OLD.py      # any earlier build.py, e.g. round 1
 python units/06-furniture/measure.py --set THROW_STYLE=waves   # a compared variant
+python units/06-furniture/measure.py --compare OLD.py      # silhouette shift against OLD.py
 Standard library only. Widths are projected silhouettes clipped to each stage's span on the
 contract camera (no occlusion); softness figures are computed on the generated meshes.
 """
@@ -19,8 +20,52 @@ sys.path.insert(0, str(HERE.parents[1] / "core"))
 from contract import SPEC, pose, spans  # noqa: E402  (old and new bases both provide these)
 
 FRAMES = (173, 207, 235, 250, 279, 288)
+KEY3 = (235, 279, 288, 320, 342, 372)  # round 3 acceptance frames, 289+ only in home
 WIDTH, HEIGHT = 1920, 1080
 STAGE_OF = {"island": ("finish", "home"), "console": ("finish", "home")}
+C = SPEC.get("continuity", {})
+HERO = tuple(C.get("hero", {}).get("center", (3.40, 2.38, 1.34)))
+HERO_R = C.get("hero", {}).get("radius", 0.085)
+
+try:  # round 3 base: the shared close-up camera
+    from extension import camera_at as _camera_at  # noqa: E402
+except ImportError:  # old base: the formula published in the round 3 brief
+    _camera_at = None
+
+
+def camera(frame):
+    """(eye, forward, shift, lens mm) for 1..432; 289..432 is the home close-up."""
+    hold, last = 288, 432
+    x, y, z, shift = pose(min(frame, hold))
+    if frame <= hold:
+        return (x, y, z), (0.0, 1.0, 0.0), shift, SPEC["camera"]["lens"]
+    if _camera_at is not None:
+        eye, forward, shift, lens, _ = _camera_at(frame)
+        return eye, forward, shift, lens
+    a, b = (3.98, -1.86, 1.43), (3.465, 1.842, 1.36)
+    t = (frame - hold) / (last - hold)
+    u = t ** 3 * (10 - 15 * t + 6 * t * t)
+    d0, d1 = math.dist(a, HERO), math.dist(b, HERO)
+    p = (d0 - d0 * (d1 / d0) ** u) / (d0 - d1)
+    bend = math.sin(math.pi * p) ** 2
+    eye = tuple(a[i] + (b[i] - a[i]) * p + (-0.30, 0.0, 0.09)[i] * bend for i in range(3))
+    k = 1 - (1 - u) ** 4
+    to = _unit([HERO[i] - eye[i] for i in range(3)])
+    forward = _unit([(0.0, 1.0, 0.0)[i] + (to[i] - (0.0, 1.0, 0.0)[i]) * k for i in range(3)])
+    return eye, tuple(forward), -0.18706 * (1 - k), 32.0 + 19.0 * u
+
+
+def view(frame, p, width=WIDTH):
+    """Image fraction (u, v) from the top left, depth along the axis, and px per metre."""
+    eye, fwd, shift, lens = camera(frame)
+    right = _unit([fwd[1], -fwd[0], 0.0])
+    up = [right[1] * fwd[2] - right[2] * fwd[1], right[2] * fwd[0] - right[0] * fwd[2],
+          right[0] * fwd[1] - right[1] * fwd[0]]
+    d = [p[i] - eye[i] for i in range(3)]
+    depth = sum(d[i] * fwd[i] for i in range(3))
+    k = lens / (SPEC["camera"]["sensor"] * depth)
+    return (0.5 - shift + sum(d[i] * right[i] for i in range(3)) * k,
+            0.5 - sum(d[i] * up[i] for i in range(3)) * k * 16 / 9, depth, k * width)
 
 
 def load(path):
@@ -153,9 +198,12 @@ def top_line(part, axis=0, bins=16):
 def folds(throw):
     """Gravity folds along the hem: runs where the outer surface stands more than 2 mm off
     its lowest line, with their widths across the throw and their depth."""
-    v = throw["verts"]
-    rows, cols = throw.get("grid") or (len(v) // 2 // 49, 48)
-    hem = [v[j * rows + rows - 1] for j in range(cols + 1)]
+    if throw.get("hem"):
+        hem = throw["hem"]  # round 3: outer face of the upper layer along the hem
+    else:
+        v = throw["verts"]
+        rows, cols = throw.get("grid") or (len(v) // 2 // 49, 48)
+        hem = [v[j * rows + rows - 1] for j in range(cols + 1)]
     base = min(p[0] for p in hem)
     runs, start = [], None
     for j, p in enumerate(hem + [None]):
@@ -166,8 +214,21 @@ def folds(throw):
             seg = hem[start:j]
             runs.append((round(seg[-1][1] - seg[0][1], 3), round(1000 * (max(q[0] for q in seg) - base), 1)))
             start = None
+    # Hem lift at each fold: highest hem point of the run above the straight hem line
+    # through the run's two ends (the slanted cut of the throw).
+    lifts, start = [], None
+    for j, p in enumerate(hem + [None]):
+        lifted = p is not None and p[0] - base > 0.002
+        if lifted and start is None:
+            start = j
+        if not lifted and start is not None:
+            a, b = hem[max(start - 1, 0)], hem[min(j, len(hem) - 1)]
+            line = lambda q: a[2] + (b[2] - a[2]) * (q[1] - a[1]) / ((b[1] - a[1]) or 1.0)
+            lifts.append(round(1000 * max(q[2] - line(q) for q in hem[start:j]), 1))
+            start = None
     return dict(folds=len(runs), widths_m=[r[0] for r in runs], depths_mm=[r[1] for r in runs],
-                hem_rise_mm=round(1000 * (max(p[2] for p in hem) - min(p[2] for p in hem)), 1))
+                hem_rise_mm=round(1000 * (max(p[2] for p in hem) - min(p[2] for p in hem)), 1),
+                hem_lift_mm=lifts)
 
 
 def throw_gaps(U, throw, by):
@@ -176,9 +237,11 @@ def throw_gaps(U, throw, by):
     half = len(v) // 2
     solids = [by[n]["solid"] for n in throw.get("drapes", []) if by[n].get("solid")]
     zones = {"seat": [], "arm top": [], "inner face": [], "outer face": []}
-    for i in range(0, half, 3):
-        top, low = v[i], v[half + i]
-        d = _unit([top[k] - low[k] for k in range(3)])
+    if throw.get("probe"):  # round 3: underside of the lower layer with its outward normal
+        pairs = throw["probe"]
+    else:
+        pairs = [(v[half + i], _unit([v[i][k] - v[half + i][k] for k in range(3)])) for i in range(0, half, 3)]
+    for low, d in pairs:
         hit = None
         for step in range(1, 61):
             t = step * 0.001
@@ -235,6 +298,111 @@ def air_above_back(U, home):
             for f in (250, 279, 288)}
 
 
+def nearest_seam(home):
+    """Projected welt diameter at 960 and 1920 px on each acceptance frame (nearest cord)."""
+    welts = [p for p in home if p["welt"]]
+    out = {}
+    for f in KEY3:
+        best = None
+        for p in welts:
+            v = p["verts"]
+            for i in range(0, len(v), 10):
+                c = [sum(v[i + j][k] for j in range(10)) / 10 for k in range(3)]
+                r = math.dist(c, v[i])
+                u, w, depth, ppm = view(f, c)
+                if depth <= 0.05 or not (0.0 <= u <= 1.0 and 0.0 <= w <= 1.0):
+                    continue
+                if f <= 288 and "home" not in spans(f):
+                    continue
+                if f <= 288:
+                    a, b = spans(f)["home"]
+                    if not a <= u <= b:
+                        continue
+                if best is None or depth < best[0]:
+                    best = (depth, p["name"], 2 * r * ppm)
+        if best:
+            out[f] = dict(cord=best[1][3:], depth_m=round(best[0], 3),
+                          px_960=round(best[2] / 2, 2), px_1920=round(best[2], 2))
+    return out
+
+
+def lamp_and_ball(home, frames=range(320, 373, 4)):
+    """Clear px at 960 between the projected ornament disc and the lamp shade outline."""
+    shade = [v for p in home if p["name"] in ("06_lamp_diffuser", "06_lamp_cup") for v in p["verts"][::3]]
+    if not shade:
+        return None
+    out = {}
+    for f in list(frames) + [372]:
+        u, w, depth, ppm = view(f, HERO, 960)
+        radius = HERO_R * ppm
+        pts = [view(f, v, 960) for v in shade]
+        hull = convex_hull([(a * 960, b * 540) for a, b, _, _ in pts])
+        centre = (u * 960, w * 540)
+        gap = min(_seg_dist(centre, a, b) for a, b in zip(hull, hull[1:] + hull[:1]))
+        inside_hull = _point_in(centre, hull)
+        out[f] = round((-gap if inside_hull else gap) - radius, 1)
+    return out
+
+
+def _seg_dist(p, a, b):
+    vx, vy = b[0] - a[0], b[1] - a[1]
+    t = max(0.0, min(1.0, ((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / (vx * vx + vy * vy or 1.0)))
+    return math.hypot(p[0] - a[0] - t * vx, p[1] - a[1] - t * vy)
+
+
+def _point_in(p, poly):
+    inside = False
+    for (x1, y1), (x2, y2) in zip(poly, poly[1:] + poly[:1]):
+        if (y1 > p[1]) != (y2 > p[1]) and p[0] < x1 + (p[1] - y1) * (x2 - x1) / (y2 - y1):
+            inside = not inside
+    return inside
+
+
+def widths3(parts):
+    """Silhouette widths in px at 1920 on the acceptance frames (home after 288)."""
+    table = {}
+    for name, members in groups(parts).items():
+        pts = [v for p in members for v in p["verts"][::5]]
+        for f in KEY3:
+            uv = [view(f, v) for v in pts]
+            uv = [(a, b) for a, b, depth, _ in uv if depth > 0.05]
+            if not uv:
+                continue
+            lo, hi = 0.0, 1.0
+            if f <= 288:
+                if "home" not in spans(f) and name not in STAGE_OF:
+                    continue
+                lo, hi = spans(f).get("home", (0.0, 1.0))
+            u0, u1 = min(a for a, _ in uv), max(a for a, _ in uv)
+            v0, v1 = min(b for _, b in uv), max(b for _, b in uv)
+            w = (min(u1, hi, 1.0) - max(u0, lo, 0.0)) * WIDTH
+            h = (min(v1, 1.0) - max(v0, 0.0)) * HEIGHT
+            if w > 0 and h > 0:
+                table.setdefault(name, {})[f] = (round(w), round(h))
+    return table
+
+
+def compare(old_path, new_path=None, names=None):
+    """Largest vertex shift of matching parts between two module versions, in mm and in px
+    at 960 and 1920 on frames 279, 288, 320 and 342 (projected at the shifted vertex). It is
+    an upper bound of how far the projected silhouette can move."""
+    old, new = load(old_path), load(new_path or HERE / "build.py")
+    a = {p["name"]: p for p in old.plan("home")}
+    b = {p["name"]: p for p in new.plan("home")}
+    out = {}
+    for name in names or sorted(set(a) & set(b)):
+        va, vb = a[name]["verts"], b[name]["verts"]
+        if len(va) != len(vb):
+            out[name[3:]] = "topology changed (%d -> %d vertices)" % (len(va), len(vb))
+            continue
+        shift, at = max((math.dist(p, q), q) for p, q in zip(va, vb))
+        if shift < 1e-6:
+            continue
+        px = {f: round(shift * view(f, at, 960)[3], 2) for f in (279, 288, 320, 342)}
+        out[name[3:]] = dict(mm=round(1000 * shift, 1), px_960=px, px_1920={f: round(2 * v, 2) for f, v in px.items()})
+    return out
+
+
 def report(path=None, overrides=()):
     U = load(path or HERE / "build.py")
     for key, value in overrides:
@@ -268,6 +436,9 @@ def report(path=None, overrides=()):
     out["widths_px"] = widths(home)
     finish = U.plan("finish")
     out["widths_px_finish"] = widths(finish)
+    out["round3_widths_px"] = widths3(home)
+    out["round3_nearest_seam"] = nearest_seam(home)
+    out["round3_lamp_ball_gap_px960"] = lamp_and_ball(home)
     return out
 
 
@@ -277,7 +448,13 @@ if __name__ == "__main__":
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
                     help="override a module constant, e.g. PILLOW_STYLE=dome")
+    ap.add_argument("--compare", type=Path, metavar="OLD.py",
+                    help="report the largest silhouette shift of every part against OLD.py")
     args = ap.parse_args()
+    if args.compare:
+        result = compare(args.compare, args.module)
+        print(json.dumps(result, indent=1, ensure_ascii=False))
+        raise SystemExit(0)
     result = report(args.module, [tuple(item.split("=", 1)) for item in args.set])
     if args.json:
         print(json.dumps(result, indent=1, ensure_ascii=False))
