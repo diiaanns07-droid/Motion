@@ -1,6 +1,13 @@
 """12 · Sound environment: procedural winter ambience for Motion/01, standard library only.
 
-    python units/12-sound/sound.py            ->  build/ambience.wav (48 kHz, stereo, PCM16)
+    python units/12-sound/sound.py               ->  build/ambience.wav          (4.8 s, 230400 samples)
+    python units/12-sound/sound.py --extended    ->  build/ambience-extended.wav (7.2 s, 345600 samples)
+
+Round 3: the first phrase settles and ends on its own at frame 288, where the player
+waits in silence for as long as the viewer likes; after the touch on the gold
+ornament a separate phrase (frames 289..432) moves from the muffled street to a very
+close glass resonance and one slightly inharmonic chime at frame 352. The pause is
+never written into the file.
 
 Round 2. One car on the shared street trajectory (core.contract.car_origin with
 spec continuity.street, or the identical fallback on a round-1 base), heard from
@@ -44,15 +51,37 @@ CTRL = 48                      # control block: 1 ms
 SOUND_SPEED = 328.0            # m/s in winter air, about -5 C
 AIR_DB_PER_M = 0.09            # absorption at 8 kHz in cold humid air, dB per metre
 OUT = ROOT / "build" / "ambience.wav"
+OUT_EXTENDED = ROOT / "build" / "ambience-extended.wav"
 
 # hyperframes-sound §5: true peak at -1 dBTP or lower (kept 0.5 dB under), mix around -16..-14 LUFS.
 TARGET_LUFS = -16.0
 CEILING_DBTP = -1.5
 # hyperframes-sound §4 and the direction's one main accent: the string, 3-6 dB over everything else.
-HIT_DB = {"string": 4.0}
+HIT_DB = {"string": 5.0}
 CAR_UNDER_STREET_DB = -2.0     # the distant car never rises above the street bed; -2 dB where it is most exposed
-FADE = (0.030, 0.300)          # raised-cosine edges in seconds; the first and last samples are exactly zero
+# Junction at frame 288/289: release of the first phrase, attack of the second (seconds, raised cosine).
+# Compared with (0.30, 0.04) on the same seed; see NOTES.md, Round 3.
+JUNCTION = {"release": 0.80, "attack": 0.25}
+FADE = (0.030, JUNCTION["release"])   # edges of the first phrase; its first and last samples are exactly zero
+SETTLE_DB = -8.0               # the beds settle under the string from its attack: the room calms down
+SETTLE_UNTIL = 250.0           # frame by which the room has calmed (round-three.md: 250, 279, 288)
+CHIME_CLEAR_DB = 3.0           # in 50 ms windows the pane's swell stays this far under the chime: one accent
 
+# continuity.marks of the round-3 spec (60 fps frames). Used only on a base that predates them.
+MARKS_FALLBACK = {"drawing_center": 81.248, "finish_center": 144.5, "home_center": 207.752,
+                  "string_attack": 207.752, "hold": 288, "closeup_first": 289, "chime": 352, "closeup_last": 432}
+GLASS_CROSSING = 342.5         # the camera centre passes both glass planes between 342 and 343 (round-three.md)
+# The phrase after the touch: muffled street -> very close glass -> one chime; levels follow the first phrase.
+CONT = {"release": 0.40, "street_floor": 0.15, "street_fade": (295.0, 348.0), "string_level": 0.7,
+        "string_fade": (0.6, 2.0), "near_floor": 0.08, "near_width": (9.0, 4.0), "resonance_db": -5.0,
+        "room_end_db": -9.0, "lift_db": 6.0}
+# Modes of the pane heard from a few centimetres: slightly inharmonic, around D5; Hz and relative level.
+GLASS_MODES = ((587.3, 1.0), (884.6, 0.7), (1398.0, 0.5), (2013.0, 0.32), (2661.0, 0.2))
+GLASS_Q = 90.0
+# The gold ornament's chime: thin, a stiff-bar stretch of the partials, two close modes per partial.
+CHIME = {"hz": 1174.66, "inharmonicity": 0.004, "t60": 2.4, "attack": 0.002, "split": 0.0004,
+         "amps": (1.0, 0.3, 0.16, 0.08, 0.04)}
+CHIME_DB = 5.0                 # hyperframes-sound §4: the one accent of the second phrase, 3-6 dB over its bed
 # continuity.street of the round-2 spec. Used only on a base that predates it.
 STREET_FALLBACK = {"car_x_frame1": -15.5, "speed_kmh": 20.0, "direction": 1, "lane_y": -24.25, "road_z": -0.45}
 CAR_SOURCE = {"rpm": 1300.0, "tyre_hz": 700.0, "splash_hz": 2600.0}
@@ -74,7 +103,7 @@ STRING = {"hz": 146.832, "edge": 2.4, "attack": 0.006, "inharmonicity": 0.00018,
           "detune_cents": (0.25, 0.45), "knock_db": -30.0}
 # The tyre band of the car steps aside around the string's attack.
 DUCK = {"mode": "band", "depth_db": -9.0, "band": (120.0, 1500.0), "lead": 0.15, "hold": 0.30, "release": 0.60}
-WIND = {"base": 4.5, "gust": 0.75, "slow": 0.45, "fast": 0.22, "gain": 10.0 ** (-1.5 / 20.0)}
+WIND = {"base": 4.5, "gust": 0.75, "slow": 0.45, "fast": 0.22, "gain": 10.0 ** (-3.0 / 20.0)}
 # Seconds kept free of gust peaks around each cue.
 CLEAR = {"post": 0.25, "string": (0.55, 0.70), "car": 0.45}
 # Repeated gusts rotate through distinct takes (hyperframes-sound §4); tilt moves the band, Hz.
@@ -88,18 +117,27 @@ TAKES = (
 # ---------------------------------------------------------------- clock and contract
 
 class Timeline:
-    """Control-rate view of the shot: one point per millisecond, frames on the 60 fps clock."""
+    """Control-rate view of a phrase: one point per millisecond, frames on the 60 fps clock.
 
-    def __init__(self):
-        fps, frames = SPEC["fps"], SPEC["frames"]
+    The first phrase starts at frame 1 and uses the stage shares from spans; the phrase
+    after the touch (home=True) stays in home, spans is not extended past the hold.
+    """
+
+    def __init__(self, first=1.0, frames=None, home=False):
+        fps = SPEC["fps"]
+        frames = SPEC["frames"] if frames is None else frames
         if frames * RATE % fps:
             raise ValueError("the frame grid must land on whole samples")
         self.n = frames * RATE // fps
+        self.first = first
         self.duration = self.n / RATE
         self.times = [j * CTRL / RATE for j in range(self.n // CTRL + 2)]
-        self.frames = [1.0 + t * fps for t in self.times]
+        self.frames = [first + t * fps for t in self.times]
         states = SPEC["panes"]["states"]
-        self.shares = [{s: b - a for s, (a, b) in contract.spans(f).items()} for f in self.frames]
+        if home:
+            self.shares = [{states[-1]: 1.0} for _ in self.frames]
+        else:
+            self.shares = [{s: b - a for s, (a, b) in contract.spans(f).items()} for f in self.frames]
         index = {s: i / (len(states) - 1) for i, s in enumerate(states)}
         # 0 while only shell is on screen, 1 once home fills the frame
         self.cozy = [sum(v * index[s] for s, v in sh.items()) for sh in self.shares]
@@ -151,6 +189,17 @@ def frame_time(frame):
 
 def frame_sample(frame):
     return round(frame_time(frame) * RATE)
+
+
+def marks():
+    """(marks, source): continuity.marks of the spec, or the identical fallback."""
+    m = SPEC.get("continuity", {}).get("marks")
+    return (dict(m), "continuity.marks") if m else (dict(MARKS_FALLBACK), "fallback for an older base")
+
+
+def smootherstep(x):
+    x = min(1.0, max(0.0, x))
+    return x * x * x * (x * (6.0 * x - 15.0) + 10.0)
 
 
 # ---------------------------------------------------------------- the street
@@ -493,12 +542,13 @@ def glass_bed(tl, rng, state):
     return out
 
 
-def car(tl, rng, path):
+def car(tl, rng, path, near=None):
     """The car rendered at the car and carried to the camera through a delay line.
 
     A wet road at 20 km/h: a soft tyre hush, a little splash, an engine near 1300 rpm that
     radiates more to the front. Delay r/c gives the Doppler glide, 1/r the level, a one-pole
-    matched to the air absorption at 8 kHz the distance, the azimuth the pan.
+    matched to the air absorption at 8 kHz the distance, the azimuth the pan. near is the
+    reference distance for the level (the first phrase's closest point when continuing).
     """
     pre = int(max(path["delay"])) + 8
     m = tl.n + pre
@@ -515,7 +565,7 @@ def car(tl, rng, path):
     road = [a + 0.35 * b for a, b in zip(tyre, splash)]
     delay = tl.ramp(path["delay"])
     road, engine = read_delayed(road, delay, pre), read_delayed(engine, delay, pre)
-    near = min(path["r"])
+    near = min(path["r"]) if near is None else near
     g_road = tl.ramp([near / r * (1.0 + 0.12 * abs(c)) for r, c in zip(path["r"], path["facing"])])
     g_engine = tl.ramp([0.6 * near / r * (1.0 + 0.35 * c) for r, c in zip(path["r"], path["facing"])])
     y = [a * ga + b * gb for a, ga, b, gb in zip(road, g_road, engine, g_engine)]
@@ -583,17 +633,18 @@ def room(tl, rng, glass):
     return out
 
 
-def string(tl, rng, attack):
+def string(n, rng, attack):
     """The first string: one piano note (D3) struck softly at time attack, centred.
 
     A 6 ms felt rise and a faint felt-and-key knock instead of a swell. Stiff-string partials,
     each as two unison strings a fraction of a cent apart; the second one decays three
     times slower and carries mostly the low partials, so the tail turns warm and the beating
     stays barely audible. Close room reflections only above 700 Hz: the low partials that
-    carry the pitch stay dry and exactly in the middle.
+    carry the pitch stay dry and exactly in the middle. n is the length of the timeline: the
+    same stream rendered longer continues the very same note (its tail after the touch).
     """
     onset = round(attack * RATE)
-    m = tl.n - onset
+    m = n - onset
     f0, stiffness, t60 = STRING["hz"], STRING["inharmonicity"], STRING["t60"]
     note = [0.0] * m
     p = 1
@@ -624,11 +675,72 @@ def string(tl, rng, attack):
     return [add(centre, taps(send, pattern)) for pattern in ROOM_TAPS]
 
 
+def settle(tl, attack_frame, until=SETTLE_UNTIL):
+    """Bed gain per control point: 1 until the string's attack, then a smooth fall of
+    SETTLE_DB until the given frame, so the string's middle stays clear and the room calms."""
+    out = []
+    for f in tl.frames:
+        x = (f - attack_frame) / (until - attack_frame)
+        out.append(10.0 ** (SETTLE_DB * smootherstep(x) / 20.0))
+    return out
+
+
+def proximity(frame):
+    """Closeness of the camera to the pane after the touch, never zero: a gradual rise while
+    the camera approaches (width in frames before the crossing), a quick fall once it is
+    through (width after), so the pane swells into the crossing and clears the chime."""
+    (before, after), floor = CONT["near_width"], CONT["near_floor"]
+    width = before if frame < GLASS_CROSSING else after
+    return floor + (1.0 - floor) / math.sqrt(1.0 + ((frame - GLASS_CROSSING) / width) ** 2)
+
+
+def street_level(frame):
+    """The muffled street fades from the first phrase's settled level to a floor at the pane."""
+    a, b = CONT["street_fade"]
+    return 1.0 - (1.0 - CONT["street_floor"]) * smootherstep((frame - a) / (b - a))
+
+
+def glass_resonance(tl, rng, near):
+    """The pane heard from a few centimetres: narrow, slightly inharmonic modes rung by the
+    street noise, nearly mono, rising and falling with the camera's distance to the glass."""
+    common, left, right = (noise(rng, tl.n) for _ in range(3))
+    level = tl.ramp(near)
+    out = []
+    for side in (left, right):
+        excite = [0.8 * c + 0.6 * x for c, x in zip(common, side)]
+        ring = [0.0] * tl.n
+        for hz, amp in GLASS_MODES:
+            ring = add(ring, scale(unit_rms(svf(excite, hz, GLASS_Q, "bp")), amp))
+        out.append(mul(unit_rms(ring), level))
+    return out
+
+
+def chime(n, rng, onset):
+    """One thin accent: the gold ornament rung once at sample onset, D6 with stiff-bar
+    partials f_n = n f0 sqrt(1 + B n^2), each a pair of close modes, a 2 ms tap, centred,
+    with the same close room reflections as the string."""
+    m = n - onset
+    f0, stiffness = CHIME["hz"], CHIME["inharmonicity"]
+    note = [0.0] * m
+    for p, amp in enumerate(CHIME["amps"], 1):
+        fn = p * f0 * math.sqrt(1.0 + stiffness * p * p)
+        decay = CHIME["t60"] / (1.0 + 0.6 * (p - 1))
+        phase = rng.uniform(0.0, 2.0 * math.pi)
+        for ratio, life in ((1.0 + CHIME["split"], 1.0), (1.0 - CHIME["split"], 1.1)):
+            note = add(note, partial(m, fn * ratio, 0.5 * amp, phase, decay * life))
+    rise = round(CHIME["attack"] * RATE)
+    for i in range(rise):
+        note[i] *= 0.5 - 0.5 * math.cos(math.pi * i / rise)
+    dry = [0.0] * onset + note
+    send = svf(svf(onepole(dry, 6000.0), 700.0, 0.7071, "hp"), 700.0, 0.7071, "hp")
+    return [add(scale(dry, math.sqrt(0.5)), taps(send, pattern)) for pattern in ROOM_TAPS]
+
+
 # ---------------------------------------------------------------- mix
 
-def fade(x):
-    """Raised-cosine fade in and out; x[0] and x[-1] become exactly zero."""
-    a, b = (round(s * RATE) for s in FADE)
+def fade(x, edges=FADE):
+    """Raised-cosine fade in and out (seconds); x[0] and x[-1] become exactly zero."""
+    a, b = (round(s * RATE) for s in edges)
     x = list(x)
     for i in range(a):
         x[i] *= 0.5 - 0.5 * math.cos(math.pi * i / a)
@@ -650,17 +762,23 @@ def body_blocks(event_k):
     return [j for j, v in enumerate(z) if v >= 0.5 * top]
 
 
-def hit_gain(bed_k, event_k, gain_db):
-    """Event gain at which bed+event rises exactly gain_db over the bed alone in the loudest
-    block of the event's body, and less everywhere else in it.
+def peak_block(event_k):
+    """The event's own loudest 400 ms block: the moment of the hit."""
+    z = meter.block_powers(event_k)
+    return max(range(len(z)), key=z.__getitem__)
+
+
+def hit_gain(bed_k, event_k, gain_db, blocks=None):
+    """Event gain at which bed+event rises exactly gain_db over the bed alone in the loudest of
+    the given blocks (default: the event's body, every block within 3 dB of its peak).
 
     Momentary loudness of bed+g*event in block j is zb + 2g*x + g^2*ze (x: cross term),
-    convex in g, so the largest ratio over the body crosses the target once: bisection.
+    convex in g, so the largest ratio over the blocks crosses the target once: bisection.
     """
     zb = meter.block_powers(bed_k)
     ze = meter.block_powers(event_k)
     cross = meter.block_cross(bed_k, event_k)
-    body = body_blocks(event_k)
+    body = body_blocks(event_k) if blocks is None else blocks
     want = 10.0 ** (gain_db / 10.0)
 
     def worst(g):
@@ -697,24 +815,28 @@ def combine(weighted):
 
 
 def markers(car_frame=None):
-    """Named moments in 60 fps frames: the three post crossings and the car's three moments."""
+    """Named moments in 60 fps frames: the stage centres from continuity.marks (or the same
+    fallback values) and the car's three moments."""
     offset = car_offset(car_frame)
-    edges = SPEC["panes"]["edges"][1:-1]
+    m, _ = marks()
     states = SPEC["panes"]["states"]
-    out = {f"post {a}|{b}": crossing_frame(e) for a, b, e in zip(states, states[1:], edges)}
+    centres = (m["drawing_center"], m["finish_center"], m["home_center"])
+    out = {f"post {a}|{b}": float(f) for a, b, f in zip(states, states[1:], centres)}
     car = car_markers(offset)
     out.update({"car x = camera x": car["x_match"], "car nearest, sampled frame": float(car["nearest_sampled"]),
                 "car nearest": car["nearest"], "car sound arrives": car["arrival"],
-                "string attack": crossing_frame(STRING["edge"])})
+                "string attack": float(m["string_attack"])})
     return out, offset, car
 
 
-def render(car_frame=None, duck_mode=None):
-    """Return final float stems (their sum is the mix) and a summary of the decisions.
+def render(car_frame=None, duck_mode=None, junction=None):
+    """The first phrase, frames 1..288: final float stems (their sum is the mix) and a summary.
 
     car_frame: debug only; moves the car's x alignment to that frame (see car_offset).
     duck_mode: 'band' (default), 'broad' or 'off', for comparing the ways of making room.
+    junction: release/attack seconds at the hold (default JUNCTION), for comparing variants.
     """
+    junction = dict(JUNCTION if junction is None else junction)
     tl = Timeline()
     seed = SPEC["seed"]
 
@@ -738,9 +860,14 @@ def render(car_frame=None, duck_mode=None):
         "glass": glass,
         "car": outside(tl, *car(tl, rng("car"), path)),
         "room": room(tl, rng("room"), glass),
-        "string": string(tl, rng("string"), attack),
+        "string": string(tl.n, rng("string"), attack),
     }
-    stems = {name: [fade(ch) for ch in pair] for name, pair in stems.items()}
+    m, _ = marks()
+    calm = tl.ramp(settle(tl, moments["string attack"]))
+    for name in ("wind", "glass", "car", "room"):
+        stems[name] = [mul(ch, calm) for ch in stems[name]]
+    edges = (FADE[0], junction["release"])
+    stems = {name: [fade(ch, edges) for ch in pair] for name, pair in stems.items()}
     weighted = {name: [meter.k_weight(ch) for ch in pair] for name, pair in stems.items()}
     count = len(meter.block_powers(weighted["wind"]))
     gains = dict.fromkeys(stems, 1.0)
@@ -749,7 +876,8 @@ def render(car_frame=None, duck_mode=None):
     stems["car"], duck_env = duck(tl, *stems["car"], attack, duck_mode)
     weighted["car"] = [meter.k_weight(ch) for ch in stems["car"]]
     bed = combine((gains[o], weighted[o]) for o in stems if o != "string")
-    gains["string"] = hit_gain(bed, weighted["string"], HIT_DB["string"])
+    # the hit is the strike itself: its loudest block; over the settling bed the tail may rise further
+    gains["string"] = hit_gain(bed, weighted["string"], HIT_DB["string"], [peak_block(weighted["string"])])
     mix_k = combine((gains[s], weighted[s]) for s in stems)
     master = 10.0 ** ((TARGET_LUFS - meter.integrated(meter.block_powers(mix_k))) / 20.0)
     final = {s: [scale(ch, gains[s] * master) for ch in pair] for s, pair in stems.items()}
@@ -768,9 +896,101 @@ def render(car_frame=None, duck_mode=None):
         "gusts": gusts, "path": path, "duck": (tl.times, duck_env),
         "layers": {name: (tl.times, tl.weight(name)) for name in LAYERS},
         "gains_db": {s: meter.db(g) for s, g in gains.items()}, "master_db": meter.db(master),
-        "limited": limited, "cozy": (tl.times, tl.cozy),
+        "gains": gains, "master": master * (ceiling / peak if limited else 1.0), "junction": junction,
+        "limited": limited, "cozy": (tl.times, tl.cozy), "settle": (tl.times, settle(tl, moments["string attack"])),
     }
     return final, info
+
+
+def continuation(info, car_frame=None):
+    """The phrase after the touch on the ornament: frames 289..432, 115200 samples, home only.
+
+    Levels come from the first phrase (its gains, settled beds and master gain); nothing is
+    normalised on its own. The muffled street (the glass bed and the car, which keeps driving
+    away, never restarts) gives way to the pane resonance peaking where the camera crosses the
+    glass; the first string's tail fades behind; one chime lands on the chime mark.
+    """
+    m, _ = marks()
+    first, last = m["closeup_first"], m["closeup_last"]
+    tl = Timeline(first=float(first), frames=int(last - first + 1), home=True)
+    seed = SPEC["seed"]
+
+    def rng(name):
+        return random.Random(f"motion/12/{seed}/{name}")
+
+    gains, master = info["gains"], info["master"]
+    # a new phrase after the gesture: the beds start lift_db over the first phrase's settled end
+    settled = 10.0 ** ((SETTLE_DB + CONT["lift_db"]) / 20.0)
+    street = tl.ramp([settled * street_level(f) for f in tl.frames])
+    near = [proximity(f) for f in tl.frames]
+    state = wind_state(tl, rng("wind-continued"), [])
+    glass = [mul(ch, street) for ch in glass_bed(tl, rng("glass-continued"), state)]
+    offset = car_offset(car_frame)
+    car_pair = outside(tl, *car(tl, rng("car-continued"), car_path(tl, offset), near=info["car"]["r_min"]))
+    whole = string(info["samples"] + tl.n, rng("string"), info["cues"]["string"])
+    a, b = CONT["string_fade"]
+    tail = tl.ramp([CONT["string_level"] * (1.0 - smootherstep((t - a) / (b - a))) for t in tl.times])
+    calm = tl.ramp([settled * 10.0 ** (CONT["room_end_db"] * smootherstep(t / tl.duration) / 20.0) for t in tl.times])
+    stems = {
+        "glass": glass,
+        "car": [scale(mul(ch, street), gains["car"]) for ch in car_pair],
+        "room": [mul(ch, calm) for ch in room(tl, rng("room-continued"), glass)],
+        "string": [scale(mul(ch[info["samples"]:], tail), gains["string"]) for ch in whole],
+    }
+    # the pane: its level is set against the muffled street at the start of the phrase
+    ring = glass_resonance(tl, rng("resonance"), near)
+    onset = frame_sample(m["chime"]) - info["samples"]
+    stems["resonance"] = ring
+    stems["chime"] = chime(tl.n, rng("chime"), onset)
+    edges = (info["junction"]["attack"], CONT["release"])     # the same junction the first phrase used
+    stems = {name: [fade(ch, edges) for ch in pair] for name, pair in stems.items()}
+    weighted = {name: [meter.k_weight(ch) for ch in pair] for name, pair in stems.items()}
+    street_k = combine((1.0, weighted[s]) for s in ("glass", "car", "room"))
+    zs, zr = meter.block_powers(street_k), meter.block_powers(weighted["resonance"])
+    j_peak = cue_block(frame_time(GLASS_CROSSING) - frame_time(first), len(zs))
+    j_start = cue_block(0.3, len(zs))
+    ring_gain = math.sqrt(zs[j_start] * 10.0 ** (CONT["resonance_db"] / 10.0) / zr[j_peak])
+    weighted["resonance"] = [scale(ch, ring_gain) for ch in weighted["resonance"]]
+    stems["resonance"] = [scale(ch, ring_gain) for ch in stems["resonance"]]
+    # the chime sits CHIME_DB over its bed; if the pane's swell comes within CHIME_CLEAR_DB of it
+    # in 50 ms windows, the swell steps down (never the chime up), and the chime is set again
+    for _ in range(8):
+        bed = combine((1.0, weighted[o]) for o in stems if o != "chime")
+        chime_gain = hit_gain(bed, weighted["chime"], CHIME_DB, [peak_block(weighted["chime"])])
+        swell = max(meter.block_powers(weighted["resonance"], block=0.05, hop=0.01))
+        ping = max(meter.block_powers(weighted["chime"], block=0.05, hop=0.01)) * chime_gain ** 2
+        short = 10.0 * math.log10(ping / swell)
+        if short >= CHIME_CLEAR_DB - 0.01:
+            break
+        step = 10.0 ** ((short - CHIME_CLEAR_DB - 0.25) / 20.0)
+        ring_gain *= step
+        weighted["resonance"] = [scale(ch, step) for ch in weighted["resonance"]]
+        stems["resonance"] = [scale(ch, step) for ch in stems["resonance"]]
+    stems["chime"] = [scale(ch, chime_gain) for ch in stems["chime"]]
+    final = {s: [scale(ch, master) for ch in pair] for s, pair in stems.items()}
+    count = len(zs)
+    info2 = {
+        "samples": tl.n, "first": first, "last": last, "chime_local": onset,
+        "chime_absolute": info["samples"] + onset, "crossing": GLASS_CROSSING,
+        "blocks": {"chime": cue_block(onset / RATE, count)}, "near": (tl.times, near),
+        "gains_db": {"resonance": meter.db(ring_gain), "chime": meter.db(chime_gain)}, "chime_clear_db": short,
+    }
+    return final, info2
+
+
+def render_extended(car_frame=None, duck_mode=None, junction=None, first=None):
+    """Both phrases back to back, 345600 samples: the first identical to render(), the second
+    from continuation(). The pause at the hold belongs to the player, not to the file.
+    first: an already rendered render() result with the same arguments, to reuse it."""
+    first, info = first or render(car_frame, duck_mode, junction)
+    second, info2 = continuation(info, car_frame)
+    n1, n2 = info["samples"], info2["samples"]
+    final = {}
+    for name in list(first) + [s for s in second if s not in first]:
+        a = first.get(name, [[0.0] * n1, [0.0] * n1])
+        b = second.get(name, [[0.0] * n2, [0.0] * n2])
+        final[name] = [a[0] + b[0], a[1] + b[1]]
+    return final, dict(info, extended=info2, samples=n1 + n2, junction_sample=n1)
 
 
 def to_pcm(left, right):
@@ -812,8 +1032,8 @@ def pcm_digest(path):
 
 
 def hit_levels(final, blocks):
-    """Per hit, in dB of bed+event over the bed alone (400 ms blocks, 100 ms apart):
-    at the cue block, and the highest and lowest values over the event's body."""
+    """Per hit, in dB of bed+event over the bed alone (400 ms blocks, 100 ms apart): at the
+    cue block, at the event's loudest block (peak), and the highest and lowest over its body."""
     weighted = {s: [meter.k_weight(ch) for ch in pair] for s, pair in final.items()}
     both = meter.block_powers(combine((1.0, weighted[s]) for s in final))
     out = {}
@@ -821,7 +1041,8 @@ def hit_levels(final, blocks):
         bed = meter.block_powers(combine((1.0, weighted[o]) for o in final if o != name))
         over = [meter.lufs(m) - meter.lufs(b) for m, b in zip(both, bed)]
         body = [over[i] for i in body_blocks(weighted[name])]
-        out[name] = {"cue": over[j], "max": max(body), "min": min(body), "curve": over}
+        out[name] = {"cue": over[j], "peak": over[peak_block(weighted[name])], "max": max(body), "min": min(body),
+                     "curve": over}
     return out
 
 
@@ -841,9 +1062,33 @@ def stereo(mix):
     return 10.0 * math.log10(el / er), corr, meter.loudness([mono, mono]) - meter.loudness(mix)
 
 
+def windows_db(mix, start, stop):
+    """RMS in dBFS of both channels over samples start..stop."""
+    total = sum(sum(v * v for v in ch[start:stop]) for ch in mix)
+    return 10.0 * math.log10(total / (2 * max(1, stop - start)) + 1e-30)
+
+
+def report_first(final, info, saved):
+    car = info["car"]
+    print(f"car: {info['trajectory']}, debug offset {info['offset']:+.2f} frames, nearest {car['r_min']:.2f} m, "
+          f"travel time {1000.0 * car['delay']:.1f} ms at {SOUND_SPEED:.0f} m/s")
+    print(f"{'marker':28} {'frame':>8} {'seconds':>8} {'sample':>7}")
+    for name, frame in info["markers"].items():
+        print(f"{name:28} {frame:8.2f} {frame_time(frame):8.4f} {frame_sample(frame):7d}")
+    first = [ch[:frame_sample(SPEC["frames"] + 1)] for ch in saved]
+    before, after = around(first, info["cues"]["string"])
+    hit = hit_levels({s: [c[:len(first[0])] for c in p] for s, p in final.items()}, info["blocks"])["string"]
+    print(f"string: +{hit['peak']:.2f} dB over the bed at its strike; momentary {before:.1f} LUFS before the attack, "
+          f"{after:.1f} after ({after - before:+.1f} dB)")
+    print("gusts: " + ", ".join(f"{g['take']} {g['centre']:.2f} s" for g in info["gusts"]))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Write the procedural ambience for Motion/01.")
-    parser.add_argument("--out", type=Path, default=OUT, help="output WAV (default build/ambience.wav)")
+    parser.add_argument("--out", type=Path, default=None,
+                        help="output WAV (default build/ambience.wav, or build/ambience-extended.wav with --extended)")
+    parser.add_argument("--extended", action="store_true",
+                        help="write the film with the close-up phrase after the touch: frames 1..432, 345600 samples")
     parser.add_argument("--car-frame", type=float, default=None,
                         help="debug: shift the car's clock so it passes the camera's x at this 60 fps frame; "
                              "speed, lane and height stay from continuity (default: no shift)")
@@ -853,33 +1098,49 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.car_frame is not None and not 1 <= args.car_frame <= SPEC["frames"]:
         parser.error(f"--car-frame must be within 1..{SPEC['frames']}")
-    final, info = render(args.car_frame, args.duck)
+    out = args.out or (OUT_EXTENDED if args.extended else OUT)
+    if args.extended:
+        final, info = render_extended(args.car_frame, args.duck)
+    else:
+        final, info = render(args.car_frame, args.duck)
     mix = combine((1.0, pair) for pair in final.values())
-    write_wav(args.out, to_pcm(*mix))
+    write_wav(out, to_pcm(*mix))
     if args.stems:
         for name, pair in final.items():
-            write_wav(args.out.with_name(f"{args.out.stem}-{name}.wav"), to_pcm(*pair))
-    _, _, _, saved = read_wav(args.out)
-    shown = args.out.resolve()
+            write_wav(out.with_name(f"{out.stem}-{name}.wav"), to_pcm(*pair))
+    _, _, _, saved = read_wav(out)
+    shown = out.resolve()
     shown = shown.relative_to(ROOT) if shown.is_relative_to(ROOT) else shown
-    car = info["car"]
-    print(f"{shown}: {RATE} Hz, 2 ch, PCM16, {len(saved[0])} samples = {info['frames']} frames at {info['fps']} fps")
-    print(f"car: {info['trajectory']}, debug offset {info['offset']:+.2f} frames, nearest {car['r_min']:.2f} m, "
-          f"travel time {1000.0 * car['delay']:.1f} ms at {SOUND_SPEED:.0f} m/s")
-    print(f"{'marker':28} {'frame':>8} {'seconds':>8} {'sample':>7}")
-    for name, frame in info["markers"].items():
-        print(f"{name:28} {frame:8.2f} {frame_time(frame):8.4f} {frame_sample(frame):7d}")
-    before, after = around(saved, info["cues"]["string"])
-    balance, corr, fold = stereo(saved)
+    frames = len(saved[0]) * SPEC["fps"] // RATE
+    print(f"{shown}: {RATE} Hz, 2 ch, PCM16, {len(saved[0])} samples = {frames} frames at {info['fps']} fps")
+    report_first(final, info, saved)
+    if args.extended:
+        ext, j = info["extended"], info["junction_sample"]
+        m, source = marks()
+        print(f"close-up phrase: {source}; local sample = absolute - {j}")
+        print(f"{'marker':28} {'frame':>8} {'seconds':>8} {'sample':>7} {'local':>7}")
+        for name, frame in (("hold, last frame of phrase 1", m["hold"]), ("first close-up frame", m["closeup_first"]),
+                            ("camera crosses the glass", GLASS_CROSSING), ("chime", m["chime"]),
+                            ("last close-up frame", m["closeup_last"])):
+            k = frame_sample(frame)
+            print(f"{name:28} {frame:8.2f} {frame_time(frame):8.4f} {k:7d} {k - j:7d}")
+        print(f"junction: sample {j - 1} = {saved[0][j - 1]:+.6f}/{saved[1][j - 1]:+.6f}, "
+              f"sample {j} = {saved[0][j]:+.6f}/{saved[1][j]:+.6f}")
+        print("windows at the junction, dBFS: " + ", ".join(
+            f"last {ms} ms {windows_db(saved, j - round(ms * RATE / 1000), j):.1f}" for ms in (10, 50, 100, 400)) + " | " +
+            ", ".join(f"first {ms} ms {windows_db(saved, j, j + round(ms * RATE / 1000)):.1f}" for ms in (10, 50, 100, 400)))
+        one, two = [ch[:j] for ch in saved], [ch[j:] for ch in saved]
+        print(f"integrated: film {meter.loudness(saved):.2f} LUFS, phrase 1 {meter.loudness(one):.2f}, "
+              f"phrase 2 {meter.loudness(two):.2f} (one master gain, not normalised apart)")
+        hit = hit_levels({s: [c[j:] for c in p] for s, p in final.items()}, ext["blocks"])["chime"]
+        print(f"chime: +{hit['peak']:.2f} dB over the phrase's bed; 50 ms windows: chime {ext['chime_clear_db']:+.2f} dB "
+              f"over the pane's swell")
     print(f"true peak {meter.db(meter.true_peak(saved)):.2f} dBTP, "
           f"sample peak {meter.db(max(max(map(abs, ch)) for ch in saved)):.2f} dBFS, "
           f"integrated {meter.loudness(saved):.2f} LUFS" + (" (lowered to the true-peak ceiling)" if info["limited"] else ""))
-    hit = hit_levels(final, info["blocks"])["string"]
-    print(f"string: +{hit['max']:.2f} dB over the bed; momentary {before:.1f} LUFS before the attack, "
-          f"{after:.1f} after ({after - before:+.1f} dB)")
+    balance, corr, fold = stereo(saved)
     print(f"balance L-R {balance:+.2f} dB, correlation {corr:+.2f}, mono fold-down {fold:+.2f} LU")
-    print("gusts: " + ", ".join(f"{g['take']} {g['centre']:.2f} s" for g in info["gusts"]))
-    print("pcm sha256 " + pcm_digest(args.out))
+    print("pcm sha256 " + pcm_digest(out))
 
 
 if __name__ == "__main__":

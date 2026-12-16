@@ -66,6 +66,25 @@ def rendered():
     return _cache["render"]
 
 
+def produced_extended():
+    """Two runs of --extended: the default path from another working directory and a temporary
+    file with stems, each with its own hash seed. Cached for all tests."""
+    if "extended" not in _cache:
+        produced()
+        tmp = Path(_cache["tmp"].name)
+        second = tmp / "second-extended.wav"
+        run_cli("--extended", cwd=str(tmp), hashseed="3")
+        run_cli("--extended", "--out", str(second), "--stems", hashseed="4")
+        _cache["extended"] = (sound.OUT_EXTENDED, second)
+    return _cache["extended"]
+
+
+def rendered_extended():
+    if "extended_render" not in _cache:
+        _cache["extended_render"] = sound.render_extended(first=rendered())
+    return _cache["extended_render"]
+
+
 def butterworth_lowpass(x, fc):
     """4th-order Butterworth low-pass as two biquads (RBJ)."""
     for q in (0.5411961, 1.3065630):
@@ -320,8 +339,11 @@ class Mix(unittest.TestCase):
         cls.attack = cls.info["cues"]["string"]
 
     def test_string_attack_lands_on_the_last_post(self):
+        # round 3: the frame comes from continuity.marks (three decimals), so the tolerance is the
+        # one tools/check_extension.py uses instead of the exact bisection of round 2
         frame = self.info["markers"]["string attack"]
-        self.assertAlmostEqual(sound.contract.screen_x(frame, sound.STRING["edge"]), 0.5, places=9)
+        self.assertEqual(frame, sound.marks()[0]["string_attack"])
+        self.assertLess(abs(sound.contract.screen_x(frame, sound.STRING["edge"]) - 0.5), 2e-5)
         self.assertTrue(207.7 < frame < 207.8, frame)
         onset = round(self.attack * RATE)
         for c in self.final["string"]:
@@ -329,9 +351,10 @@ class Mix(unittest.TestCase):
             self.assertNotEqual(c[onset + 24], 0.0)
 
     def test_string_is_the_one_accent(self):
+        # round 3: the hit is measured at the strike; over the settling bed the tail rises further
         hit = self.hits["string"]
-        self.assertTrue(3.0 <= hit["max"] <= 6.0, hit["max"])
-        self.assertAlmostEqual(hit["max"], sound.HIT_DB["string"], delta=0.05)
+        self.assertTrue(3.0 <= hit["peak"] <= 6.0, hit["peak"])
+        self.assertAlmostEqual(hit["peak"], sound.HIT_DB["string"], delta=0.05)
         m = meter.momentary([meter.k_weight(c) for c in self.mix])
         top = max(range(len(m)), key=m.__getitem__)
         self.assertTrue(self.attack - 0.2 <= 0.1 * top + 0.2 <= self.attack + 0.6, 0.1 * top + 0.2)
@@ -400,7 +423,9 @@ class Mix(unittest.TestCase):
                 out += energy([x - y for x, y in zip(seg, butterworth_lowpass(seg, 4000.0))])
             return 10 * math.log10(out + 1e-30)
 
-        levels = [top_band(self.mix, i) for i in range(round(0.2 * RATE), round(4.45 * RATE), 4800)]
+        # round 3: the stage transition runs up to the string; after it the beds settle and the
+        # phrase is released on purpose (tested by Sections and Extended)
+        levels = [top_band(self.mix, i) for i in range(round(0.2 * RATE), round(self.attack * RATE), 4800)]
         steps = [b - a for a, b in zip(levels, levels[1:])]
         self.assertGreater(min(steps), -2.0)
         self.assertGreater(levels[-1] - levels[0], -10.0)          # the top dims, it is not cut off
@@ -440,6 +465,183 @@ class Mix(unittest.TestCase):
         self.assertLess(abs(balance), 1.0)
         self.assertGreater(corr, 0.2)
         self.assertGreater(fold, -3.0)
+
+
+class Sections(unittest.TestCase):
+    """Round 3: the cold street and the warm room measured apart."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.final, cls.info = rendered()
+        cls.mix = sound.combine((1.0, p) for p in cls.final.values())
+        cls.attack = cls.info["cues"]["string"]
+        cls.cold = slice(0, sound.frame_sample(sound.marks()[0]["finish_center"]))
+        cls.warm = slice(round(cls.attack * RATE), N)
+        weighted = {s: [meter.k_weight(c) for c in p] for s, p in cls.final.items()}
+        cls.zs = meter.block_powers(weighted["string"])
+        cls.zb = meter.block_powers(sound.combine((1.0, weighted[s]) for s in cls.final if s != "string"))
+        cls.mom = meter.momentary([meter.k_weight(c) for c in cls.mix])
+
+    def test_cold_section(self):
+        part = {k: sum(energy(c[self.cold]) for c in v) for k, v in self.final.items()}
+        self.assertGreater(part["wind"], part["glass"] + part["room"])          # the open air leads
+        bed = [c[self.cold] for c in sound.combine((1.0, self.final[s]) for s in ("wind", "glass", "room"))]
+        low = sum(energy(butterworth_lowpass(c, 150.0)) for c in bed) / sum(energy(c) for c in bed)
+        self.assertLess(low, 0.1)
+        top = max(self.mom)
+        cold_top = max(self.mom[:round(self.cold.stop / RATE / 0.1) - 3])
+        self.assertLess(cold_top, top - 1.5)                                    # the accent is not here
+        for c in self.mix:
+            self.assertLess(meter.click_scan(c[self.cold])[0], 8.0)
+
+    def test_warm_section(self):
+        j = round(self.attack / 0.1)
+        middle = [meter.lufs(self.zs[k]) - meter.lufs(self.zb[k]) for k in range(j + 3, j + 6)]
+        self.assertGreater(min(middle), 3.0)                                    # the wind does not mask it
+        before = meter.lufs(self.zb[j - 5])
+        end = meter.lufs(self.zb[len(self.zb) - 4])
+        self.assertLess(end, before - 6.0)                                      # no constant full-level noise
+        self.assertLess(self.mom[-1], -28.0)                                    # a calm, natural end
+        for c in self.mix:
+            self.assertLess(meter.click_scan(c[self.warm])[0], 8.0)
+
+
+class Extended(unittest.TestCase):
+    """Round 3: --extended, the pause at the hold and the phrase after the touch."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.default, cls.second = produced_extended()
+        cls.basic = produced()[0]
+        cls.final, cls.info = rendered_extended()
+        cls.ext = cls.info["extended"]
+        cls.j = cls.info["junction_sample"]
+        _, _, _, cls.ch = sound.read_wav(cls.second)
+
+    def test_two_runs_same_pcm_and_the_first_phrase_unchanged(self):
+        self.assertEqual(self.default.read_bytes(), self.second.read_bytes())
+        self.assertEqual(sound.pcm_digest(self.default), sound.pcm_digest(self.second))
+        with wave.open(str(self.second), "rb") as w:
+            p = w.getparams()
+            data = w.readframes(p.nframes)
+        self.assertEqual((p.nchannels, p.sampwidth, p.framerate, p.comptype), (2, 2, 48000, "NONE"))
+        self.assertEqual(p.nframes, 345600)
+        self.assertEqual(self.j, 230400)
+        with wave.open(str(self.basic), "rb") as w:
+            self.assertEqual(data[:4 * self.j], w.readframes(w.getnframes()))
+        pcm = sound.to_pcm(*sound.combine((1.0, pair) for pair in self.final.values()))
+        self.assertEqual(pcm.tobytes(), data)                                   # in process = command
+
+    def test_stems_beside_the_extended_file(self):
+        for name in self.final:
+            path = self.second.with_name(f"{self.second.stem}-{name}.wav")
+            with wave.open(str(path), "rb") as w:
+                self.assertEqual(w.getnframes(), 345600, name)
+
+    def test_chime_on_its_sample(self):
+        m, _ = sound.marks()
+        self.assertEqual(sound.frame_sample(m["chime"]), 280800)
+        self.assertEqual(sound.frame_sample(m["chime"]) - sound.frame_sample(m["closeup_first"]), 50400)
+        self.assertEqual((m["chime"] - m["hold"] - 1) * 800, 50400)              # tools/check_extension.py
+        self.assertEqual((self.ext["chime_absolute"], self.ext["chime_local"]), (280800, 50400))
+        for c in self.final["chime"]:
+            self.assertTrue(all(v == 0.0 for v in c[:280800]))
+            self.assertNotEqual(c[280800 + 24], 0.0)
+
+    def test_junction_is_silent_on_both_sides(self):
+        for c in self.ch:
+            self.assertEqual((c[self.j - 1], c[self.j]), (0.0, 0.0))
+            self.assertLess(meter.db(max(map(abs, c[self.j - 480:self.j]))), -60.0)   # last 10 ms, peak
+            self.assertLess(meter.db(max(map(abs, c[self.j:self.j + 480]))), -50.0)   # first 10 ms: the attack
+        self.assertLess(sound.windows_db(self.ch, self.j - 480, self.j), -60.0)      # RMS, as the command prints
+        self.assertLess(sound.windows_db(self.ch, self.j, self.j + 480), -60.0)
+        first = meter.momentary([meter.k_weight(c[:self.j]) for c in self.ch])
+        self.assertLess(first[-1], -28.0)
+
+    def test_no_click_after_0_2_or_15_seconds_of_silence(self):
+        for pause in (0.0, 2.0, 15.0):
+            for c in self.ch:
+                joined = c[self.j - RATE:self.j] + [0.0] * round(pause * RATE) + c[self.j:self.j + RATE]
+                ratio, where = meter.click_scan(joined)
+                self.assertLess(ratio, 8.0, (pause, where))
+
+    def test_chime_is_the_one_accent_of_the_close_up(self):
+        second = {s: [c[self.j:] for c in p] for s, p in self.final.items()}
+        hit = sound.hit_levels(second, self.ext["blocks"])["chime"]
+        self.assertTrue(3.0 <= hit["peak"] <= 6.0, hit["peak"])
+        self.assertAlmostEqual(hit["peak"], sound.CHIME_DB, delta=0.05)
+        self.assertGreaterEqual(self.ext["chime_clear_db"], sound.CHIME_CLEAR_DB - 0.02)
+        mix = sound.combine((1.0, p) for p in second.values())
+        z = meter.block_powers([meter.k_weight(c) for c in mix], block=0.05, hop=0.01)
+        loudest = max(range(len(z)), key=z.__getitem__) * 0.01
+        self.assertLess(abs(loudest - self.ext["chime_local"] / RATE), 0.05)
+
+    def test_close_up_moves_from_street_to_glass(self):
+        def level(names, a, b):
+            return 10 * math.log10(sum(energy(c[self.j + round(a * RATE):self.j + round(b * RATE)])
+                                       for n in names for c in self.final[n]) + 1e-30)
+        self.assertGreater(level(("glass", "car"), 0.1, 0.5) - level(("glass", "car"), 1.2, 1.6), 10.0)
+        ring = meter.block_powers([meter.k_weight(c[self.j:]) for c in self.final["resonance"]], block=0.05, hop=0.01)
+        top = max(range(len(ring)), key=ring.__getitem__)
+        crossing = sound.frame_time(sound.GLASS_CROSSING) - sound.frame_time(sound.marks()[0]["closeup_first"])
+        self.assertLess(abs(top * 0.01 + 0.025 - crossing), 0.1)
+        self.assertLess(meter.lufs(ring[0]), meter.lufs(ring[top]) - 10.0)
+
+    def test_string_tail_is_the_same_note_fading_behind(self):
+        attack = self.info["cues"]["string"]
+        short = sound.string(N, random.Random(f"motion/12/{SPEC['seed']}/string"), attack)
+        long = sound.string(345600, random.Random(f"motion/12/{SPEC['seed']}/string"), attack)
+        for a, b in zip(short, long):
+            self.assertEqual(a, b[:N])
+        a, b = sound.CONT["string_fade"]
+        for c in self.final["string"]:
+            self.assertTrue(all(v == 0.0 for v in c[self.j + round(b * RATE):]))
+        start = level = lambda n: sum(energy(c[self.j:self.j + round(0.5 * RATE)]) for c in self.final[n])
+        self.assertLess(start("string"), start("glass"))                       # behind the street
+
+    def test_car_keeps_driving_away(self):
+        z = meter.block_powers([meter.k_weight(c[self.j:]) for c in self.final["car"]])
+        self.assertLessEqual(max(meter.lufs(v) for v in z[2:-3]), meter.lufs(z[2]) + 0.5)
+        tl = sound.Timeline(first=289.0, frames=144, home=True)
+        azimuth = [math.degrees(a) for a in sound.car_path(tl)["azimuth"]]
+        self.assertGreater(min(azimuth), 17.0)
+        self.assertTrue(all(b >= a - 1e-9 for a, b in zip(azimuth, azimuth[1:])))
+
+    def test_full_film_loudness_peak_and_mono(self):
+        film = meter.loudness(self.ch)
+        one = meter.loudness([c[:self.j] for c in self.ch])
+        two = meter.loudness([c[self.j:] for c in self.ch])
+        self.assertTrue(-18.0 <= film <= -16.0, film)
+        self.assertAlmostEqual(one, sound.TARGET_LUFS, delta=0.1)
+        self.assertLess(two, one - 3.0)                                         # not normalised apart
+        self.assertLessEqual(meter.db(meter.true_peak(self.ch)), -1.0)
+        for part in (self.ch, [c[:self.j] for c in self.ch], [c[self.j:] for c in self.ch]):
+            balance, corr, fold = sound.stereo(part)
+            self.assertLess(abs(balance), 1.0)
+            self.assertGreater(corr, 0.2)
+            self.assertGreater(fold, -3.0)
+
+    def test_marks_from_continuity_with_a_fallback(self):
+        m, source = sound.marks()
+        spec_marks = SPEC.get("continuity", {}).get("marks")
+        if spec_marks:
+            self.assertEqual((m, source), (dict(spec_marks), "continuity.marks"))
+        for key, value in sound.MARKS_FALLBACK.items():
+            self.assertEqual(m[key], value)
+
+    def test_glass_crossing_matches_the_close_up_camera(self):
+        path = sound.ROOT / "core" / "extension.py"
+        if not path.exists():
+            self.skipTest("core/extension.py is not on this base")
+        sys.path.insert(0, str(path.parent))
+        try:
+            extension = load("motion_extension", path)
+        finally:
+            sys.path.remove(str(path.parent))
+        self.assertTrue(342 < sound.GLASS_CROSSING < 343)
+        for plane in SPEC["continuity"]["glass_y"]:
+            frame = sound.bisect(lambda f: extension.camera_at(f)[0][1] - plane, 289.0, 432.0)
+            self.assertTrue(342 < frame < 343, (plane, frame))
 
 
 class Source(unittest.TestCase):
