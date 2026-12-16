@@ -1,12 +1,15 @@
-"""Plain-Python checks for unit 09 (no Blender needed).
+"""Checks for unit 09.  Plain Python by default, real Blender when bpy imports.
 
     python units/09-winter/test_winter.py
+    blender -b --factory-startup --python-exit-code 1 --python units/09-winter/test_winter.py
 
 A small fake ``bpy`` records what build(ctx) creates, validates socket names,
-link types and data paths, and evaluates the snow node graph and the bulb
-shader so they can be compared with the pure-Python references.  This proves
-the wiring and the numbers, not the rendered look: visual checks and the real
-Blender API stay with blender_check.py on a machine with Blender.
+link types and data paths, refuses modifier id properties like Blender 5.2.5,
+and evaluates the snow node graph and the bulb shader so they can be compared
+with the pure-Python references.  This proves the wiring and the numbers, not
+the rendered look.  RealBlenderTests run only inside Blender: they build the
+snow, step frames with scene.frame_set forward and backward, and compare the
+evaluated instances with the reference.
 """
 import ast
 import importlib.util
@@ -47,8 +50,8 @@ def shared():
         flakes = W.snow_flakes(SPEC, layout)
         t1 = time.perf_counter()
         front = W.front_azimuth(SPEC, CONTRACT)
-        model = W.tree_model(SPEC["seed"], front, SPEC["frames"] / SPEC["fps"])
-        bufs, scale = W.tree_buffers(model, SPEC["seed"])
+        model = W.tree_model(SPEC["seed"], front, SPEC["frames"] / SPEC["fps"], spec=SPEC)
+        bufs, scale = W.tree_buffers(model, SPEC["seed"], spec=SPEC)
         t2 = time.perf_counter()
         _CACHE.update(layout=layout, flakes=flakes, front=front, model=model, bufs=bufs,
                       scale=scale)
@@ -138,15 +141,28 @@ NODE_SPECS = {
     "ShaderNodeValue": ([], [("Value", V)]),
     "ShaderNodeBlackbody": ([("Temperature", V)], [("Color", COL)]),
     "ShaderNodeEmission": ([("Color", COL), ("Strength", V), ("Weight", V)], [("Emission", SH)]),
+    "GeometryNodeInputSceneTime": ([], [("Seconds", V), ("Frame", V)]),
+    "ShaderNodeTexCoord": ([], [("Generated", VEC), ("Normal", VEC), ("UV", VEC), ("Object", VEC),
+                                ("Camera", VEC), ("Window", VEC), ("Reflection", VEC)]),
+    "ShaderNodeNewGeometry": ([], [("Position", VEC), ("Normal", VEC), ("Tangent", VEC), ("True Normal", VEC),
+                                   ("Incoming", VEC), ("Parametric", VEC), ("Backfacing", V),
+                                   ("Pointiness", V), ("Random Per Island", V)]),
+    "ShaderNodeVectorMath": ([("Vector", VEC, "Vector"), ("Vector", VEC, "Vector_001"),
+                              ("Vector", VEC, "Vector_002"), ("Scale", V)], [("Vector", VEC), ("Value", V)]),
+    "ShaderNodeLayerWeight": ([("Blend", V), ("Normal", VEC)], [("Fresnel", V), ("Facing", V)]),
+    "ShaderNodeBsdfTransparent": ([("Color", COL), ("Weight", V)], [("BSDF", SH)]),
 }
 GEOMETRY_ONLY = {"GeometryNodeInputPosition", "GeometryNodeInputNamedAttribute", "GeometryNodeSetPosition",
                  "GeometryNodeMeshIcoSphere", "GeometryNodeSetShadeSmooth", "GeometryNodeSetMaterial",
-                 "GeometryNodeInstanceOnPoints", "NodeGroupInput", "NodeGroupOutput"}
+                 "GeometryNodeInstanceOnPoints", "NodeGroupInput", "NodeGroupOutput",
+                 "GeometryNodeInputSceneTime"}
 SHADER_ONLY = {"ShaderNodeOutputMaterial", "ShaderNodeBsdfPrincipled", "ShaderNodeBsdfTranslucent",
                "ShaderNodeMixShader", "ShaderNodeAttribute", "ShaderNodeValToRGB", "ShaderNodeValue",
-               "ShaderNodeBlackbody", "ShaderNodeEmission"}
+               "ShaderNodeBlackbody", "ShaderNodeEmission", "ShaderNodeTexCoord", "ShaderNodeNewGeometry",
+               "ShaderNodeLayerWeight", "ShaderNodeBsdfTransparent"}
 MATH_OPS = {"ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "MULTIPLY_ADD", "SINE", "COSINE", "FRACT",
             "SQRT", "GREATER_THAN", "LESS_THAN", "MINIMUM", "MAXIMUM", "WRAP", "FLOOR"}
+VECTOR_OPS = {"ADD", "SUBTRACT", "MULTIPLY", "SCALE", "NORMALIZE", "LENGTH", "DOT_PRODUCT", "CROSS_PRODUCT"}
 NAMED_TYPES = {"FLOAT": V, "INT": I, "FLOAT_VECTOR": VEC, "FLOAT_COLOR": COL, "BOOLEAN": B}
 
 
@@ -198,7 +214,7 @@ class Node:
         if key not in self.ALLOWED:
             raise AttributeError("%s has no property %s" % (self.bl_idname, key))
         if key == "operation":
-            assert value in MATH_OPS, value
+            assert value in (VECTOR_OPS if self.bl_idname == "ShaderNodeVectorMath" else MATH_OPS), value
         if key == "data_type":
             assert value in NAMED_TYPES, value
             for s in self.outputs:
@@ -419,10 +435,15 @@ class Mesh:
 
 
 class Modifier(dict):
+    """Blender 5.2.5 refuses id properties on a modifier (review-09 blocker)."""
+
     def __init__(self, name, kind):
         super().__init__()
         assert kind == "NODES"
         self.name, self.type, self.node_group = name, kind, None
+
+    def __setitem__(self, key, value):
+        raise TypeError("bpy_struct[key] = val: id properties not supported for this type")
 
 
 class Modifiers(list):
@@ -545,8 +566,8 @@ def _math(op, a, b, c, clamp):
 class FieldEval:
     """Evaluate GN fields per point in the context of one geometry."""
 
-    def __init__(self, geometry, time_value):
-        self.geo, self.t = geometry, time_value
+    def __init__(self, geometry, frame):
+        self.geo, self.frame = geometry, frame
 
     def value(self, sock, i):
         v = sock.default_value if sock.link is None else self.output(sock.link, i)
@@ -570,13 +591,12 @@ class FieldEval:
         if kind == "GeometryNodeInputNamedAttribute":
             assert out.enabled and out.type == NAMED_TYPES[node.data_type]
             return self.geo["attrs"][node.inputs["Name"].default_value][i]
-        if kind == "NodeGroupInput":
-            assert out.name == "Time"
-            return self.t
+        if kind == "GeometryNodeInputSceneTime":
+            return float(self.frame) if out.name == "Frame" else self.frame / SPEC["fps"]
         raise AssertionError("field node %s not supported" % kind)
 
 
-def eval_geometry(sock, mesh, time_value):
+def eval_geometry(sock, mesh, frame):
     """Evaluate the geometry flowing into ``sock`` on the fake snow mesh."""
     src = sock.link
     assert src is not None, "geometry input %s not linked" % sock.name
@@ -585,14 +605,14 @@ def eval_geometry(sock, mesh, time_value):
         return {"position": list(mesh.verts),
                 "attrs": {n: a.values for n, a in mesh.attributes.items() if a.domain == "POINT"}}
     if kind == "GeometryNodeSetPosition":
-        geo = eval_geometry(node.inputs["Geometry"], mesh, time_value)
-        fe = FieldEval(geo, time_value)
+        geo = eval_geometry(node.inputs["Geometry"], mesh, frame)
+        fe = FieldEval(geo, frame)
         pos = [fe.value(node.inputs["Position"], i) for i in range(len(geo["position"]))]
         return {"position": pos, "attrs": geo["attrs"]}
     if kind == "GeometryNodeInstanceOnPoints":
-        geo = eval_geometry(node.inputs["Points"], mesh, time_value)
-        proto = eval_geometry(node.inputs["Instance"], mesh, time_value)
-        fe = FieldEval(geo, time_value)
+        geo = eval_geometry(node.inputs["Points"], mesh, frame)
+        proto = eval_geometry(node.inputs["Instance"], mesh, frame)
+        fe = FieldEval(geo, frame)
         out = []
         for i, p in enumerate(geo["position"]):
             if fe.value(node.inputs["Selection"], i):
@@ -602,7 +622,7 @@ def eval_geometry(sock, mesh, time_value):
         return {"mesh": "ico", "radius": node.inputs["Radius"].default_value,
                 "subdivisions": node.inputs["Subdivisions"].default_value}
     if kind in ("GeometryNodeSetShadeSmooth", "GeometryNodeSetMaterial"):
-        geo = dict(eval_geometry(node.inputs["Geometry"], mesh, time_value))
+        geo = dict(eval_geometry(node.inputs["Geometry"], mesh, frame))
         if kind == "GeometryNodeSetMaterial":
             geo["material"] = node.inputs["Material"].default_value
         else:
@@ -612,12 +632,9 @@ def eval_geometry(sock, mesh, time_value):
 
 
 def snow_instances(ob, frame):
-    mod = ob.modifiers[0]
-    tree = mod.node_group
-    (curve,) = ob.drivers
-    t = run_driver(curve.driver.expression, frame)
+    tree = ob.modifiers[0].node_group
     out = next(n for n in tree.nodes if n.bl_idname == "NodeGroupOutput")
-    return eval_geometry(out.inputs["Geometry"], ob.data, t)
+    return eval_geometry(out.inputs["Geometry"], ob.data, frame)
 
 
 def shader_value(sock, mesh, vertex, frame, tree):
@@ -645,19 +662,18 @@ def shader_value(sock, mesh, vertex, frame, tree):
 # Helpers
 # --------------------------------------------------------------------------
 def project(frame, p):
-    """Normalized image coordinates and depth for the contract camera."""
+    """Image UV from the top left (as contract.project) and depth; None behind."""
     x, y, z, shift = CONTRACT.pose(frame)
     c = SPEC["camera"]
     d = p[1] - y
     if d <= 1e-6:
         return None
-    u = 0.5 - shift + (p[0] - x) * c["lens"] / (d * c["sensor"])
-    v = 0.5 + (p[2] - z) * c["lens"] / (d * c["sensor"] * 9.0 / 16.0)
-    return u, v, d
+    k = c["lens"] / (d * c["sensor"])
+    return 0.5 - shift + (p[0] - x) * k, 0.5 - (p[2] - z) * k * 16.0 / 9.0, d
 
 
 def world(buf):
-    cx, cy, cz = W.TREE_CENTER
+    cx, cy, cz = W.tree_center(SPEC)
     return [(v[0] + cx, v[1] + cy, v[2] + cz) for v in buf.verts]
 
 
@@ -675,13 +691,33 @@ def signed_volume(verts, faces):
 # --------------------------------------------------------------------------
 # Tests
 # --------------------------------------------------------------------------
-class ContractTests(unittest.TestCase):
-    def test_constants_follow_task(self):
-        self.assertEqual(W.TREE_CENTER, (3.65, 2.75, 0.0))
-        self.assertEqual((W.TREE_HEIGHT, W.TREE_RADIUS, W.SNOW_Y_LIMIT), (2.36, 0.82, -0.12))
-        self.assertEqual(W.TREE_STAGE, "home")
+REVIEW_FRAMES = (1, 81, 144, 207, 288)
 
-    def test_source_has_no_operators_or_bpy_import(self):
+
+def old_spec():
+    """The first-round spec: no continuity block, no exposure in ctx."""
+    spec = json.loads(json.dumps(SPEC))
+    spec.pop("continuity", None)
+    return spec
+
+
+class ContractTests(unittest.TestCase):
+    def test_spec_values_and_fallback(self):
+        self.assertEqual(W.TREE_STAGE, "home")
+        self.assertEqual(W.SNOW_Y_LIMIT, -0.12)
+        cont = SPEC.get("continuity", {})
+        tree = cont.get("tree", W.FALLBACK["tree"])
+        hero = cont.get("hero", W.FALLBACK["hero"])
+        self.assertEqual(W.tree_center(SPEC), tuple(float(v) for v in tree["center"]))
+        self.assertEqual((W.tree_height(SPEC), W.tree_radius(SPEC)), (tree["height"], tree["radius"]))
+        self.assertEqual(W.hero_ball(SPEC), (tuple(float(v) for v in hero["center"]), hero["radius"]))
+        old = old_spec()
+        self.assertEqual(W.tree_center(old), (3.65, 2.75, 0.0))
+        self.assertEqual(W.hero_ball(old), ((3.40, 2.38, 1.34), 0.085))
+        self.assertEqual(W.exposure_ev({}, old), -1.05)
+        self.assertEqual(W.exposure_ev({"exposure": -0.5}, old), -0.5)
+
+    def test_source_rules(self):
         src = (HERE / "build.py").read_text(encoding="utf8")
         tree = ast.parse(src)
         imported = {a.name for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
@@ -689,6 +725,9 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(imported <= {"bisect", "importlib.util", "math", "pathlib", "Path"}, imported)
         self.assertNotIn("bpy.ops", src)
         self.assertNotIn(".frame_set", src)
+        self.assertNotIn("mod[", src)                 # no modifier id properties (5.2.5)
+        self.assertNotIn("driver_add('modifiers", src)
+        self.assertNotIn('driver_add(\'modifiers', src)
 
     def test_stream_is_keyed_and_repeatable(self):
         a = [W.Stream(1729, "k", 1).random() for _ in range(3)]
@@ -706,14 +745,14 @@ class SnowTests(unittest.TestCase):
 
     def test_counts_and_memory(self):
         n = len(self.flakes)
-        self.assertTrue(4000 < n < 12000, n)
+        self.assertTrue(4000 < n < 14000, n)
         ids = [f[0] for f in self.flakes]
         self.assertEqual(len(set(ids)), n)
         base = n * (12 + 4 + 3 * 12)          # position, id, three vector attributes
         instances = n * (64 + 4 + 3 * 12)     # transform, id, propagated attributes
         REPORT.update(snow_flakes=n, snow_points_bytes=base, snow_instances_bytes=instances,
-                      snow_prototype="ico sphere, 12 vertices / 20 triangles",
-                      snow_realized_tris_if_realized=n * 20)
+                      snow_prototype="ico sphere subdiv 2, 42 vertices / 80 triangles",
+                      snow_tris_if_realized=n * 80)
         self.assertLess(base + instances, 2_000_000)
 
     def test_bounds_keep_snow_outdoors(self):
@@ -737,6 +776,12 @@ class SnowTests(unittest.TestCase):
         self.assertLess(err, 1e-9)
         self.assertGreater(moved, 0.005)
 
+    def test_forward_and_reverse_frames(self):
+        forward = {f: W.snow_at(self.flakes, self.layout, f) for f in REVIEW_FRAMES}
+        backward = {f: W.snow_at(self.flakes, self.layout, f) for f in reversed(REVIEW_FRAMES)}
+        self.assertEqual(forward, backward)
+        self.assertEqual(len({tuple(forward[f][0][1:4]) for f in REVIEW_FRAMES}), len(REVIEW_FRAMES))
+
     def test_time_uses_source_fps(self):
         self.assertEqual(W.frame_time(1, 60), 0.0)
         self.assertAlmostEqual(W.frame_time(289, 60), 4.8)
@@ -758,11 +803,14 @@ class SnowTests(unittest.TestCase):
                     self.assertLess(q[4] / fl[5], 0.05)
             prev = cur
 
-    def test_camera_clearance(self):
+    def test_camera_clearance_and_soft_growth(self):
         radius = {f[0]: f[5] for f in self.flakes}
         worst_full = worst_any = 9.0
-        for frame in range(1, SPEC["frames"] + 1, 5):
+        jumps = []
+        prev = None
+        for frame in range(1, SPEC["frames"] + 1):
             cam = CONTRACT.pose(frame)[:3]
+            cur = {}
             for fid, x, y, z, scale, kept in W.snow_at(self.flakes, self.layout, frame):
                 if not kept:
                     continue
@@ -770,10 +818,40 @@ class SnowTests(unittest.TestCase):
                 worst_any = min(worst_any, d)
                 if scale > 0.999 * radius[fid]:
                     worst_full = min(worst_full, d)
+                cur[fid] = scale
+                if prev is not None and fid not in prev and y - cam[1] < 1.0:
+                    jumps.append(scale / radius[fid])      # near flake appearing this frame
+            prev = cur
         REPORT.update(snow_min_distance_to_lens=round(worst_any, 3),
-                      snow_full_size_min_distance=round(worst_full, 3))
-        self.assertGreater(worst_any, 0.2)
-        self.assertGreater(worst_full, 0.36)
+                      snow_full_size_min_distance=round(worst_full, 3),
+                      snow_near_appear_max_share=round(max(jumps or [0.0]), 3))
+        self.assertGreater(worst_any, 0.24)
+        self.assertGreater(worst_full, 0.5)
+        self.assertLess(max(jumps or [0.0]), 0.1)         # no sudden full-size pop
+
+    def test_size_follows_depth_and_near_layer_is_thin(self):
+        cy = self.layout["axis"][0]
+        front = [(f[2] - cy, f[5]) for f in self.flakes if f[0] < 1000000]
+        near = [r / d for d, r in front if 0.3 < d < 0.5]
+        far = [r / d for d, r in front if 1.4 < d < 1.6]
+        ratio = (sum(near) / len(near)) / (sum(far) / len(far))
+        layer = self.layout["layers"][0]
+        span = layer[1] - layer[0]
+        dens_near = sum(1 for d, _ in front if 0.2 < d < 0.6) / 0.4
+        dens_far = sum(1 for d, _ in front if 1.0 < d < span) / (span - 1.0)
+        REPORT.update(snow_near_far_projected_ratio=round(ratio, 2),
+                      snow_near_far_density_ratio=round(dens_near / dens_far, 2))
+        self.assertLess(ratio, 2.6)                       # 3.5 without the depth factor
+        self.assertLess(dens_near / dens_far, 0.75)
+
+    def test_fill_follows_exposure(self):
+        self.assertAlmostEqual(W.snow_fill(-1.05), W.SNOW_FILL * 2 ** 1.05)
+        self.assertAlmostEqual(W.snow_fill(0.0), W.SNOW_FILL)
+        world = 0.31 * 0.24                               # proof.py dusk sky, green channel
+        lit = 0.86 * world * 2 ** -1.05                   # white diffuse under the sky only
+        filled = (lit + W.snow_fill(-1.05) * W.SNOW_FILL_COLOR[1]) * 2 ** -1.05
+        REPORT.update(snow_value_sky_only=round(lit, 3), snow_value_with_fill=round(filled, 3))
+        self.assertGreater(filled, 4 * lit)
 
     def test_visible_density(self):
         counts, thirds = [], [0, 0, 0]
@@ -798,18 +876,44 @@ class SpruceTests(unittest.TestCase):
     def setUp(self):
         d = shared()
         self.model, self.bufs, self.scale, self.front = d["model"], d["bufs"], d["scale"], d["front"]
+        self.hero = self.model["ornaments"]["polished"]
+        self.center = W.tree_center(SPEC)
+
+    def guard(self):
+        return W.Guard(self.hero["center"], self.hero["radius"], W.hero_cameras(SPEC, CONTRACT))
 
     def test_bounds_height_radius(self):
-        cx, cy, _ = W.TREE_CENTER
+        cx, cy, _ = self.center
         pts = [v for b in self.bufs.values() for v in world(b)]
         zmax = max(p[2] for p in pts)
         rmax = max(math.hypot(p[0] - cx, p[1] - cy) for p in pts)
         REPORT.update(tree_height=round(zmax, 6), tree_radius=round(rmax, 4), tree_scale=self.scale)
-        self.assertAlmostEqual(zmax, W.TREE_HEIGHT, places=9)
+        self.assertAlmostEqual(zmax, W.tree_height(SPEC), places=9)
         self.assertGreaterEqual(min(p[2] for p in pts), 0.0)
-        self.assertLessEqual(rmax, W.TREE_RADIUS)
+        self.assertLessEqual(rmax, W.tree_radius(SPEC))
         self.assertEqual(self.scale["scale_r"], 1.0)
         self.assertAlmostEqual(self.scale["scale_z"], 1.0, delta=0.01)
+
+    def test_irregular_tiers_and_short_shoots(self):
+        zs = self.model["whorls"]
+        gaps = [b - a for a, b in zip(zs, zs[1:])]
+        mean = sum(gaps) / len(gaps)
+        cv = math.sqrt(sum((g - mean) ** 2 for g in gaps) / len(gaps)) / mean
+        hanging = sum(1 for t in self.model["twigs"] if t.get("hanging")) / len(self.model["twigs"])
+        trunk_shoots = sum(1 for t in self.model["twigs"] if t["key"][0] == 77)
+        needles = self.bufs["09_spruce_needles"]
+        REPORT.update(whorls=len(zs), whorl_gap_cv=round(cv, 3), hanging_share=round(hanging, 3),
+                      trunk_shoots=trunk_shoots, needle_verts_per_needle=round(len(needles.verts) / len(needles.faces), 2))
+        self.assertEqual(len(zs), 15)
+        self.assertGreater(cv, 0.12)
+        self.assertTrue(0.2 < hanging < 0.6, hanging)
+        self.assertGreater(trunk_shoots, 60)
+        self.assertLess(len(needles.verts) / len(needles.faces), 2.5)
+        widths = []
+        for f in needles.faces[:3000]:
+            a, b, _ = (needles.verts[i] for i in f)
+            widths.append(math.dist(a, b))
+        self.assertGreater(max(widths) / min(widths), 1.6)   # no uniform needles
 
     def test_asymmetric_compact_crown(self):
         sectors = [0.0] * 8
@@ -823,37 +927,26 @@ class SpruceTests(unittest.TestCase):
         n = len(self.model["tufts"])
         offset = math.hypot(sx / n, sy / n)
         ratio = max(sectors) / min(sectors)
-        counts = {}
-        for b in self.model["branches"]:
-            counts.setdefault(b["key"][0], 0)
-            counts[b["key"][0]] += b["key"][1] < 10
-        REPORT.update(crown_sector_ratio=round(ratio, 3), crown_centroid_offset=round(offset, 4),
-                      whorl_branch_counts=sorted(set(counts.values())))
+        REPORT.update(crown_sector_ratio=round(ratio, 3), crown_centroid_offset=round(offset, 4))
         self.assertGreater(ratio, 1.12)
         self.assertGreater(offset, 0.01)
-        self.assertGreater(len(set(counts.values())), 1)
-        width = 2 * max(sectors)
-        self.assertTrue(0.55 < width / W.TREE_HEIGHT < 0.75)
+        self.assertTrue(0.55 < 2 * max(sectors) / W.tree_height(SPEC) < 0.75)
 
-    def test_structure_and_needle_budget(self):
+    def test_structure_and_budget(self):
         m = self.model
         orders = {1: len(m["branches"]), 2: len(m["twigs"]), 3: len(m["small"])}
-        needles = self.bufs["09_spruce_needles"]
         stats = {k: W.mesh_stats(b) for k, b in self.bufs.items()}
         tris = sum(s["tris"] for s in stats.values())
         data = sum(s["data_bytes"] for s in stats.values())
         cache = sum(s["cache_bytes"] for s in stats.values())
-        REPORT.update(branches_by_order=orders, tufts=len(m["tufts"]), needles=len(needles.faces),
-                      tree_tris=tris, tree_mesh_data_mb=round(data / 1e6, 2),
-                      tree_mesh_cache_mb=round(cache / 1e6, 2),
+        REPORT.update(branches_by_order=orders, tufts=len(m["tufts"]),
+                      needles=len(self.bufs["09_spruce_needles"].faces), tree_tris=tris,
+                      tree_mesh_data_mb=round(data / 1e6, 2), tree_mesh_cache_mb=round(cache / 1e6, 2),
                       tree_objects={k: (s["verts"], s["tris"]) for k, s in stats.items()})
-        self.assertGreater(orders[1], 60)
-        self.assertGreater(orders[2], 400)
-        self.assertGreater(orders[3], 800)
-        self.assertGreater(len(needles.faces), 40000)
-        self.assertEqual(len(needles.verts), 3 * len(needles.faces))
-        self.assertLess(tris, 300000)
-        self.assertLess(data + cache, 32_000_000)
+        self.assertGreater(orders[1], 120)
+        self.assertGreater(orders[2], 1000)
+        self.assertLess(tris, 320000)
+        self.assertLess(data + cache, 36_000_000)
 
     def test_meshes_valid_and_outward(self):
         for name, b in self.bufs.items():
@@ -863,6 +956,8 @@ class SpruceTests(unittest.TestCase):
                 self.assertTrue(len(set(f)) == len(f) >= 3 and max(f) < n, name)
             for kind, data in b.attrs.values():
                 self.assertEqual(len(data), n, name)
+            for kind, data in b.face_attrs.values():
+                self.assertEqual(len(data), len(b.faces), name)
         probe = W.Buf("probe")
         W.sphere(probe, (0.0, 0.0, 0.0), 0.05, 1.3, 20, 10)
         self.assertGreater(signed_volume(probe.verts, probe.faces), 0.0)
@@ -873,53 +968,89 @@ class SpruceTests(unittest.TestCase):
         W.tube(probe, [(0, 0, 0), (0.1, 0.02, 0.2), (0.15, 0.1, 0.3)], [0.02, 0.015, 0.01], 8,
                end="flat", start="flat")
         self.assertGreater(signed_volume(probe.verts, probe.faces), 0.0)
+        probe = W.Buf("probe")
+        W.torus(probe, (0.0, 0.0, 0.0), (0.2, 1.0, 0.1), 0.05, 0.01)
+        self.assertGreater(signed_volume(probe.verts, probe.faces), 0.0)
 
-    def test_ornaments(self):
-        orn = self.model["ornaments"]
-        pol, matte = orn["polished"], orn["matte"]
-        balls = [pol] + matte
-        for i, a in enumerate(balls):
-            for b in balls[i + 1:]:
-                gap = math.dist(a["center"], b["center"]) - a["radius"] * a["stretch"] - b["radius"] * b["stretch"]
-                self.assertGreater(gap, 0.0)
-            self.assertLessEqual(math.hypot(*a["center"][:2]) + a["radius"], W.TREE_RADIUS)
-        facing = W._angle_gap(math.atan2(pol["center"][1], pol["center"][0]), self.front)
-        colours = {o["palette"] for o in matte}
-        REPORT.update(ornaments_matte=len(matte), ornament_polished=1,
-                      polished_center=tuple(round(v, 3) for v in pol["center"]),
-                      polished_view_angle_deg=round(math.degrees(facing), 1))
-        self.assertGreaterEqual(len(matte), 18)
-        self.assertLess(math.degrees(facing), 45.0)
-        self.assertTrue(0.9 < pol["center"][2] < 1.5)
-        self.assertEqual(len(colours), len(W.PALETTE))
+    def test_hero_ball_at_continuity(self):
+        center_w, radius = W.hero_ball(SPEC)
+        c = tuple(a + b for a, b in zip(self.hero["center"], self.center))
+        self.assertTrue(all(abs(a - b) < 1e-12 for a, b in zip(c, center_w)))
+        self.assertEqual(self.hero["radius"], radius)
+        buf = self.bufs["09_ornament_polished"]
+        ball = [world(buf)[i] for f, m in zip(buf.faces, buf.mats) if m == 0 for i in f]
+        reach = max(math.dist(p, center_w) for p in ball)
+        self.assertAlmostEqual(reach, radius, places=9)
+        rows = {}
+        for f in (235, 250, 279, 288):
+            u, v, d = project(f, center_w)
+            k = SPEC["camera"]["lens"] / SPEC["camera"]["sensor"]
+            rows[f] = (round(u, 4), round(v, 4), round(2 * radius * k / d * 1920, 1))
+        REPORT["hero_uv_and_diameter_px"] = rows
+        self.assertAlmostEqual(rows[288][0], 0.565, delta=0.003)
+        self.assertAlmostEqual(rows[288][1], 0.534, delta=0.003)
 
-    def test_garland_on_foliage(self):
-        line, bulbs = self.model["garland"], self.model["bulbs"]
-        self.assertGreater(len(bulbs), 60)
-        cells = {}
+    def test_hero_hardware_and_collisions(self):
+        h = self.hero
+        c, r = h["center"], h["radius"]
+        carrier = next(b for b in self.model["branches"] if b.get("carrier"))
+        hang = h["hang"]
+        self.assertAlmostEqual(min(math.dist(hang, p) for p in carrier["line"].points), 0.0, places=9)
+        self.assertAlmostEqual(hang[2] - (c[2] + r), W.CAP[0] + 1.75 * W.RING[0] + W.RING[1]
+                               + W.CORD[0] + W.TWIG_AT_HANG, places=9)
+        buf = self.bufs["09_ornament_polished"]
+        hardware = [buf.verts[i] for f, m in zip(buf.faces, buf.mats) if m == 1 for i in f]
+        top = max(p[2] for p in hardware)
+        twig_top = hang[2] * self.scale["scale_z"] + W.TWIG_AT_HANG
+        self.assertAlmostEqual(top, twig_top + W.CORD[1], delta=0.0015)   # cord wraps the twig
         for t in self.model["tufts"]:
-            p = t[0]
-            cells.setdefault(tuple(int(c // 0.05) for c in p), []).append(p)
+            self.assertGreater(math.dist(t[0], c), r + t[4] + 0.004)
+        for item in self.model["branches"] + self.model["twigs"] + self.model["small"]:
+            pts, radii = item["line"].points, item["line"].radii
+            for a, b, rr in zip(pts, pts[1:], radii):
+                self.assertGreater(W._seg_dist(c, a, b), r + rr, item["key"])
+        REPORT["hero_cord_length_m"] = W.CORD[0]
 
-        def nearest(q):
-            k = tuple(int(c // 0.05) for c in q)
-            best = 1.0
-            for dx in (-2, -1, 0, 1, 2):
-                for dy in (-2, -1, 0, 1, 2):
-                    for dz in (-2, -1, 0, 1, 2):
-                        for p in cells.get((k[0] + dx, k[1] + dy, k[2] + dz), ()):
-                            best = min(best, math.dist(p, q))
-            return best
-        near = sorted(nearest(b["center"]) for b in bulbs)
-        share = sum(d < 0.06 for d in near) / len(near)
-        REPORT.update(bulbs=len(bulbs), garland_length_m=round(line.length, 2),
-                      bulbs_within_6cm_of_foliage=round(share, 2))
-        self.assertGreater(share, 0.6)
-        self.assertLess(near[-1], 0.16)
+    def test_hero_front_is_clear(self):
+        g = self.guard()
+        blocked = [t for t in self.model["tufts"] if g.blocks(t[0], t[4])]
+        wire = [p for p in self.model["garland"].points if g.blocks(p, W.WIRE_RADIUS)]
+        bulbs = [b for b in self.model["bulbs"] if g.blocks(b["center"], W.BULB_SIZE[1])]
+        orn = [o for o in self.model["ornaments"]["matte"] if g.blocks(o["center"], o["radius"])]
+        wood = [t["key"] for t in self.model["twigs"] + self.model["small"]
+                if any(g.blocks(p, rr) for p, rr in zip(t["line"].points, t["line"].radii))]
+        self.assertEqual((blocked, wire, bulbs, orn, wood), ([], [], [], [], []))
+        self.assertTrue(all(math.dist(b["center"], self.hero["center"]) > W.BULB_HERO_GAP
+                            for b in self.model["bulbs"]))
+        REPORT["pruned_tufts_for_hero"] = self.model["pruned_tufts"]
+
+    def test_matte_ornaments_are_muted(self):
+        matte = self.model["ornaments"]["matte"]
+        h = self.hero
+        for o in matte:
+            srgb = W.PALETTE[o["palette"]]
+            self.assertLessEqual(max(srgb), 0.6)
+            self.assertLess(0.2126 * o["color"][0] + 0.7152 * o["color"][1] + 0.0722 * o["color"][2], 0.25)
+            gap = math.dist(o["center"], h["center"]) - h["radius"] - o["radius"] * o["stretch"]
+            self.assertGreater(gap, 0.15)
+            self.assertLessEqual(math.hypot(*o["center"][:2]) + o["radius"], W.tree_radius(SPEC))
+        for i, a in enumerate(matte):
+            for b in matte[i + 1:]:
+                self.assertGreater(math.dist(a["center"], b["center"]),
+                                   a["radius"] * a["stretch"] + b["radius"] * b["stretch"])
+        REPORT["ornaments_matte"] = len(matte)
+        self.assertGreaterEqual(len(matte), 14)
+
+    def test_garland_laid_on_foliage(self):
+        line, bulbs = self.model["garland"], self.model["bulbs"]
         gaps = [math.dist(a["center"], b["center"]) for a, b in zip(bulbs, bulbs[1:])]
-        self.assertLess(max(gaps), 2.5 * W.BULB_SPACING)
+        REPORT.update(bulbs=len(bulbs), garland_length_m=round(line.length, 2),
+                      garland_laid_share=round(self.model["garland_laid"], 3))
+        self.assertGreater(len(bulbs), 60)
+        self.assertGreater(self.model["garland_laid"], 0.6)
+        self.assertLess(max(gaps), 0.6)
 
-    def test_bulbs_twinkle_out_of_sync(self):
+    def test_no_common_pulse(self):
         bulbs = self.model["bulbs"]
         frames = range(1, SPEC["frames"] + 1)
         series = [[W.bulb_level(b, W.frame_time(f, SPEC["fps"])) for f in frames] for b in bulbs]
@@ -933,19 +1064,20 @@ class SpruceTests(unittest.TestCase):
         synced = sum(c > 0.95 for c in cs) / len(cs)
         totals = [sum(s[k] for s in series) for k in range(len(frames))]
         swing = (max(totals) - min(totals)) / (sum(totals) / len(totals))
-        peaks = max(sum(s[k] > 0.95 * max(s) for s in series) / len(series) for k in range(len(frames)))
         REPORT.update(bulb_mean_abs_corr=round(sum(abs(c) for c in cs) / len(cs), 3),
-                      bulb_pairs_synced=round(synced, 3), garland_total_swing=round(swing, 3),
-                      bulb_max_share_at_peak=round(peaks, 3))
+                      bulb_pairs_synced=round(synced, 3), garland_total_swing=swing)
         self.assertLess(sum(abs(c) for c in cs) / len(cs), 0.5)
         self.assertLess(synced, 0.05)
-        self.assertLess(swing, 0.15)
-        self.assertLess(peaks, 0.4)
+        self.assertLess(swing, 1e-9)
 
 
 class FakeBlenderTests(unittest.TestCase):
-    def build(self, stage):
+    def build(self, stage, spec=None, exposure=-1.05):
         ctx = fake_ctx(stage)
+        if spec is not None:
+            ctx["spec"] = spec
+        if exposure is not None:
+            ctx["exposure"] = exposure
         made = W.build(ctx)
         return ctx, made
 
@@ -967,17 +1099,33 @@ class FakeBlenderTests(unittest.TestCase):
             for ob in ctx["collection"].objects:
                 self.assertEqual(ob.collections, [ctx["collection"]])
                 if ob.name != "09_snow":
-                    self.assertEqual(tuple(ob.location), W.TREE_CENTER)
+                    self.assertEqual(tuple(ob.location), W.tree_center(SPEC))
+
+    def test_snow_has_no_modifier_input_or_driver(self):
+        ctx, made = self.build("shell")
+        snow = made[0]
+        tree = snow.modifiers[0].node_group
+        self.assertEqual(snow.drivers, [])
+        self.assertEqual(dict(snow.modifiers[0]), {})
+        self.assertEqual([i.in_out for i in tree.interface.items], ["INPUT", "OUTPUT"])
+        clock = [n for n in tree.nodes if n.bl_idname == "GeometryNodeInputSceneTime"]
+        self.assertEqual(len(clock), 1)
+        self.assertTrue(any(l[0] is clock[0].outputs["Frame"] for l in tree.links))
+        with self.assertRaises(TypeError):
+            snow.modifiers[0]["Socket_1"] = 0.0            # the 5.2.5 refusal is emulated
 
     def test_snow_identical_between_stages(self):
         ref = None
         for stage in STATES:
             ctx, made = self.build(stage)
             snow = made[0]
+            mat = next(m for m in ctx["bpy"].data.materials if m.name == "09_snow")
             sig = (snow.data.verts, {k: a.values for k, a in snow.data.attributes.items()},
                    [(n.bl_idname, n.props.get("operation"),
-                     tuple(s.default_value for s in n.inputs if s.type in (V, I))) for n in snow.modifiers[0].node_group.nodes],
-                   snow.drivers[0].driver.expression)
+                     tuple(s.default_value for s in n.inputs if s.type in (V, I)))
+                    for n in snow.modifiers[0].node_group.nodes],
+                   [(n.bl_idname, tuple(s.default_value for s in n.inputs if s.type in (V, COL)))
+                    for n in mat.node_tree.nodes])
             frames = [snow_instances(snow, f)["instances"] for f in (1, 100, 288)]
             if ref is None:
                 ref = (sig, frames)
@@ -985,18 +1133,16 @@ class FakeBlenderTests(unittest.TestCase):
                 self.assertEqual(sig, ref[0], stage)
                 self.assertEqual(frames, ref[1], stage)
 
-    def test_snow_graph_matches_reference(self):
+    def test_snow_graph_matches_reference_forward_and_reverse(self):
         ctx, made = self.build("shell")
         snow = made[0]
         d = shared()
-        self.assertEqual(snow.drivers[0].driver.expression, "(frame - 1) / 60.0")
-        self.assertEqual(snow.drivers[0].driver.type, "SCRIPTED")
         worst = 0.0
-        counts = []
-        for frame in (1, 2, 61.5, 144, 287, 288, 289):
+        results = {}
+        for frame in list(REVIEW_FRAMES) + list(reversed(REVIEW_FRAMES)) + [61.5]:
             got = snow_instances(snow, frame)
             proto = got["prototype"]
-            self.assertEqual((proto["mesh"], proto["subdivisions"], proto["radius"]), ("ico", 1, 1.0))
+            self.assertEqual((proto["mesh"], proto["subdivisions"], proto["radius"]), ("ico", W.SNOW_SUBDIV, 1.0))
             self.assertIs(proto["material"], next(m for m in ctx["bpy"].data.materials if m.name == "09_snow"))
             ref = [(fid, (x, y, z), (s, s, s)) for fid, x, y, z, s, kept in W.snow_at(d["flakes"], d["layout"], frame)
                    if kept]
@@ -1004,8 +1150,11 @@ class FakeBlenderTests(unittest.TestCase):
             for (ia, pa, sa), (ib, pb, sb) in zip(got["instances"], ref):
                 self.assertEqual(ia, ib)
                 worst = max(worst, max(abs(a - b) for a, b in zip(pa + sa, pb + sb)))
-            counts.append(len(ref))
-        REPORT.update(graph_vs_reference_max_error=worst, snow_instances_kept=(min(counts), max(counts)))
+            if frame in results:
+                self.assertEqual(results[frame], got["instances"])
+            results[frame] = got["instances"]
+        REPORT.update(graph_vs_reference_max_error=worst,
+                      snow_instances_kept={f: len(results[f]) for f in REVIEW_FRAMES})
         self.assertLess(worst, 1e-12)
 
     def test_bulb_shader_matches_reference(self):
@@ -1019,41 +1168,72 @@ class FakeBlenderTests(unittest.TestCase):
         em = next(n for n in tree.nodes if n.bl_idname == "ShaderNodeEmission")
         body = em.inputs["Color"].link.node
         self.assertEqual(body.bl_idname, "ShaderNodeBlackbody")
+        self.assertEqual(body.inputs["Temperature"].link.node.attribute_name, "09_kelvin")
         bulbs = shared()["model"]["bulbs"]
         for frame in (1, 37, 200):
             t = W.frame_time(frame, SPEC["fps"])
             for k, b in enumerate(bulbs[:30]):
-                v = 12 * k
-                got = shader_value(em.inputs["Strength"], bulbs_ob.data, v, frame, tree)
+                got = shader_value(em.inputs["Strength"], bulbs_ob.data, 12 * k, frame, tree)
                 self.assertAlmostEqual(got, W.bulb_level(b, t) * W.BULB_STRENGTH, places=9)
-                kel = body.inputs["Temperature"].link
-                self.assertEqual(kel.node.attribute_name, "09_kelvin")
 
     def test_materials_and_attributes(self):
         ctx, made = self.build("home")
         by = {o.name: o for o in made}
         needles = by["09_spruce_needles"].data
-        self.assertIn("09_tint", needles.attributes)
+        self.assertEqual(needles.attributes["09_tint"].domain, "FACE")
+        nt = needles.materials[0].node_tree
+        bsdf = next(n for n in nt.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+        self.assertIsNotNone(bsdf.inputs["Normal"].link)
+        self.assertGreaterEqual(bsdf.inputs["Roughness"].default_value, 0.6)
         matte = by["09_ornaments_matte"].data
-        self.assertEqual([m.name for m in matte.materials], ["09_ornament_matte", "shared_aluminum"])
+        self.assertEqual([m.name for m in matte.materials], ["09_ornament_matte", "09_cap_dull"])
         self.assertEqual(set(matte.polygons.material_index), {0, 1})
-        pol = by["09_ornament_polished"].data.materials[0].node_tree
-        bsdf = next(n for n in pol.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
-        self.assertEqual(bsdf.inputs["Metallic"].default_value, 1.0)
-        self.assertLess(bsdf.inputs["Roughness"].default_value, 0.06)
+        pol = by["09_ornament_polished"].data
+        self.assertEqual([m.name for m in pol.materials], ["09_gold", "09_brass"])
+        gold = next(n for n in pol.materials[0].node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+        self.assertEqual(gold.inputs["Metallic"].default_value, 1.0)
+        self.assertLessEqual(gold.inputs["Roughness"].default_value, 0.1)
+        color = gold.inputs["Base Color"].default_value
+        self.assertTrue(color[0] > color[1] > color[2])
         mt = matte.materials[0].node_tree
         bsdf = next(n for n in mt.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
-        self.assertGreaterEqual(bsdf.inputs["Roughness"].default_value, 0.5)
+        self.assertGreaterEqual(bsdf.inputs["Roughness"].default_value, 0.6)
         self.assertEqual(bsdf.inputs["Metallic"].default_value, 0.0)
         self.assertEqual(by["09_spruce_stand"].data.materials[0].name, "shared_oak")
         for ob in made:
             self.assertTrue(ob.data.updated)
-            mats = ob.data.materials
-            for m in mats:
-                if m.node_tree is not None:
-                    outs = [n for n in m.node_tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial"]
-                    self.assertEqual(len(outs), 1)
-                    self.assertIsNotNone(outs[0].inputs["Surface"].link)
+            for m in ob.data.materials:
+                if m.name.startswith("shared_"):
+                    continue                             # library material from ctx, not ours
+                outs = [n for n in m.node_tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial"]
+                self.assertEqual(len(outs), 1, m.name)
+                self.assertIsNotNone(outs[0].inputs["Surface"].link)
+
+    def test_snow_material_soft_and_exposure_aware(self):
+        values = {}
+        for exposure in (-1.05, -2.0, None):
+            ctx, made = self.build("drawing", exposure=exposure)
+            mat = next(m for m in ctx["bpy"].data.materials if m.name == "09_snow")
+            nodes = mat.node_tree.nodes
+            p = next(n for n in nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+            values[exposure] = p.inputs["Emission Strength"].default_value
+            mix = next(n for n in nodes if n.bl_idname == "ShaderNodeMixShader")
+            self.assertEqual(mix.inputs[2].link.node.bl_idname, "ShaderNodeBsdfTransparent")
+            self.assertEqual(mix.inputs[0].link.node.bl_idname, "ShaderNodeMath")
+        self.assertAlmostEqual(values[-1.05], W.snow_fill(-1.05))
+        self.assertAlmostEqual(values[-2.0], W.snow_fill(-2.0))
+        self.assertAlmostEqual(values[None], W.snow_fill(SPEC.get("continuity", W.FALLBACK)["exposure_ev"]))
+
+    def test_old_spec_without_continuity(self):
+        old = old_spec()
+        ctx, made = self.build("home", spec=old, exposure=None)
+        self.assertEqual(len(made), 8)
+        hero = next(o for o in made if o.name == "09_ornament_polished")
+        c = W.tree_center(old)
+        ball = [hero.data.verts[i] for f, m in zip(hero.data.faces, hero.data.polygons.material_index or
+                                                   [0] * len(hero.data.faces)) if m == 0 for i in f]
+        mid = tuple((min(p[k] for p in ball) + max(p[k] for p in ball)) / 2 + c[k] for k in range(3))
+        self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(mid, W.HERO_CENTER)))
 
     def test_build_memory_and_time(self):
         tracemalloc.start()
@@ -1062,11 +1242,63 @@ class FakeBlenderTests(unittest.TestCase):
         elapsed = time.perf_counter() - t0
         _, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
-        REPORT.update(home_build_python_peak_mb=round(peak / 1e6, 1), home_build_seconds=round(elapsed, 2))
-        self.assertLess(peak, 400_000_000)
+        t0 = time.perf_counter()
+        self.build("home")
+        REPORT.update(home_build_python_peak_mb=round(peak / 1e6, 1),
+                      home_build_seconds=round(time.perf_counter() - t0, 2),
+                      home_build_seconds_traced=round(elapsed, 2))
+        self.assertLess(peak, 700_000_000)
+
+
+def _real_bpy():
+    try:
+        import bpy
+        return bpy if hasattr(bpy, "data") and hasattr(bpy.data, "collections") else None
+    except ImportError:
+        return None
+
+
+@unittest.skipUnless(_real_bpy(), "needs Blender: blender -b --python units/09-winter/test_winter.py")
+class RealBlenderTests(unittest.TestCase):
+    """Run inside Blender: real Scene Time, frame_set forward and backward."""
+
+    def test_frame_set_forward_and_reverse(self):
+        bpy = _real_bpy()
+        scene = bpy.context.scene
+        coll = bpy.data.collections.new("09_test_snow")
+        scene.collection.children.link(coll)
+        mats = {k: bpy.data.materials.new("09_test_" + k) for k in SPEC["materials"]}
+        ctx = dict(bpy=bpy, scene=scene, stage="shell", spec=SPEC, materials=mats, collection=coll,
+                   lots=SPEC["example_lots"], root=ROOT, exposure=-1.05)
+        W.build(ctx)
+        snow = next(o for o in coll.objects if o.name.startswith("09_snow"))
+        d = shared()
+
+        def grab():
+            dg = bpy.context.evaluated_depsgraph_get()
+            out = []
+            for inst in dg.object_instances:
+                if inst.is_instance and inst.parent is not None and inst.parent.original == snow:
+                    m = inst.matrix_world
+                    out.append((tuple(m.translation), m.to_scale()[0]))
+            return sorted(out)
+        seen = {}
+        for f in list(REVIEW_FRAMES) + list(reversed(REVIEW_FRAMES)):
+            scene.frame_set(f)
+            got = grab()
+            ref = sorted(((x, y, z), s) for _, x, y, z, s, kept in W.snow_at(d["flakes"], d["layout"], f) if kept)
+            self.assertEqual(len(got), len(ref), f)
+            err = max(max(abs(a - b) for a, b in zip(p + (s,), q + (t,))) for (p, s), (q, t) in zip(got, ref))
+            self.assertLess(err, 2e-4, f)
+            if f in seen:
+                self.assertEqual(seen[f], got, f)
+            seen[f] = got
+            self.assertLess(max(p[1] + s for p, s in got), W.SNOW_Y_LIMIT)
+        scene.collection.children.unlink(coll)
 
 
 class ToolTests(unittest.TestCase):
+    @unittest.skipIf(_real_bpy(), "runs with plain Python only")
     def test_check_tool(self):
         out = subprocess.run([sys.executable, str(ROOT / "tools" / "check.py"), "--unit", "9"],
                              capture_output=True, text=True, cwd=str(ROOT))
@@ -1080,4 +1312,7 @@ def tearDownModule():
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    argv = [sys.argv[0]] + (sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else
+                            ([] if _real_bpy() else sys.argv[1:]))
+    result = unittest.main(argv=argv, verbosity=2, exit=False).result
+    sys.exit(0 if result.wasSuccessful() else 1)

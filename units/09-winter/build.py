@@ -4,18 +4,23 @@ build(ctx) is called once per clean stage state (see CLAUDE.md).
 
 * Every stage: ``09_snow`` is a point mesh with stable ids and per-flake
   parameters.  A Geometry Nodes modifier computes each flake position in
-  closed form from a driven Time input t = (frame - 1) / fps, where fps is
-  spec.fps (60).  There is no simulation state, so playing forward, backward
-  or rendering a single frame gives the same flakes, identical in all stages.
-  Every flake, including its radius and sway, stays at y < -0.12.
-* Home only: a compact asymmetric spruce with whorl and inter-whorl branches,
-  laterals and twigs, needle tufts merged into one mesh, a stand, a garland
-  wire with emissive micro bulbs twinkling with individual phases, matte
-  ornaments and one polished ball.
+  closed form from the Scene Time frame, t = (Frame - 1) / fps with fps from
+  spec (60).  There is no simulation state and no modifier input, so playing
+  forward, backward or rendering a single frame gives the same flakes,
+  identical in all stages.  Every flake, with radius and sway, stays at
+  y < -0.12.  Flakes have a cold emissive fill compensated for the shot
+  exposure and a transparent rim, and their size follows the viewing depth.
+* Home only: a compact asymmetric spruce (15 irregular whorls, laterals and
+  short shoots, needles merged into one mesh), a stand, a garland wire laid
+  on the foliage with emissive micro bulbs twinkling with balanced phases,
+  muted matte ornaments and one polished gold ball at spec.continuity.hero
+  on a carrier twig with cap, ring and cord loop, its front kept clear.
 
 The generators below never import bpy, so plain Python tests can run them.
 Random values come from a counter-based hash of spec.seed and a stable key
-per element, so an element keeps its values when counts change.
+per element, so an element keeps its values when counts change.  Values come
+from spec.continuity when present, with a compact fallback for the first
+spec (round-1 interface kept).
 """
 import bisect
 import importlib.util
@@ -27,44 +32,103 @@ ROOT = Path(__file__).resolve().parents[2]
 TAU = 2.0 * math.pi
 GOLDEN = math.pi * (3.0 - math.sqrt(5.0))
 
-# Tree contract from tasks/09-winter.md.  Local coordinates have the origin at
-# the tree centre on the floor; objects are placed at TREE_CENTER.
+# Contract values.  spec.continuity overrides them; these keep an old spec working.
 TREE_STAGE = "home"
 TREE_CENTER = (3.65, 2.75, 0.0)
 TREE_HEIGHT = 2.36
 TREE_RADIUS = 0.82
+HERO_CENTER = (3.40, 2.38, 1.34)
+HERO_RADIUS = 0.085
+FALLBACK = {
+    "tree": {"center": list(TREE_CENTER), "height": TREE_HEIGHT, "radius": TREE_RADIUS},
+    "hero": {"center": list(HERO_CENTER), "radius": HERO_RADIUS},
+    "exposure_ev": -1.05,
+}
 
 # Snow.  Positions are scene metres, the wrap box follows the camera rail.
 SNOW_Y_LIMIT = -0.12          # nothing of a flake may reach this plane
 SNOW_Y_MARGIN = 0.045         # centre limit = SNOW_Y_LIMIT - margin
 SNOW_SWAY_Y = 0.018           # max sway towards the glass, < margin - radius
-SNOW_RADIUS = (0.0012, 0.0032)
+SNOW_RADIUS = (0.0012, 0.0030)  # base radius before the depth factor
+SNOW_DEPTH = (0.6, 0.5, 1.45)   # size factor d**0.6 clamped to [0.5, 1.45], d = depth
+SNOW_BACK = 1.4               # size factor behind the camera (seen in reflections)
+SNOW_NEAR = (0.35, 0.30, 1.0)   # keep share a + (1 - a) * smoothstep(0.3, 1.0, depth)
 SNOW_SPEED = (0.50, 0.95)     # fall speed, m/s; one fall cycle per shot length
-SNOW_DENSITY = (60.0, 20.0)   # flakes per m3 in front of / behind the camera
+SNOW_DENSITY = (70.0, 20.0)   # flakes per m3 in front of / behind the camera
 SNOW_SLANT = 0.10             # +X drift per metre of fall (light wind)
-SNOW_FADE = 0.06              # part of the cycle used to grow and shrink
+SNOW_FADE = 0.08              # part of the cycle used to grow and shrink
 SNOW_KEEP = 0.02              # flakes under 2 % of their size are not instanced
-SNOW_CLEAR = (0.22, 0.38)     # fade band added to the camera reach around its rail
+SNOW_CLEAR = (0.25, 0.55)     # fade band added to the camera reach around its rail
 SNOW_Z0 = 0.0                 # flakes land and vanish at terrace level
+SNOW_SUBDIV = 2               # ico sphere 42 vertices, round silhouette up close
+SNOW_FILL = 0.25              # display-referred cold fill, x 2**-exposure
+SNOW_FILL_COLOR = (0.72, 0.82, 1.0)
+SNOW_EDGE = (0.30, 0.95, 0.12)  # facing smoothstep range, transparency at the core
 
 # Garland look.  Strength is scene-linear emission for local tuning.
 WIRE_RADIUS = 0.0011
 BULB_SPACING = 0.105
 BULB_SIZE = (0.0026, 0.0040)  # radius across and along the bulb axis
-BULB_STRENGTH = 240.0
-BULB_LEVEL = (0.70, 0.30)     # level = base + swing * sin(omega * t + phase)
+BULB_STRENGTH = 180.0
+BULB_LEVEL = (0.70, 0.30)     # level = gain * base + swing * sin(omega * t + phase)
 BULB_KELVIN = (2350.0, 2800.0)
-NEEDLE_WIDTH = 0.0016         # half width of a needle blade at its root
+BULB_CYCLES = (1, 2, 3, 4, 5)   # whole cycles per shot length
+BULB_HERO_GAP = 0.20          # no bulb this close to the hero centre
 
-# Matte palette as sRGB, converted to linear when stored.
+# Hero hardware, metres.
+CAP = (0.012, 0.0004, 0.0145)  # height above the ball top, inset below, radius
+RING = (0.0055, 0.0011)        # torus major and minor radius
+CORD = (0.045, 0.0007)         # cord length from ring to twig, radius
+TWIG_AT_HANG = 0.004           # carrier twig radius at the hang point
+
+# Muted matte palette as sRGB, converted to linear when stored.  No near-white.
 PALETTE = (
-    (0.86, 0.82, 0.72),   # ivory
-    (0.50, 0.58, 0.46),   # sage
-    (0.70, 0.38, 0.26),   # terracotta
-    (0.45, 0.10, 0.13),   # burgundy
-    (0.78, 0.60, 0.28),   # ochre
-    (0.36, 0.45, 0.52),   # smoky blue
+    (0.42, 0.49, 0.39),   # sage
+    (0.56, 0.31, 0.22),   # dusty terracotta
+    (0.37, 0.10, 0.12),   # deep burgundy
+    (0.56, 0.43, 0.21),   # muted ochre
+    (0.29, 0.36, 0.43),   # slate blue
+    (0.43, 0.36, 0.30),   # warm taupe
 )
+
+# Crown density.  "shoots" is the chosen variant.  "fat" is the review probe on
+# the same skeleton: round-1 shoots and tufts with uniformly thick needle blades.
+DENSITY = {
+    "whorls": 15,
+    "whorl_count": (5, 7),
+    "inter_count": (3, 5),
+    "lateral_step": (0.026, 0.034),
+    "tertiary_min": 0.05,
+    "tertiary_step": (0.022, 0.030),
+    "hang": (0.25, 0.35, 40.0, 72.0),   # comb habit: share a + b * (1 - h) hangs 40-72 deg
+    "trunk_shoots": (70.0, 0.07, 0.18),  # short shoots per metre of trunk between whorls
+    "needles": "rows",                  # four needle rows per shoot, shared root points
+    "needle_width": (0.0007, 0.0010),   # blade half width (blades mode only)
+    "tufts": {
+        # order: start fraction, spacing, needle length, needles, angle, tint base, tint slope
+        0: (0.0, 0.026, 0.023, 12, 0.62, 0.62, 0.20),
+        1: (0.08, 0.024, 0.023, 12, 0.95, 0.25, 0.45),
+        2: (0.03, 0.024, 0.022, 12, 0.95, 0.40, 0.30),
+        3: (0.0, 0.024, 0.020, 8, 0.98, 0.55, 0.25),
+    },
+}
+VARIANTS = {
+    "shoots": {},
+    "fat": {
+        "hang": (0.0, 0.0, 40.0, 72.0),
+        "trunk_shoots": (0.0, 0.07, 0.18),
+        "needles": "blades",
+        "tertiary_min": 0.06,
+        "tertiary_step": (0.028, 0.038),
+        "needle_width": (0.0016, 0.0016),
+        "tufts": {
+            0: (0.0, 0.026, 0.023, 12, 0.62, 0.62, 0.20),
+            1: (0.18, 0.026, 0.023, 10, 0.95, 0.25, 0.45),
+            2: (0.03, 0.026, 0.023, 10, 0.95, 0.40, 0.30),
+            3: (0.0, 0.026, 0.021, 9, 0.98, 0.55, 0.25),
+        },
+    },
+}
 
 
 # --------------------------------------------------------------------------
@@ -184,7 +248,7 @@ class Polyline:
 
 
 # --------------------------------------------------------------------------
-# Contract access
+# Contract and spec access
 # --------------------------------------------------------------------------
 def load_contract(root=None):
     """Load core/contract.py by path so the shared pose() is used as is."""
@@ -195,14 +259,43 @@ def load_contract(root=None):
     return module
 
 
+def continuity(spec):
+    """spec.continuity merged over the fallback of the first spec version."""
+    merged = dict(FALLBACK)
+    merged.update((spec or {}).get("continuity") or {})
+    return merged
+
+
+def tree_center(spec):
+    return tuple(float(v) for v in continuity(spec)["tree"]["center"])
+
+
+def tree_height(spec):
+    return float(continuity(spec)["tree"]["height"])
+
+
+def tree_radius(spec):
+    return float(continuity(spec)["tree"]["radius"])
+
+
+def hero_ball(spec):
+    hero = continuity(spec)["hero"]
+    return tuple(float(v) for v in hero["center"]), float(hero["radius"])
+
+
+def exposure_ev(ctx, spec):
+    value = ctx.get("exposure")
+    return float(value) if value is not None else float(continuity(spec)["exposure_ev"])
+
+
 def frame_time(frame, fps):
-    """Time in seconds of a source frame; preview frames use the same value."""
-    return (frame - 1) / fps
+    """Time in seconds of a source frame, as the node graph computes it."""
+    return (frame - 1.0) * (1.0 / fps)
 
 
 def front_azimuth(spec, contract):
     """Mean direction from the tree to the camera while the home pane is seen."""
-    cx, cy = TREE_CENTER[0], TREE_CENTER[1]
+    cx, cy, _ = tree_center(spec)
     sx = sy = 0.0
     for f in range(1, spec["frames"] + 1):
         if "home" in contract.spans(f):
@@ -211,6 +304,12 @@ def front_azimuth(spec, contract):
             sx += d[0]
             sy += d[1]
     return math.atan2(sy, sx) if sx or sy else -math.pi / 2
+
+
+def hero_cameras(spec, contract, frames=range(208, 289, 8)):
+    """Camera positions while the hero is on screen, in tree-local space."""
+    c = tree_center(spec)
+    return [tuple(p - q for p, q in zip(contract.pose(f)[:3], c)) for f in frames]
 
 
 # --------------------------------------------------------------------------
@@ -239,36 +338,46 @@ def snow_layout(spec, pose):
     }
 
 
+def snow_size(depth):
+    """World radius factor: near flakes shrink, far ones grow (visible size ~ d**-0.4)."""
+    exp, lo, hi = SNOW_DEPTH
+    return min(hi, max(lo, max(depth, 1e-3) ** exp))
+
+
 def snow_flakes(spec, layout):
     """Per-flake tuples (id, x0, y0, H, sigma, r, ax, wx, px, ay, wy, py).
 
     A flake falls once per shot length T over its own height H = v * T, so
     frame f and frame f + frames are identical.  Sway frequencies are whole
     multiples of 1 / T for the same reason.  Count follows the mean of 1/H.
+    In front of the camera the radius follows the depth and the nearest
+    metre is thinned; ids stay stable because every flake owns its stream.
     """
     period = layout["period"]
     hmin, hmax = SNOW_SPEED[0] * period, SNOW_SPEED[1] * period
     mean_inv_h = math.log(hmax / hmin) / (hmax - hmin)
     x0, x1 = layout["x"]
+    cy = layout["axis"][0]
+    keep_base, near0, near1 = SNOW_NEAR
     flakes = []
     for layer, (ya, yb, density) in enumerate(layout["layers"]):
         count = int(round(density * (x1 - x0) * (yb - ya) / mean_inv_h))
         for k in range(count):
             g = Stream(spec["seed"], "09-snow", layer, k)
-            flakes.append((
-                layer * 1000000 + k,
-                g.uniform(x0, x1),
-                g.uniform(ya, yb),
-                g.uniform(hmin, hmax),
-                g.random(),
-                SNOW_RADIUS[0] + (SNOW_RADIUS[1] - SNOW_RADIUS[0]) * g.random() ** 1.7,
-                g.uniform(0.006, 0.030),
-                TAU * (2 + g.index(3)) / period,
-                g.uniform(0.0, TAU),
-                g.uniform(0.003, SNOW_SWAY_Y),
-                TAU * (1 + g.index(3)) / period,
-                g.uniform(0.0, TAU),
-            ))
+            x, y = g.uniform(x0, x1), g.uniform(ya, yb)
+            h, sigma = g.uniform(hmin, hmax), g.random()
+            base = SNOW_RADIUS[0] + (SNOW_RADIUS[1] - SNOW_RADIUS[0]) * g.random() ** 1.7
+            sway = (g.uniform(0.006, 0.030), TAU * (2 + g.index(3)) / period, g.uniform(0.0, TAU),
+                    g.uniform(0.003, SNOW_SWAY_Y), TAU * (1 + g.index(3)) / period, g.uniform(0.0, TAU))
+            keep = g.random()
+            if layer == 0:
+                depth = y - cy
+                if keep > keep_base + (1.0 - keep_base) * _smooth(near0, near1, depth):
+                    continue
+                r = base * snow_size(depth)
+            else:
+                r = base * SNOW_BACK
+            flakes.append((layer * 1000000 + k, x, y, h, sigma, r) + sway)
     return flakes
 
 
@@ -320,6 +429,7 @@ class Buf:
         self.mats = []
         self.smooth = []
         self.attrs = {}
+        self.face_attrs = {}
 
     def face(self, idx, mat=0, smooth=True):
         self.faces.append(tuple(idx))
@@ -434,14 +544,67 @@ def ellipsoid_ico(buf, center, axis, r_across, r_along, mat=0):
         buf.face((base + a, base + b, base + c), mat)
 
 
+def torus(buf, center, normal, major, minor, seg=16, sides=6, mat=0):
+    """Ring around ``normal``, outward winding."""
+    w = _unit(normal)
+    u, v = _frame_for(w)
+    base = len(buf.verts)
+    for i in range(seg):
+        a = TAU * i / seg
+        e = _add(_mul(u, math.cos(a)), _mul(v, math.sin(a)))
+        rc = _add(center, _mul(e, major))
+        for j in range(sides):
+            b = TAU * j / sides
+            buf.verts.append(_add(rc, _add(_mul(e, minor * math.cos(b)), _mul(w, minor * math.sin(b)))))
+    for i in range(seg):
+        for j in range(sides):
+            i1, j1 = (i + 1) % seg, (j + 1) % sides
+            buf.face((base + i * sides + j, base + i1 * sides + j, base + i1 * sides + j1,
+                      base + i * sides + j1), mat)
+
+
+def _spline(knots, steps):
+    """Catmull-Rom through 2D knots; every knot is a sample."""
+    pts = [knots[0]] + list(knots) + [knots[-1]]
+    out = []
+    for i in range(1, len(pts) - 2):
+        p0, p1, p2, p3 = pts[i - 1], pts[i], pts[i + 1], pts[i + 2]
+        for s in range(steps):
+            t = s / steps
+            out.append(tuple(0.5 * (2 * p1[k] + (p2[k] - p0[k]) * t + (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * t * t
+                                    + (3 * p1[k] - p0[k] - 3 * p2[k] + p3[k]) * t ** 3) for k in range(2)))
+    out.append(tuple(knots[-1]))
+    return out
+
+
 # --------------------------------------------------------------------------
 # Spruce model
 # --------------------------------------------------------------------------
-def _primary(axis, trunk_r, z, theta, length, h, g, key, inter=False):
+class Guard:
+    """Keep the hero ball free: collision shell plus its view toward the camera."""
+
+    def __init__(self, center, radius, cams):
+        self.c, self.r = center, radius
+        self.views = [_unit(_sub(cam, center)) for cam in cams]
+
+    def blocks(self, p, extent):
+        d = _sub(p, self.c)
+        dd = _dot(d, d)
+        if dd < (self.r + extent + 0.004) ** 2:
+            return True
+        lim = (1.08 * self.r + extent) ** 2
+        for v in self.views:
+            a = _dot(d, v)
+            if a > -0.25 * self.r and dd - a * a < lim:
+                return True
+        return False
+
+
+def _primary(axis, trunk_r, z, theta, length, h, g, key, inter=False, droop=1.0):
     base = axis(z)
     rt = trunk_r(z)
     elev = math.radians(-8.0 + 30.0 * h) + g.uniform(-0.07, 0.07) + (0.10 if inter else 0.0)
-    sag = (0.05 + 0.12 * (1.0 - h)) * min(1.2, length / 0.6) * g.uniform(0.8, 1.2)
+    sag = (0.05 + 0.12 * (1.0 - h)) * min(1.2, length / 0.6) * g.uniform(0.8, 1.2) * droop
     curl = g.uniform(0.10, 0.18) * (1.0 - 0.5 * h)
     bend = g.uniform(-0.16, 0.16)
     segs = max(4, int(length / 0.06))
@@ -456,6 +619,25 @@ def _primary(axis, trunk_r, z, theta, length, h, g, key, inter=False):
         pts.append((base[0] + rho * math.cos(phi), base[1] + rho * math.sin(phi), z + dz))
         radii.append(rb * (1.0 - 0.80 * u) + 0.0006)
     return {"line": Polyline(pts, radii), "order": 1, "h": h, "theta": theta, "key": key}
+
+
+def _carrier(axis, trunk_r, hang, h):
+    """Branch that carries the hero: passes exactly through ``hang`` and dips there."""
+    za = hang[2] - 0.035
+    base = axis(za)
+    dx, dy = hang[0] - base[0], hang[1] - base[1]
+    rho_h, th = math.hypot(dx, dy), math.atan2(dy, dx)
+    rt = trunk_r(za)
+    knots = [(0.6 * rt, za), (0.35 * rho_h, za + 0.028), (0.72 * rho_h, hang[2] + 0.010),
+             (rho_h, hang[2]), (rho_h + 0.07, hang[2] + 0.014)]
+    pts, radii = [], []
+    for rho, z in _spline(knots, 4):
+        pts.append((base[0] + rho * math.cos(th), base[1] + rho * math.sin(th), z))
+        f = rho / rho_h
+        radii.append(0.0085 + (TWIG_AT_HANG - 0.0085) * f if f <= 1.0 else
+                     TWIG_AT_HANG - 0.0016 * (f - 1.0) * rho_h / 0.07)
+    return {"line": Polyline(pts, radii), "order": 1, "h": h, "theta": th, "key": (99, 0),
+            "carrier": True, "dir": th}
 
 
 def _side_frame(t):
@@ -477,8 +659,8 @@ def _twig(p, t, side, yaw_deg, droop, ell, nseg, r0, r1, bend):
     return Polyline(pts, radii)
 
 
-def _laterals(branch, g):
-    """Alternating side shoots every 3.6-5 cm, longest near the trunk."""
+def _laterals(branch, g, step, hang):
+    """Alternating side shoots, longest near the trunk; some hang like a comb."""
     line, h = branch["line"], branch["h"]
     total = line.length
     out = []
@@ -490,17 +672,26 @@ def _laterals(branch, g):
         frac = s / total
         ell = max(0.03, min(0.30, 0.48 * total) * (1.0 - frac) ** 0.5 * g.uniform(0.75, 1.2))
         droop = math.radians(6.0 + 22.0 * (1.0 - h)) + g.uniform(-0.30, 0.25)
+        bend = (0.30, -0.22)
+        hanging = g.random() < hang[0] + hang[1] * (1.0 - h)
+        if hanging:
+            droop = math.radians(g.uniform(hang[2], hang[3]))
+            bend = (0.12, -0.35)
+            low = p[2] - 0.25                 # never below the stand top
+            if low < ell * math.sin(droop):
+                droop = math.asin(_clamp(low / ell, 0.0, 1.0))
         r0 = 0.0012 + 0.0024 * min(1.0, ell / 0.25)
         tw = _twig(p, t, side, g.uniform(40.0, 78.0), droop, ell, max(3, int(ell / 0.03)),
-                   r0, 0.4 * r0, (0.30, -0.22))
-        out.append({"line": tw, "order": 2, "h": h, "key": branch["key"] + (j,), "frac": frac})
+                   r0, 0.4 * r0, bend)
+        out.append({"line": tw, "order": 2, "h": h, "key": branch["key"] + (j,), "frac": frac,
+                    "hanging": hanging})
         side = -side
         j += 1
-        s += 0.030 + 0.010 * g.random()
+        s += g.uniform(*step)
     return out
 
 
-def _tertiaries(twig, g):
+def _tertiaries(twig, g, step):
     """Short shoots along a lateral, alternating sides."""
     line, h = twig["line"], twig["h"]
     total = line.length
@@ -517,7 +708,7 @@ def _tertiaries(twig, g):
         out.append({"line": tw, "order": 3, "h": h, "key": twig["key"] + (j,), "frac": frac})
         side = -side
         j += 1
-        s += 0.028 + 0.010 * g.random()
+        s += g.uniform(*step)
     return out
 
 
@@ -537,21 +728,25 @@ def _tufts(line, start, spacing, length, count, beta, tint0, slope, g, key):
     return out
 
 
-TUFT_RULES = {
-    # order: start fraction, spacing, needle length, needles, angle, tint base, tint slope
-    0: (0.0, 0.030, 0.023, 12, 0.62, 0.62, 0.20),
-    1: (0.18, 0.030, 0.023, 10, 0.95, 0.25, 0.45),
-    2: (0.03, 0.030, 0.023, 10, 0.95, 0.40, 0.30),
-    3: (0.0, 0.030, 0.021, 9, 0.98, 0.55, 0.25),
-}
+def _clip(item, guard):
+    """Cut a branch where it would enter the hero zone; None when nothing is left."""
+    pts, radii = item["line"].points, item["line"].radii
+    for i, (p, r) in enumerate(zip(pts, radii)):
+        if guard.blocks(p, r + 0.004):
+            if i < 3:
+                return None
+            item = dict(item)
+            item["line"] = Polyline(pts[:i], radii[:i])
+            return item
+    return item
 
 
 def _crown_profile(tufts, envelope, asym, zbin=0.04, nth=48):
-    """Outer foliage radius near (z, azimuth) for draping the garland.
+    """Outer foliage radius near (z, azimuth) for laying the garland.
 
     Each (height, azimuth) cell keeps the 85th percentile radius of its tufts;
-    a query takes the largest cell value within +-0.12 m and one azimuth cell,
-    so a wire crossing the gap between tiers rests on the tier tips.
+    a query takes the largest cell value within +-0.12 m and ``spread`` azimuth
+    cells, so a wire crossing the gap between tiers rests on the tier tips.
     """
     grid = {}
     for t in tufts:
@@ -580,9 +775,30 @@ def _seg_dist(p, a, b):
     return math.sqrt(_dot(d, d))
 
 
-def tree_model(seed, front=-math.pi / 2, period=4.8):
+def hero_layout(center, radius, hang_twig_r=TWIG_AT_HANG):
+    """Vertical stack of the hero: ball, cap, ring, cord, twig axis (local)."""
+    top = center[2] + radius
+    cap_top = top + CAP[0]
+    ring_c = cap_top + RING[0] * 0.75
+    ring_top = ring_c + RING[0] + RING[1]
+    twig_axis = ring_top + CORD[0] + hang_twig_r
+    return {"center": center, "radius": radius, "stretch": 1.0, "kind": "polished",
+            "cap": (top - CAP[1] - 0.0035, cap_top), "ring": ring_c, "ring_top": ring_top,
+            "hang": (center[0], center[1], twig_axis)}
+
+
+def tree_model(seed, front=-math.pi / 2, period=4.8, spec=None, density=None, cams=None):
     """Spruce skeleton, needle tufts, garland path, bulbs and ornaments (local)."""
-    H = TREE_HEIGHT
+    H = tree_height(spec)
+    rmax = tree_radius(spec)
+    tc = tree_center(spec)
+    hero_w, hero_r = hero_ball(spec)
+    hero = hero_layout((hero_w[0] - tc[0], hero_w[1] - tc[1], hero_w[2] - tc[2]), hero_r)
+    dens = dict(DENSITY)
+    dens.update(density or {})
+    if cams is None:
+        cams = hero_cameras(spec or {"continuity": FALLBACK}, load_contract())
+    guard = Guard(hero["center"], hero_r, cams)
 
     def rnd(*key):
         return Stream(seed, "09-tree", *key)
@@ -603,7 +819,7 @@ def tree_model(seed, front=-math.pi / 2, period=4.8):
     def trunk_r(z):
         return 0.0032 + 0.041 * max(0.0, 1.0 - z / H) ** 0.95
 
-    crown_base, top_whorl = 0.44, H - 0.31
+    crown_base, top_whorl = 0.42, H - 0.27
     span = top_whorl - crown_base
     full_side = front - math.radians(70.0)
     flat_side = front + math.radians(35.0) + g.uniform(-0.25, 0.25)
@@ -617,125 +833,205 @@ def tree_model(seed, front=-math.pi / 2, period=4.8):
     def hfrac(z):
         return _clamp((z - crown_base) / span)
 
-    n_whorls = 9
-    weights = [1.0 - 0.42 * i / (n_whorls - 2) for i in range(n_whorls - 1)]
+    # Irregular tiers: spacing shrinks upward with +-28 % noise per interval.
+    n_whorls = dens["whorls"]
+    gz = rnd("whorl-heights")
+    weights = [(1.0 - 0.40 * i / max(1, n_whorls - 2)) * gz.uniform(0.72, 1.28) for i in range(n_whorls - 1)]
     zs, acc = [crown_base], 0.0
     for w in weights:
         acc += w
         zs.append(crown_base + span * acc / sum(weights))
-    gz = rnd("whorl-heights")
-    for i in range(1, n_whorls - 1):
-        zs[i] += gz.uniform(-0.022, 0.022)
 
     trunk_pts = [axis(0.02 + (H - 0.012 - 0.02) * i / 47) for i in range(48)]
     trunk = Polyline(trunk_pts, [trunk_r(p[2]) for p in trunk_pts])
 
     branches = []
+    lo, hi = dens["whorl_count"]
     for w, zw in enumerate(zs):
         gw = rnd("whorl", w)
-        count = 5 + (gw.random() < 0.6) + (gw.random() < 0.25)
+        count = lo + gw.index(hi - lo + 1)
         theta0 = w * GOLDEN + gw.uniform(-0.3, 0.3)
         for k in range(count):
             gb = rnd("primary", w, k)
             theta = theta0 + TAU * k / count + gb.uniform(-0.24, 0.24)
-            if 0 < w < n_whorls - 1 and gb.random() < 0.06:
+            if 0 < w < n_whorls - 1 and gb.random() < 0.07:
                 continue
             length = envelope(zw) * asym(theta) * gb.uniform(0.86, 1.06)
             if gb.random() < 0.08:
                 length *= 0.68
-            length = min(length, TREE_RADIUS - 0.05 - math.hypot(*axis(zw)[:2]))
-            branches.append(_primary(axis, trunk_r, zw, theta, length, hfrac(zw), gb, (w, k)))
+            length = min(length, rmax - 0.06 - math.hypot(*axis(zw)[:2]))
+            droop = 1.9 if hfrac(zw) < 0.22 and gb.random() < 0.35 else 1.0
+            branches.append(_primary(axis, trunk_r, zw, theta, length, hfrac(zw), gb, (w, k), droop=droop))
         if w < n_whorls - 1:
-            for k in range(4 + (gw.random() < 0.6) + (gw.random() < 0.3)):
+            ilo, ihi = dens["inter_count"]
+            for k in range(ilo + gw.index(ihi - ilo + 1)):
                 gb = rnd("inter", w, k)
-                zi = zw + (zs[w + 1] - zw) * gb.uniform(0.15, 0.88)
+                zi = zw + (zs[w + 1] - zw) * gb.uniform(0.2, 0.8)
                 theta = gb.uniform(0.0, TAU)
                 length = envelope(zi) * asym(theta) * gb.uniform(0.55, 0.80)
                 branches.append(_primary(axis, trunk_r, zi, theta, length, hfrac(zi), gb,
                                          (w, 10 + k), inter=True))
+    branches = [b for b in (_clip(b, guard) for b in branches) if b is not None]
+    carrier = _carrier(axis, trunk_r, hero["hang"], hfrac(hero["hang"][2]))
+    branches.append(carrier)
+    hero["dir"] = carrier["dir"]
 
     twigs = []
     for b in branches:
-        twigs.extend(_laterals(b, rnd("lateral", *b["key"])))
+        for t in _laterals(b, rnd("lateral", *b["key"]), dens["lateral_step"], dens["hang"]):
+            if _clip(t, guard) is t:
+                twigs.append(t)
+    # Short shoots straight from the trunk between whorls, as on a young spruce.
+    per_m, s_lo, s_hi = dens["trunk_shoots"]
+    gt = rnd("trunk-shoots")
+    for j in range(int(per_m * span)):
+        zt = crown_base + span * (j + gt.random()) / int(per_m * span)
+        a = axis(zt)
+        th = j * GOLDEN + gt.uniform(-0.4, 0.4)
+        out = (math.cos(th), math.sin(th), 0.0)
+        p0 = _add(a, _mul(out, trunk_r(zt) * 0.8))
+        shoot = {"line": _twig(p0, out, 1.0, 0.0, math.radians(gt.uniform(-15.0, 35.0)), gt.uniform(s_lo, s_hi),
+                               3, 0.0016, 0.0008, (0.0, -0.2)),
+                 "order": 3, "h": hfrac(zt), "key": (77, j), "frac": 0.0}
+        if _clip(shoot, guard) is shoot:
+            twigs.append(shoot)
     small = []
     for t in twigs:
-        if t["line"].length > 0.06:
-            small.extend(_tertiaries(t, rnd("tertiary", *t["key"])))
+        if t["line"].length > dens["tertiary_min"]:
+            for s in _tertiaries(t, rnd("tertiary", *t["key"]), dens["tertiary_step"]):
+                if _clip(s, guard) is s:
+                    small.append(s)
 
-    tufts = []
+    rules = dens["tufts"]
     leader_from = zs[-3] - 0.02
-    rule = TUFT_RULES[0]
     leader = Polyline([p for p in trunk_pts if p[2] >= leader_from - 0.05],
                       [trunk_r(p[2]) for p in trunk_pts if p[2] >= leader_from - 0.05])
-    tufts += _tufts(leader, 0.05, *rule[1:], rnd("tufts", 0), (0,))
+    raw = _tufts(leader, 0.05, *rules[0][1:], rnd("tufts", 0), (0,))
     for item in branches + twigs + small:
-        rule = TUFT_RULES[item["order"]]
-        tufts += _tufts(item["line"], *rule, rnd("tufts", item["order"], *item["key"]),
-                        (item["order"],) + item["key"])
+        raw += _tufts(item["line"], *rules[item["order"]], rnd("tufts", item["order"], *item["key"]),
+                      (item["order"],) + item["key"])
+    cord = (_add(hero["center"], (0.0, 0.0, hero["radius"])), hero["hang"])
+    tufts = [t for t in raw if not guard.blocks(t[0], t[4] + 0.004)
+             and _seg_dist(t[0], *cord) > 0.5 * t[4] + 0.006]
 
     profile = _crown_profile(tufts, envelope, asym)
-    garland, bulbs = _garland(profile, axis, trunk_r, rnd("garland"), front, period, seed)
-    ornaments = _ornaments(branches, garland, bulbs, front, rnd("ornaments"), trunk, profile)
+    garland, bulbs, laid = _garland(profile, tufts, axis, trunk_r, rnd("garland"), front, period, seed,
+                                    guard, hero)
+    matte = _ornaments(branches, garland, bulbs, front, rnd("ornaments"), trunk, profile, guard, hero, rmax)
     return {
         "trunk": trunk, "whorls": zs, "branches": branches, "twigs": twigs, "small": small,
-        "tufts": tufts, "garland": garland, "bulbs": bulbs, "ornaments": ornaments,
-        "front": front, "full_side": full_side,
+        "tufts": tufts, "pruned_tufts": len(raw) - len(tufts), "garland": garland, "bulbs": bulbs,
+        "garland_laid": laid, "ornaments": {"polished": hero, "matte": matte}, "front": front,
+        "full_side": full_side, "needle_width": dens["needle_width"], "needle_mode": dens["needles"],
+        "height": H, "radius": rmax,
     }
 
 
-def _garland(profile, axis, trunk_r, g, front, period, seed):
-    """Spiral wire resting on the foliage, sagging between supports."""
+def _garland(profile, tufts, axis, trunk_r, g, front, period, seed, guard, hero):
+    """Spiral wire laid on the foliage tops, kept behind the hero, with bulbs."""
     turns, z0, z1 = 6.0, 0.50, 2.08
     th0 = front + math.pi + g.uniform(-0.4, 0.4)
     support = math.radians(42.0)
     n = int(turns * 160)
+    tops = {}
+    for t in tufts:
+        p = t[0]
+        tops.setdefault((math.floor(p[0] / 0.03), math.floor(p[1] / 0.03)), []).append(p[2] + 0.004)
+
+    def rest(x, y, z):
+        ix, iy = math.floor(x / 0.03), math.floor(y / 0.03)
+        best = None
+        for a in (-1, 0, 1):
+            for b in (-1, 0, 1):
+                for zt in tops.get((ix + a, iy + b), ()):
+                    if z - 0.12 <= zt <= z + 0.015 and (best is None or zt > best):
+                        best = zt
+        return best
+
     raw = []
     for i in range(n + 1):
         w = i / n
         th = th0 + TAU * turns * w
         f = ((th - th0) / support) % 1.0
-        z = z0 + (z1 - z0) * w
-        sag = 0.026 * math.sin(math.pi * f) ** 2
-        raw.append((w, th, z - sag, 0.88 * profile(z - sag, th) - 0.02 * math.sin(math.pi * f)))
-    pts, ramps = [], []
-    for i, (w, th, z, _) in enumerate(raw):
+        z = z0 + (z1 - z0) * w - 0.026 * math.sin(math.pi * f) ** 2
+        raw.append([w, th, z, 0.88 * profile(z, th) - 0.02 * math.sin(math.pi * f)])
+    for i, item in enumerate(raw):                # stiff wire: smooth the radius
         window = raw[max(0, i - 6):i + 7]
-        radius = sum(r for _, _, _, r in window) / len(window)
+        item.append(sum(r[3] for r in window) / len(window))
+    pts, ramps, rests = [], [], []
+    for w, th, z, _, radius in raw:
         ramp = _smooth(0.0, 0.035, w) * _smooth(1.0, 0.975, w)
         rt = trunk_r(z)
         rad = rt + (radius - rt) * ramp
         a = axis(z)
-        pts.append((a[0] + rad * math.cos(th), a[1] + rad * math.sin(th), z))
+        p = [a[0] + rad * math.cos(th), a[1] + rad * math.sin(th), z]
+        for _ in range(40):                       # pass behind the hero, never in front of it
+            if not guard.blocks(p, WIRE_RADIUS + 0.004):
+                break
+            rad = max(rt, rad - 0.01)
+            p = [a[0] + rad * math.cos(th), a[1] + rad * math.sin(th), z]
+        top = rest(p[0], p[1], p[2]) if ramp > 0.999 else None
+        if top is not None:
+            p[2] = top + WIRE_RADIUS
+        pts.append(p)
         ramps.append(ramp)
-    line = Polyline(pts, [WIRE_RADIUS] * len(pts))
-    bulbs = []
+        rests.append(top)
+    smooth = []
+    for i in range(len(pts)):                     # let it hang between supports, not sink
+        window = pts[max(0, i - 3):i + 4]
+        z = sum(q[2] for q in window) / len(window)
+        if rests[i] is not None:
+            z = max(z, rests[i] + WIRE_RADIUS)
+        smooth.append((pts[i][0], pts[i][1], z))
+    laid = sum(1 for p, r in zip(smooth, rests) if r is not None and p[2] - r < 0.012) / len(smooth)
+    line = Polyline(smooth, [WIRE_RADIUS] * len(smooth))
+    spots = []
     s = 0.5 * BULB_SPACING
     while s < line.length:
-        p, t, _ = line.at(s)
+        p, _, _ = line.at(s)
         i = min(bisect.bisect_right(line.cum, s), len(ramps) - 1)
-        if ramps[i] > 0.999:
-            a = axis(p[2])
-            out = _unit((p[0] - a[0], p[1] - a[1], 0.0))
-            gb = Stream(seed, "09-bulb", len(bulbs))
-            bulbs.append({
-                "center": _add(p, _mul(out, WIRE_RADIUS + BULB_SIZE[0] * 0.9)),
-                "axis": _unit(_add(_mul(out, 0.8), (0.0, 0.0, 0.6))),
-                "omega": TAU * (1 + gb.index(4)) / period,
-                "phase": gb.uniform(0.0, TAU),
-                "gain": gb.uniform(0.75, 1.0),
-                "kelvin": gb.uniform(*BULB_KELVIN),
-            })
+        if ramps[i] > 0.999 and math.dist(p, hero["center"]) > BULB_HERO_GAP \
+                and not guard.blocks(p, BULB_SIZE[1] + 0.004):
+            spots.append(p)
         s += BULB_SPACING
-    return line, bulbs
+    # Phases: per frequency, equally spaced phases dealt at random, so every
+    # group's sine terms sum to zero and the garland has no common pulse.
+    cycles = [BULB_CYCLES[Stream(seed, "09-bulb", i).index(len(BULB_CYCLES))] for i in range(len(spots))]
+    phases = [0.0] * len(spots)
+    for k in BULB_CYCLES:
+        group = [i for i, c in enumerate(cycles) if c == k]
+        gk = Stream(seed, "09-bulb-phase", k)
+        offset = gk.random()
+        slots = list(range(len(group)))
+        for j in range(len(slots) - 1, 0, -1):
+            m = gk.index(j + 1)
+            slots[j], slots[m] = slots[m], slots[j]
+        for i, slot in zip(group, slots):
+            phases[i] = TAU * (slot + offset) / len(group)
+    bulbs = []
+    for i, p in enumerate(spots):
+        a = axis(p[2])
+        out = _unit((p[0] - a[0], p[1] - a[1], 0.0))
+        gb = Stream(seed, "09-bulb", i)
+        gb.random()
+        bulbs.append({
+            "center": _add(p, _mul(out, WIRE_RADIUS + BULB_SIZE[0] * 0.9)),
+            "axis": _unit(_add(_mul(out, 0.8), (0.0, 0.0, 0.6))),
+            "omega": TAU * cycles[i] / period,
+            "phase": phases[i],
+            "base": gb.uniform(0.75, 1.0) * BULB_LEVEL[0],
+            "kelvin": gb.uniform(*BULB_KELVIN),
+        })
+    return line, bulbs, laid
 
 
 def bulb_level(bulb, t):
     """Reference of the bulb shader: relative emission at time t (seconds)."""
-    return (math.sin(t * bulb["omega"] + bulb["phase"]) * BULB_LEVEL[1] + BULB_LEVEL[0]) * bulb["gain"]
+    return math.sin(t * bulb["omega"] + bulb["phase"]) * BULB_LEVEL[1] + bulb["base"]
 
 
-def _ornaments(branches, garland, bulbs, front, g, trunk, profile):
-    """Hang balls from outer branch parts, clear of wood, wire, bulbs and each other."""
+def _ornaments(branches, garland, bulbs, front, g, trunk, profile, guard, hero, rmax):
+    """Matte balls on outer branch parts, clear of wood, wire, bulbs and the hero."""
     wire = garland.points
     wood = []
     for b in branches:
@@ -745,6 +1041,8 @@ def _ornaments(branches, garland, bulbs, front, g, trunk, profile):
     wood.extend((tpts[i], tpts[i + 1], trunk.radii[i]) for i in range(len(tpts) - 1))
     cands = []
     for b in branches:
+        if b.get("carrier"):
+            continue
         line = b["line"]
         for frac in (0.66, 0.73, 0.80, 0.87):
             p, _, r = line.at(frac * line.length)
@@ -761,10 +1059,14 @@ def _ornaments(branches, garland, bulbs, front, g, trunk, profile):
     def fits(o, gap):
         c, radius, st = o["center"], o["radius"], o["stretch"]
         rho = math.hypot(c[0], c[1])
-        if rho + radius > TREE_RADIUS - 0.012 or rho < 0.16 or c[2] - radius * st < 0.36:
+        if rho + radius > rmax - 0.012 or rho < 0.16 or c[2] - radius * st < 0.36:
             return False
         if rho + radius < 0.8 * profile(c[2], math.atan2(c[1], c[0]), 4):
             return False                      # keep it at the foliage surface, visible
+        if math.dist(c, hero["center"]) < hero["radius"] + radius * st + 0.15:
+            return False                      # one accent: nothing crowds the hero
+        if guard.blocks(c, radius * st + 0.01):
+            return False
         for q in placed:
             if math.dist(c, q["center"]) < radius * st + q["radius"] * q["stretch"] + gap:
                 return False
@@ -782,21 +1084,6 @@ def _ornaments(branches, garland, bulbs, front, g, trunk, profile):
                 return False
         return True
 
-    # One polished ball, slightly left of the view axis at eye-catching height.
-    want = front - math.radians(15.0)
-    best = None
-    for p, r, b, frac in cands:
-        o = make(p, r, 0.046, 1.0, 0.030)
-        cost = _angle_gap(math.atan2(p[1], p[0]), want) * 0.6 + abs(o["center"][2] - 1.16) \
-            + 0.5 * abs(frac - 0.8)
-        if (best is None or cost < best[0]) and fits(o, 0.03):
-            best = (cost, o)
-    if best is None:
-        raise RuntimeError("no free branch tip for the polished ball")
-    polished = best[1]
-    polished["kind"] = "polished"
-    placed.append(polished)
-
     scored = []
     for i, (p, r, b, frac) in enumerate(cands):
         th = math.atan2(p[1], p[0])
@@ -805,11 +1092,11 @@ def _ornaments(branches, garland, bulbs, front, g, trunk, profile):
     scored.sort(reverse=True)
     matte = []
     for _, i in scored:
-        if len(matte) >= 22:
+        if len(matte) >= 18:
             break
         p, r, b, frac = cands[i]
         drop = g.random() < 0.2
-        radius = (0.041 - 0.014 * b["h"]) * g.uniform(0.85, 1.12) * (0.85 if drop else 1.0)
+        radius = (0.039 - 0.013 * b["h"]) * g.uniform(0.85, 1.12) * (0.85 if drop else 1.0)
         o = make(p, r, radius, 1.35 if drop else 1.0, g.uniform(0.022, 0.045))
         if not fits(o, 0.12):
             continue
@@ -826,23 +1113,24 @@ def _ornaments(branches, garland, bulbs, front, g, trunk, profile):
         o["palette"] = pick[g.index(len(pick))]
         o["color"] = _linear(PALETTE[o["palette"]])
         used[o["palette"]] += 1
-    return {"polished": polished, "matte": matte}
+    return matte
 
 
 # --------------------------------------------------------------------------
 # Tree buffers
 # --------------------------------------------------------------------------
-def _needles(buf, tufts, seed):
+def _needles(buf, tufts, seed, width):
     """Needles as thin triangles: root edge across the needle, tip outward.
 
     Needles circle the shoot by the golden angle; underside needles swing up
-    and sideways like a spruce shoot.  One triangle per needle keeps a dense
-    crown affordable; the blade plane turns randomly about the needle axis.
+    and sideways like a spruce shoot.  The blade spans the needle and the
+    direction around the shoot, so blades face outward like scales: coherent
+    normals instead of random glints, and full width toward the viewer.
     """
     verts, faces = buf.verts, buf.faces
     tint = []
-    w = NEEDLE_WIDTH
     first = len(faces)
+    w_lo, w_hi = width
     for p, t, r, seg, nlen, count, beta, tnt, key in tufts:
         g = Stream(seed, "09-needles", *key)
         tx, ty, tz = t
@@ -870,20 +1158,18 @@ def _needles(buf, tufts, seed):
             ox = p[0] + tx * a + rx * r * 0.8
             oy = p[1] + ty * a + ry * r * 0.8
             oz = p[2] + tz * a + rz * r * 0.8
-            # e1 = unit(d x u), e2 = d x e1; the blade edge is cos(psi) e1 + sin(psi) e2
-            ex, ey, ez = dy * uz - dz * uy, dz * ux - dx * uz, dx * uy - dy * ux
-            n = math.sqrt(ex * ex + ey * ey + ez * ez)
-            if n < 1e-6:
-                ex, ey, ez = dy * sz - dz * sy, dz * sx - dx * sz, dx * sy - dy * sx
-                n = math.sqrt(ex * ex + ey * ey + ez * ez)
-            ex, ey, ez = ex / n, ey / n, ez / n
-            fx, fy, fz = dy * ez - dz * ey, dz * ex - dx * ez, dx * ey - dy * ex
-            psi = g.random() * math.pi
-            cp, sp = math.cos(psi) * w, math.sin(psi) * w
-            qx, qy, qz = ex * cp + fx * sp, ey * cp + fy * sp, ez * cp + fz * sp
+            # q = t x r is perpendicular to the needle; twist it a little about d
+            qx, qy, qz = ty * rz - tz * ry, tz * rx - tx * rz, tx * ry - ty * rx
+            n = math.sqrt(qx * qx + qy * qy + qz * qz)
+            qx, qy, qz = qx / n, qy / n, qz / n
+            fx, fy, fz = dy * qz - dz * qy, dz * qx - dx * qz, dx * qy - dy * qx
+            tw = g.uniform(-0.35, 0.35)
+            hw = g.uniform(w_lo, w_hi)
+            cw, sw = math.cos(tw) * hw, math.sin(tw) * hw
+            ex, ey, ez = qx * cw + fx * sw, qy * cw + fy * sw, qz * cw + fz * sw
             base = len(verts)
-            verts.append((ox - qx, oy - qy, oz - qz))
-            verts.append((ox + qx, oy + qy, oz + qz))
+            verts.append((ox - ex, oy - ey, oz - ez))
+            verts.append((ox + ex, oy + ey, oz + ez))
             verts.append((ox + dx * ln, oy + dy * ln, oz + dz * ln))
             faces.append((base, base + 1, base + 2))
         tint.extend([tnt] * (3 * count))
@@ -893,16 +1179,116 @@ def _needles(buf, tufts, seed):
     buf.attrs["09_tint"] = ("FLOAT", tint)
 
 
-def tree_buffers(model, seed):
-    """Mesh buffers in local tree space, scaled to the exact contract height."""
+def _needle_rows(buf, tufts, seed):
+    """Needles in four rows along each shoot segment, roots shared in a row.
+
+    Every needle is one triangle from its root gap on the shoot to its tip.
+    Rows sit at diagonal azimuths so a shoot reads as a brush from any side;
+    underside rows swing up and sideways.  Needle length, spacing and angle
+    vary per needle, so nothing is a uniformly thick blade.
+    """
+    verts, faces = buf.verts, buf.faces
+    tint = []
+    first = len(faces)
+    for p, t, r, seg, nlen, count, beta, tnt, key in tufts:
+        g = Stream(seed, "09-needles", *key)
+        tx, ty, tz = t
+        ux, uy, uz = (1.0, 0.0, 0.0) if abs(tz) > 0.95 else (0.0, 0.0, 1.0)
+        d = ux * tx + uy * ty + uz * tz
+        ux, uy, uz = ux - d * tx, uy - d * ty, uz - d * tz
+        n = math.sqrt(ux * ux + uy * uy + uz * uz)
+        ux, uy, uz = ux / n, uy / n, uz / n
+        sx, sy, sz = ty * uz - tz * uy, tz * ux - tx * uz, tx * uy - ty * ux
+        per_row = max(2, count // 4)
+        phi0 = math.pi / 4 + g.uniform(-0.35, 0.35)
+        for row in range(4):
+            phi = phi0 + row * math.pi / 2
+            c, s = math.cos(phi), math.sin(phi)
+            rx, ry, rz = ux * c + sx * s, uy * c + sy * s, uz * c + sz * s
+            if c < 0.0:
+                k = -0.9 * c
+                rx, ry, rz = rx + ux * k, ry + uy * k, rz + uz * k
+                n = math.sqrt(rx * rx + ry * ry + rz * rz)
+                rx, ry, rz = rx / n, ry / n, rz / n
+            b_row = beta + g.uniform(-0.12, 0.12)
+            cuts = [0.0]
+            for _ in range(per_row):
+                cuts.append(cuts[-1] + g.uniform(0.75, 1.25))
+            cuts = [v * seg / cuts[-1] for v in cuts]
+            ox, oy, oz = p[0] + rx * r * 0.8, p[1] + ry * r * 0.8, p[2] + rz * r * 0.8
+            base = len(verts)
+            for a in cuts:
+                verts.append((ox + tx * a, oy + ty * a, oz + tz * a))
+            short = 0.85 if c < -0.3 else 1.0
+            for i in range(per_row):
+                mid = 0.5 * (cuts[i] + cuts[i + 1]) + g.uniform(-0.15, 0.15) * (cuts[i + 1] - cuts[i])
+                b = b_row + g.uniform(-0.08, 0.08)
+                cb, sb = math.cos(b), math.sin(b)
+                ln = nlen * g.uniform(0.80, 1.15) * short
+                verts.append((ox + tx * mid + (tx * cb + rx * sb) * ln,
+                              oy + ty * mid + (ty * cb + ry * sb) * ln,
+                              oz + tz * mid + (tz * cb + rz * sb) * ln))
+                faces.append((base + i, base + i + 1, base + per_row + 1 + i))
+                tint.append(tnt)
+    added = len(faces) - first
+    buf.mats.extend([0] * added)
+    buf.smooth.extend([True] * added)
+    buf.face_attrs["09_tint"] = ("FLOAT", tint)
+
+
+def _cap(buf, o):
+    c = o["center"]
+    rim, top = o["rim"], o["cap_top"]
+    rc = 0.27 * o["radius"]
+    tube(buf, [(c[0], c[1], rim - 0.004), (c[0], c[1], top)], [rc, rc], 12, mat=1, end="flat")
+    hang = o["hang"]
+    if hang[2] - top > 0.002:
+        tube(buf, [(c[0], c[1], top), hang], [0.0005, 0.0005], 4, mat=1, end=None)
+
+
+def _hero_buffer(hero, hang):
+    """Gold ball, flared cap, ring and a cord loop over the carrier twig."""
+    buf = Buf(PREFIX + "ornament_polished")
+    c, r = hero["center"], hero["radius"]
+    sphere(buf, c, r, 1.0, 64, 32, 0)
+    z0, z1 = hero["cap"]
+    rings = ((z0, CAP[2] * 1.06), (z0 + 0.006, CAP[2] * 1.03), (z1 - 0.003, CAP[2]), (z1, CAP[2] * 0.93))
+    tube(buf, [(c[0], c[1], z) for z, _ in rings], [q for _, q in rings], 20, mat=1, end="flat")
+    across = (-math.sin(hero["dir"]), math.cos(hero["dir"]), 0.0)
+    along = (math.cos(hero["dir"]), math.sin(hero["dir"]), 0.0)
+    torus(buf, (c[0], c[1], hero["ring"]), along, RING[0], RING[1], 16, 6, 1)
+    start = (c[0], c[1], hero["ring_top"] - RING[1])
+    wrap = TWIG_AT_HANG + CORD[1]
+    side_a = _add(hang, _mul(across, wrap))
+    side_b = _add(hang, _mul(across, -wrap))
+    path = [_add(start, _mul(_sub(side_a, start), i / 6.0)) for i in range(6)]
+    for i in range(9):                         # over the top of the twig
+        a = math.pi * i / 8.0
+        path.append(_add(hang, _add(_mul(across, wrap * math.cos(a)), (0.0, 0.0, wrap * math.sin(a)))))
+    path += [_add(side_b, _mul(_sub(start, side_b), i / 6.0)) for i in range(1, 7)]
+    tube(buf, path, [CORD[1]] * len(path), 5, mat=1, end=None)
+    return buf.finish()
+
+
+def tree_buffers(model, seed, spec=None):
+    """Mesh buffers in local tree space at the exact contract height.
+
+    The tree (not the hero ball, fixed by spec) is scaled in z to end at the
+    height; the hero cord is then built to the scaled carrier twig.
+    """
+    H = model.get("height", TREE_HEIGHT)
+    rmax = model.get("radius", TREE_RADIUS)
     wood = Buf(PREFIX + "spruce_wood")
     tube(wood, model["trunk"].points, model["trunk"].radii, 12)
     for item in model["branches"] + model["twigs"]:
-        sides = {1: 6, 2: 4}[item["order"]]
+        sides = {1: 6, 2: 4, 3: 3}[item["order"]]
         tube(wood, item["line"].points, item["line"].radii, sides)
 
     needles = Buf(PREFIX + "spruce_needles")
-    _needles(needles, model["tufts"], seed)
+    if model.get("needle_mode", "rows") == "rows":
+        _needle_rows(needles, model["tufts"], seed)
+    else:
+        _needles(needles, model["tufts"], seed, model.get("needle_width", DENSITY["needle_width"]))
 
     stand = Buf(PREFIX + "spruce_stand")
     rings = ((0.0, 0.175), (0.19, 0.164), (0.20, 0.157))
@@ -923,7 +1309,7 @@ def tree_buffers(model, seed):
     for b in bulbs:
         start = len(lights.verts)
         ellipsoid_ico(lights, b["center"], b["axis"], BULB_SIZE[0], BULB_SIZE[1])
-        lights.paint("09_bulb", "FLOAT_VECTOR", (b["omega"], b["phase"], b["gain"]), start)
+        lights.paint("09_bulb", "FLOAT_VECTOR", (b["omega"], b["phase"], b["base"]), start)
         lights.paint("09_kelvin", "FLOAT", b["kelvin"], start)
 
     matte = Buf(PREFIX + "ornaments_matte")
@@ -932,31 +1318,20 @@ def tree_buffers(model, seed):
         sphere(matte, o["center"], o["radius"], o["stretch"], 28, 14, 0)
         matte.paint("09_color", "FLOAT_COLOR", tuple(o["color"]) + (1.0,), start)
         _cap(matte, o)
-    polished = Buf(PREFIX + "ornament_polished")
-    o = model["ornaments"]["polished"]
-    sphere(polished, o["center"], o["radius"], o["stretch"], 56, 28, 0)
-    _cap(polished, o)
 
-    bufs = [wood, needles, stand, wire, lights, matte, polished]
+    bufs = [wood, needles, stand, wire, lights, matte]
     for b in bufs:
         b.finish()
     zmax = max(v[2] for b in bufs for v in b.verts)
-    rmax = max(math.hypot(v[0], v[1]) for b in bufs for v in b.verts)
-    kz = TREE_HEIGHT / zmax
-    kr = min(1.0, (TREE_RADIUS - 0.003) / rmax)
+    rmax_now = max(math.hypot(v[0], v[1]) for b in bufs for v in b.verts)
+    kz = H / zmax
+    kr = min(1.0, (rmax - 0.003) / rmax_now)
     for b in bufs:
         b.verts = [(v[0] * kr, v[1] * kr, v[2] * kz) for v in b.verts]
+    hero = model["ornaments"]["polished"]
+    hang = (hero["hang"][0] * kr, hero["hang"][1] * kr, hero["hang"][2] * kz)
+    bufs.append(_hero_buffer(hero, hang))
     return {b.name: b for b in bufs}, {"scale_z": kz, "scale_r": kr}
-
-
-def _cap(buf, o):
-    c = o["center"]
-    rim, top = o["rim"], o["cap_top"]
-    rc = 0.27 * o["radius"]
-    tube(buf, [(c[0], c[1], rim - 0.004), (c[0], c[1], top)], [rc, rc], 12, mat=1, end="flat")
-    hang = o["hang"]
-    if hang[2] - top > 0.002:
-        tube(buf, [(c[0], c[1], top), hang], [0.0005, 0.0005], 4, mat=1, end=None)
 
 
 def mesh_stats(buf):
@@ -974,7 +1349,7 @@ def mesh_stats(buf):
         for a, b in zip(f, f[1:] + f[:1]):
             edges.add((a, b) if a < b else (b, a))
     size = {"FLOAT": 4, "FLOAT_VECTOR": 12, "FLOAT_COLOR": 16}
-    attr = sum(size[kind] * len(data) for kind, data in buf.attrs.values())
+    attr = sum(size[kind] * len(data) for kind, data in list(buf.attrs.values()) + list(buf.face_attrs.values()))
     nv, nf = len(buf.verts), len(buf.faces)
     data = 12 * nv + 8 * len(edges) + 8 * corners + 4 * (nf + 1) + nf + attr
     if any(buf.mats):
@@ -1041,6 +1416,15 @@ class _Graph:
             self.feed(n.inputs[i], v)
         return n.outputs[0]
 
+    def vmath(self, op, a, b=None, scale=None):
+        n = self.node("ShaderNodeVectorMath", operation=op)
+        self.link(a, n.inputs[0])
+        if b is not None:
+            self.link(b, n.inputs[1])
+        if scale is not None:
+            _sock(n.inputs, "Scale").default_value = scale
+        return _sock(n.outputs, "Vector")
+
     def smooth(self, u):
         return self.math("MULTIPLY", self.math("MULTIPLY", u, u), self.math("MULTIPLY_ADD", u, -2.0, 3.0))
 
@@ -1098,19 +1482,32 @@ def _output(gr, shader):
 
 def _mix(gr, a, b, fac):
     m = gr.node("ShaderNodeMixShader")
-    m.inputs[0].default_value = fac
+    gr.feed(m.inputs[0], fac)
     gr.link(a, m.inputs[1])
     gr.link(b, m.inputs[2])
     return m.outputs[0]
 
 
-def snow_material(bpy):
-    """One look for flakes in every stage: diffuse white with some translucency."""
+def snow_fill(exposure):
+    """Emission strength of the cold fill at a given exposure (EV)."""
+    return SNOW_FILL * 2.0 ** (-exposure)
+
+
+def snow_material(bpy, exposure=None):
+    """Soft cold flakes: emissive fill, matte body, transparent rim."""
+    exposure = FALLBACK["exposure_ev"] if exposure is None else exposure
     mat, gr = _new_material(bpy, PREFIX + "snow", (0.9, 0.92, 0.95, 1.0))
-    p = _principled(gr, (0.86, 0.89, 0.93), 0.55)
-    tr = gr.node("ShaderNodeBsdfTranslucent")
-    _set(tr, ("Color",), (0.80, 0.85, 0.92, 1.0))
-    _output(gr, _mix(gr, _sock(p.outputs, "BSDF"), _sock(tr.outputs, "BSDF"), 0.3))
+    p = _principled(gr, (0.80, 0.86, 0.95), 0.6)
+    _set(p, ("Emission Color", "Emission"), SNOW_FILL_COLOR + (1.0,))
+    _set(p, ("Emission Strength",), snow_fill(exposure))
+    rim = gr.node("ShaderNodeLayerWeight")
+    _sock(rim.inputs, "Blend").default_value = 0.5
+    e0, e1, core = SNOW_EDGE
+    edge = gr.smooth(gr.math("MULTIPLY_ADD", _sock(rim.outputs, "Facing"), 1.0 / (e1 - e0), -e0 / (e1 - e0),
+                             clamp=True))
+    clear = gr.node("ShaderNodeBsdfTransparent")
+    _output(gr, _mix(gr, _sock(p.outputs, "BSDF"), _sock(clear.outputs, "BSDF"),
+                     gr.math("MULTIPLY_ADD", edge, 1.0 - core, core)))
     return mat
 
 
@@ -1124,35 +1521,47 @@ def tree_materials(bpy, shared, fps):
     elements[1].position, elements[1].color = 1.0, (0.046, 0.092, 0.036, 1.0)
     elements.new(0.55).color = (0.020, 0.050, 0.022, 1.0)
     gr.link(_sock(attr.outputs, "Fac"), _sock(ramp.inputs, "Fac"))
-    p = _principled(gr, (0.02, 0.05, 0.02), 0.42, spec=0.45)
+    # Shading normal leans toward the crown normal: soft volume, no needle glints.
+    coords = gr.node("ShaderNodeTexCoord")
+    x, y, _ = gr.separate(_sock(coords.outputs, "Object"))
+    rr = gr.math("SQRT", gr.math("ADD", gr.math("MULTIPLY", x, x), gr.math("MULTIPLY", y, y)))
+    crown = gr.vmath("NORMALIZE", gr.combine(x, y, gr.math("MULTIPLY_ADD", rr, 0.45, 0.05)))
+    geo = gr.node("ShaderNodeNewGeometry")
+    normal = gr.vmath("NORMALIZE", gr.vmath("ADD", gr.vmath("SCALE", crown, scale=0.6),
+                                             gr.vmath("SCALE", _sock(geo.outputs, "Normal"), scale=0.4)))
+    p = _principled(gr, (0.02, 0.05, 0.02), 0.62, spec=0.30)
     gr.link(_sock(ramp.outputs, "Color"), _sock(p.inputs, "Base Color"))
+    gr.link(normal, _sock(p.inputs, "Normal"))
     tr = gr.node("ShaderNodeBsdfTranslucent")
     gr.link(_sock(ramp.outputs, "Color"), _sock(tr.inputs, "Color"))
-    _output(gr, _mix(gr, _sock(p.outputs, "BSDF"), _sock(tr.outputs, "BSDF"), 0.12))
+    gr.link(normal, _sock(tr.inputs, "Normal"))
+    _output(gr, _mix(gr, _sock(p.outputs, "BSDF"), _sock(tr.outputs, "BSDF"), 0.15))
     mats["needle"] = mat
 
     for key, color, rough, metal, view in (
             ("bark", (0.050, 0.034, 0.024), 0.86, 0.0, (0.1, 0.07, 0.05, 1.0)),
             ("wire", (0.010, 0.018, 0.011), 0.42, 0.0, (0.02, 0.04, 0.02, 1.0)),
-            ("polished", (0.92, 0.91, 0.89), 0.035, 1.0, (0.9, 0.9, 0.9, 1.0))):
+            ("gold", (0.92, 0.64, 0.30), 0.07, 1.0, (0.9, 0.65, 0.3, 1.0)),
+            ("brass", (0.70, 0.48, 0.20), 0.32, 1.0, (0.7, 0.5, 0.2, 1.0)),
+            ("cap_dull", (0.25, 0.18, 0.10), 0.55, 1.0, (0.25, 0.18, 0.1, 1.0))):
         mat, gr = _new_material(bpy, PREFIX + key, view)
         _output(gr, _sock(_principled(gr, color, rough, metal).outputs, "BSDF"))
         mats[key] = mat
 
-    mat, gr = _new_material(bpy, PREFIX + "ornament_matte", (0.6, 0.4, 0.3, 1.0))
+    mat, gr = _new_material(bpy, PREFIX + "ornament_matte", (0.45, 0.35, 0.3, 1.0))
     attr = gr.node("ShaderNodeAttribute", attribute_type="GEOMETRY", attribute_name="09_color")
-    p = _principled(gr, (0.5, 0.5, 0.5), 0.6, spec=0.35)
+    p = _principled(gr, (0.4, 0.4, 0.4), 0.72, spec=0.28)
     gr.link(_sock(attr.outputs, "Color"), _sock(p.inputs, "Base Color"))
     _output(gr, _sock(p.outputs, "BSDF"))
     mats["matte"] = mat
 
     mat, gr = _new_material(bpy, PREFIX + "bulb", (1.0, 0.7, 0.4, 1.0))
     attr = gr.node("ShaderNodeAttribute", attribute_type="GEOMETRY", attribute_name="09_bulb")
-    omega, phase, gain = gr.separate(_sock(attr.outputs, "Vector"))
+    omega, phase, base = gr.separate(_sock(attr.outputs, "Vector"))
     kelvin = gr.node("ShaderNodeAttribute", attribute_type="GEOMETRY", attribute_name="09_kelvin")
     clock = gr.node("ShaderNodeValue", name="09_time", label="t = (frame - 1) / fps")
     wave = gr.math("SINE", gr.math("MULTIPLY_ADD", clock.outputs[0], omega, phase))
-    level = gr.math("MULTIPLY", gr.math("MULTIPLY_ADD", wave, BULB_LEVEL[1], BULB_LEVEL[0]), gain)
+    level = gr.math("MULTIPLY_ADD", wave, BULB_LEVEL[1], base)
     body = gr.node("ShaderNodeBlackbody")
     gr.link(_sock(kelvin.outputs, "Fac"), _sock(body.inputs, "Temperature"))
     em = gr.node("ShaderNodeEmission")
@@ -1166,14 +1575,12 @@ def tree_materials(bpy, shared, fps):
         pass
     mats["bulb"] = mat
 
-    for key, fallback in (("oak", (0.32, 0.20, 0.11)), ("aluminum", (0.8, 0.8, 0.8))):
-        if shared.get(key) is not None:
-            mats[key] = shared[key]
-        else:
-            mat, gr = _new_material(bpy, PREFIX + key + "_fallback", fallback + (1.0,))
-            metal = 1.0 if key == "aluminum" else 0.0
-            _output(gr, _sock(_principled(gr, fallback, 0.35 if metal else 0.6, metal).outputs, "BSDF"))
-            mats[key] = mat
+    if shared.get("oak") is not None:
+        mats["oak"] = shared["oak"]
+    else:
+        mat, gr = _new_material(bpy, PREFIX + "oak_fallback", (0.32, 0.20, 0.11, 1.0))
+        _output(gr, _sock(_principled(gr, (0.32, 0.20, 0.11), 0.6).outputs, "BSDF"))
+        mats["oak"] = mat
     return mats
 
 
@@ -1187,13 +1594,14 @@ def _write_mesh(bpy, buf, materials):
             me.polygons.foreach_set("material_index", buf.mats)
         sharp = me.attributes.get("sharp_face") or me.attributes.new("sharp_face", "BOOLEAN", "FACE")
         sharp.data.foreach_set("value", [not s for s in buf.smooth])
-    for name, (kind, data) in buf.attrs.items():
-        attr = me.attributes.new(name, kind, "POINT")
-        if kind == "FLOAT":
-            attr.data.foreach_set("value", data)
-        else:
-            prop = "vector" if kind == "FLOAT_VECTOR" else "color"
-            attr.data.foreach_set(prop, [c for v in data for c in v])
+    for domain, attrs in (("POINT", buf.attrs), ("FACE", buf.face_attrs)):
+        for name, (kind, data) in attrs.items():
+            attr = me.attributes.new(name, kind, domain)
+            if kind == "FLOAT":
+                attr.data.foreach_set("value", data)
+            else:
+                prop = "vector" if kind == "FLOAT_VECTOR" else "color"
+                attr.data.foreach_set(prop, [c for v in data for c in v])
     me.update()
     return me
 
@@ -1205,17 +1613,18 @@ def _object(bpy, collection, name, data, location=(0.0, 0.0, 0.0)):
     return ob
 
 
-def _snow_graph(bpy, layout, material):
+def _snow_graph(bpy, layout, material, fps):
+    """Closed-form flake motion; time from Scene Time, no inputs or drivers."""
     ng = bpy.data.node_groups.new(PREFIX + "snow_motion", "GeometryNodeTree")
     if hasattr(ng, "is_modifier"):
         ng.is_modifier = True
     ng.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
-    time_socket = ng.interface.new_socket(name="Time", in_out="INPUT", socket_type="NodeSocketFloat")
     ng.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
     gr = _Graph(ng)
     gin = gr.node("NodeGroupInput")
     gout = gr.node("NodeGroupOutput")
-    time = _sock(gin.outputs, "Time")
+    clock = gr.node("GeometryNodeInputSceneTime")
+    time = gr.math("MULTIPLY", gr.math("SUBTRACT", _sock(clock.outputs, "Frame"), 1.0), 1.0 / fps)
     cy, cz = layout["axis"]
     r0, r1 = layout["clear"]
 
@@ -1251,7 +1660,7 @@ def _snow_graph(bpy, layout, material):
 
     ico = gr.node("GeometryNodeMeshIcoSphere")
     _sock(ico.inputs, "Radius").default_value = 1.0
-    _sock(ico.inputs, "Subdivisions").default_value = 1
+    _sock(ico.inputs, "Subdivisions").default_value = SNOW_SUBDIV
     smooth = gr.node("GeometryNodeSetShadeSmooth")
     gr.link(_sock(ico.outputs, "Mesh"), _sock(smooth.inputs, "Geometry"))
     setmat = gr.node("GeometryNodeSetMaterial")
@@ -1263,7 +1672,7 @@ def _snow_graph(bpy, layout, material):
     gr.link(_sock(setmat.outputs, "Geometry"), _sock(inst.inputs, "Instance"))
     gr.link(scale, _sock(inst.inputs, "Scale"))
     gr.link(_sock(inst.outputs, "Instances"), _sock(gout.inputs, "Geometry"))
-    return ng, time_socket
+    return ng
 
 
 def build_snow(bpy, collection, spec, contract, material):
@@ -1281,11 +1690,8 @@ def build_snow(bpy, collection, spec, contract, material):
         attr = me.attributes.new(name, "FLOAT_VECTOR", "POINT")
         attr.data.foreach_set("vector", [f[c] for f in flakes for c in cols])
     ob = _object(bpy, collection, PREFIX + "snow", me)
-    ng, time_socket = _snow_graph(bpy, layout, material)
     mod = ob.modifiers.new(PREFIX + "snow_motion", "NODES")
-    mod.node_group = ng
-    mod[time_socket.identifier] = 0.0
-    _time_driver(ob, 'modifiers["%s"]["%s"]' % (mod.name, time_socket.identifier), spec["fps"])
+    mod.node_group = _snow_graph(bpy, layout, material, spec["fps"])
     ob["09_seed"] = spec["seed"]
     ob["09_flakes"] = len(flakes)
     return ob
@@ -1293,21 +1699,23 @@ def build_snow(bpy, collection, spec, contract, material):
 
 def build_tree(bpy, collection, spec, contract, mats):
     period = spec["frames"] / spec["fps"]
-    model = tree_model(spec["seed"], front_azimuth(spec, contract), period)
-    bufs, _ = tree_buffers(model, spec["seed"])
+    model = tree_model(spec["seed"], front_azimuth(spec, contract), period, spec=spec,
+                       cams=hero_cameras(spec, contract))
+    bufs, _ = tree_buffers(model, spec["seed"], spec=spec)
     plan = (
         ("spruce_wood", [mats["bark"]]),
         ("spruce_needles", [mats["needle"]]),
         ("spruce_stand", [mats["oak"]]),
         ("garland_wire", [mats["wire"]]),
         ("garland_bulbs", [mats["bulb"]]),
-        ("ornaments_matte", [mats["matte"], mats["aluminum"]]),
-        ("ornament_polished", [mats["polished"], mats["aluminum"]]),
+        ("ornaments_matte", [mats["matte"], mats["cap_dull"]]),
+        ("ornament_polished", [mats["gold"], mats["brass"]]),
     )
     objects = []
+    center = tree_center(spec)
     for key, materials in plan:
         buf = bufs[PREFIX + key]
-        ob = _object(bpy, collection, PREFIX + key, _write_mesh(bpy, buf, materials), TREE_CENTER)
+        ob = _object(bpy, collection, PREFIX + key, _write_mesh(bpy, buf, materials), center)
         ob["09_seed"] = spec["seed"]
         ob["09_tris"] = sum(len(f) - 2 for f in buf.faces)
         objects.append(ob)
@@ -1320,7 +1728,7 @@ def build(ctx):
     if ctx["stage"] not in spec["panes"]["states"]:
         raise ValueError("unknown stage %r" % ctx["stage"])
     contract = load_contract(ctx.get("root"))
-    made = [build_snow(bpy, collection, spec, contract, snow_material(bpy))]
+    made = [build_snow(bpy, collection, spec, contract, snow_material(bpy, exposure_ev(ctx, spec)))]
     if ctx["stage"] == TREE_STAGE:
         mats = tree_materials(bpy, ctx.get("materials") or {}, spec["fps"])
         made += build_tree(bpy, collection, spec, contract, mats)
