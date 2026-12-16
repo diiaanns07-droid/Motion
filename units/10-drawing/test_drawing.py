@@ -1,12 +1,17 @@
 """Isolated checks for unit 10 without Blender.
 
 python units/10-drawing/test_drawing.py            unit tests
-python units/10-drawing/test_drawing.py --report   projected framing evidence for a local render
+python units/10-drawing/test_drawing.py --report   projected evidence for a local render
 
-A strict stand-in for the few bpy data calls the module uses records every datablock, so
-the stage gate and the contents can be checked here. Visual quality still needs Blender.
+A strict stand-in for the bpy data calls the module uses records every datablock. Like
+Blender, it hands out a new Python wrapper for a node on every access, so code that keeps
+nodes by identity fails here as it did on Blender 5.2.5. The projection follows
+core.contract.pose; the post silhouette is the round-1 profile of unit 02. Visual quality
+still needs Blender.
 """
 import ast
+import copy
+import functools
 import importlib.util
 import math
 import sys
@@ -16,9 +21,10 @@ import zlib
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).absolute().parent  # not resolve(): a linked copy tests against its own base
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "core"))
+import contract  # noqa: E402
 from contract import SPEC, pose, spans  # noqa: E402
 
 _loader = importlib.util.spec_from_file_location("unit10_build", HERE / "build.py")
@@ -28,6 +34,11 @@ _loader.loader.exec_module(U)
 W, H = 1920, 1080
 FOCAL = W * SPEC["camera"]["lens"] / SPEC["camera"]["sensor"]
 STATES = SPEC["panes"]["states"]
+C = U.continuity(SPEC)
+# Post silhouette of unit 02, round 1: (half width, y from, y to) of cap, core, stop and tube.
+POST_PROFILE = ((0.0425, -0.070, -0.0204), (0.0325, -0.018, 0.0204), (0.0425, 0.0204, 0.0304),
+                (0.0325, 0.0304, 0.140))
+CHECK_FRAMES = (81, 108, 115, 144, 145, 156)
 
 
 # ---------------------------------------------------------------- strict bpy stand-in
@@ -47,8 +58,13 @@ class IDProps:
 
 
 class Socket:
-    def __init__(self, name):
-        self.name, self.default_value = name, None
+    def __init__(self, node, name, is_output):
+        self.node, self.name, self.is_output = node, name, is_output
+        self.default_value, self.links = None, []
+
+    @property
+    def is_linked(self):
+        return bool(self.links)
 
 
 class Sockets(list):
@@ -67,37 +83,144 @@ SOCKETS = {
     "ShaderNodeBsdfDiffuse": (("Color", "Roughness", "Normal"), ("BSDF",)),
     "ShaderNodeEmission": (("Color", "Strength"), ("Emission",)),
     "ShaderNodeAddShader": (("Shader", "Shader"), ("Shader",)),
+    "ShaderNodeMixShader": (("Fac", "Shader", "Shader"), ("Shader",)),
+    "ShaderNodeBsdfTransparent": (("Color",), ("BSDF",)),
+    "ShaderNodeAttribute": ((), ("Color", "Vector", "Fac", "Alpha")),
+    "ShaderNodeObjectInfo": ((), ("Location", "Color", "Alpha", "Object Index", "Material Index", "Random")),
+    "ShaderNodeMath": (("Value", "Value", "Value"), ("Value",)),
 }
+MATH_OPS = {"ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "MULTIPLY_ADD"}
+NODE_PROPS = {"label", "location", "attribute_name", "attribute_type", "operation", "use_clamp"}
+
+
+class NodeData:
+    """The C struct behind a node."""
+
+    def __init__(self, tree, kind):
+        inputs, outputs = SOCKETS[kind]
+        self.tree, self.kind, self.alive = tree, kind, True
+        self.inputs = Sockets(Socket(self, n, False) for n in inputs)
+        self.outputs = Sockets(Socket(self, n, True) for n in outputs)
+        self.props = {"label": "", "location": (0, 0)}
 
 
 class Node:
-    def __init__(self, kind):
-        inputs, outputs = SOCKETS[kind]
-        self.bl_idname, self.label, self.location = kind, "", (0, 0)
-        self.inputs = Sockets(Socket(n) for n in inputs)
-        self.outputs = Sockets(Socket(n) for n in outputs)
+    """bpy_struct-like wrapper: a new object on every access, equal by pointer, not identical."""
+
+    def __init__(self, data):
+        object.__setattr__(self, "_d", data)
+
+    def __eq__(self, other):
+        return isinstance(other, Node) and other._d is self._d
+
+    def __hash__(self):
+        return id(self._d)
+
+    @property
+    def bl_idname(self):
+        return self._d.kind
+
+    @property
+    def inputs(self):
+        return self._d.inputs if self._d.alive else Sockets()  # a removed node has no sockets
+
+    @property
+    def outputs(self):
+        return self._d.outputs if self._d.alive else Sockets()
+
+    def __getattr__(self, name):
+        try:
+            return self._d.props[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def __setattr__(self, name, value):
+        if name not in NODE_PROPS:
+            raise AttributeError(name)
+        if name == "operation":
+            assert self._d.kind == "ShaderNodeMath" and value in MATH_OPS, value
+        self._d.props[name] = value
 
 
-class Nodes(list):
+class Nodes:
+    def __init__(self, tree):
+        self._tree, self._items = tree, []
+
+    def __iter__(self):
+        return iter([Node(d) for d in self._items])
+
+    def __len__(self):
+        return len(self._items)
+
     def new(self, kind):
-        self.append(Node(kind))
-        return self[-1]
+        data = NodeData(self._tree, kind)
+        self._items.append(data)
+        return Node(data)
 
     def remove(self, node):
-        list.remove(self, node)
+        self._items.remove(node._d)
+        node._d.alive = False
+        self._tree.links.drop(node._d)
+
+    def clear(self):
+        for data in self._items:
+            data.alive = False
+            self._tree.links.drop(data)
+        self._items.clear()
 
 
-class Links(list):
+class Link:
+    def __init__(self, a, b):
+        self.from_socket, self.to_socket = a, b
+        self.from_node, self.to_node = Node(a.node), Node(b.node)
+
+
+class Links:
+    def __init__(self):
+        self._items = []
+
+    def __iter__(self):
+        return iter(list(self._items))
+
+    def __len__(self):
+        return len(self._items)
+
     def new(self, a, b):
-        assert isinstance(a, Socket) and isinstance(b, Socket)
-        self.append((a, b))
-        return self[-1]
+        assert isinstance(a, Socket) and isinstance(b, Socket) and a.is_output and not b.is_output
+        assert a.node.alive and b.node.alive and a.node.tree is b.node.tree
+        for old in [link for link in self._items if link.to_socket is b]:
+            self._unlink(old)
+        link = Link(a, b)
+        a.links.append(link)
+        b.links.append(link)
+        self._items.append(link)
+        return link
+
+    def _unlink(self, link):
+        self._items.remove(link)
+        link.from_socket.links.remove(link)
+        link.to_socket.links.remove(link)
+
+    def drop(self, data):
+        for link in [k for k in self._items if data in (k.from_socket.node, k.to_socket.node)]:
+            self._unlink(link)
+
+
+class NodeTree:
+    def __init__(self):
+        self.links = Links()
+        self.nodes = Nodes(self)
+        bsdf, out = self.nodes.new("ShaderNodeBsdfPrincipled"), self.nodes.new("ShaderNodeOutputMaterial")
+        self.links.new(bsdf.outputs[0], out.inputs["Surface"])
 
 
 class Material(IDProps):
+    modern = False  # True: node tree from the start and no use_nodes, as later Blender versions
+
     def __init__(self, name):
         super().__init__()
-        self.name, self.node_tree, self.diffuse_color = name, None, None
+        self.name, self.diffuse_color, self.removed = name, None, False
+        self.node_tree = NodeTree() if self.modern else None
         self.cycles = types.SimpleNamespace(emission_sampling="AUTO")
 
     @property
@@ -106,20 +229,24 @@ class Material(IDProps):
 
     @use_nodes.setter
     def use_nodes(self, value):
+        if self.modern:
+            raise AttributeError("use_nodes")
         if value and self.node_tree is None:
-            self.node_tree = types.SimpleNamespace(nodes=Nodes(), links=Links())
-            self.node_tree.nodes.new("ShaderNodeBsdfPrincipled")
-            self.node_tree.nodes.new("ShaderNodeOutputMaterial")
+            self.node_tree = NodeTree()
+
+
+class ModernMaterial(Material):
+    modern = True
 
 
 class Attribute:
-    def __init__(self, size):
-        self.values = None
+    def __init__(self, size, kind):
+        self.values, self._size, self._kind = None, size, kind
         self.data = types.SimpleNamespace(foreach_set=self._set)
-        self._size = size
 
     def _set(self, prop, values):
         assert prop == "value" and len(values) == self._size, (prop, len(values), self._size)
+        assert all(isinstance(v, int) for v in values) if self._kind == "INT" else True
         self.values = list(values)
 
 
@@ -131,7 +258,8 @@ class Attributes(dict):
     def new(self, name, kind, domain):
         assert kind in ("INT", "FLOAT") and domain in ("POINT", "FACE") and name not in self
         size = len(self._mesh.faces if domain == "FACE" else self._mesh.verts)
-        self[name] = Attribute(size)
+        self[name] = Attribute(size, kind)
+        self[name].domain = domain
         return self[name]
 
 
@@ -151,6 +279,10 @@ class Mesh(IDProps):
     def polygons(self):
         return self.faces
 
+    @property
+    def vertices(self):
+        return self.verts
+
     def validate(self, verbose=False):
         self.validated = True
         return False
@@ -163,22 +295,65 @@ class Object(IDProps):
     def __init__(self, name, data):
         super().__init__()
         self.name, self.data, self.parent = name, data, None
+        self.color = (1.0, 1.0, 1.0, 1.0)
+        self.keys = {}
         for flag in ("camera", "diffuse", "glossy", "transmission", "volume_scatter", "shadow"):
             setattr(self, "visible_" + flag, True)
 
+    def keyframe_insert(self, data_path, index=-1, frame=None, **_):
+        assert data_path == "color" and frame is not None
+        for i in (range(4) if index == -1 else [index]):
+            self.keys.setdefault(i, {})[float(frame)] = float(self.color[i])
+        return True
 
-class Store(dict):
+    def evaluated(self, channel, frame):
+        """F-curve value at an integer frame: keyed value or constant extrapolation."""
+        keys = self.keys.get(channel)
+        if not keys:
+            return self.color[channel]
+        frames = sorted(keys)
+        if frame <= frames[0]:
+            return keys[frames[0]]
+        if frame >= frames[-1]:
+            return keys[frames[-1]]
+        lo = max(f for f in frames if f <= frame)
+        hi = min(f for f in frames if f >= frame)
+        return keys[lo] if hi == lo else keys[lo] + (keys[hi] - keys[lo]) * (frame - lo) / (hi - lo)
+
+
+class Store:
+    """bpy.data collection: iterates its items, unique names, remove()."""
+
     def __init__(self, factory):
-        super().__init__()
-        self._factory = factory
+        self._items, self._factory = {}, factory
+
+    def __iter__(self):
+        return iter(list(self._items.values()))
+
+    def __len__(self):
+        return len(self._items)
+
+    def __getitem__(self, name):
+        return self._items[name]
+
+    def get(self, name, default=None):
+        return self._items.get(name, default)
+
+    def names(self):
+        return sorted(self._items)
 
     def new(self, name, *args):
         unique, i = name, 0
-        while unique in self:
+        while unique in self._items:
             i += 1
             unique = "%s.%03d" % (name, i)
-        self[unique] = self._factory(unique, *args)
-        return self[unique]
+        self._items[unique] = self._factory(unique, *args)
+        return self._items[unique]
+
+    def remove(self, item):
+        assert self._items.get(item.name) is item
+        del self._items[item.name]
+        item.removed = True
 
 
 class Collection:
@@ -198,33 +373,141 @@ class Untouchable:
         raise AssertionError("unit 10 must not touch the scene: " + name)
 
 
-def fake_bpy():
-    data = types.SimpleNamespace(materials=Store(Material), meshes=Store(Mesh), objects=Store(Object))
+def fake_bpy(modern=False):
+    data = types.SimpleNamespace(materials=Store(ModernMaterial if modern else Material),
+                                 meshes=Store(Mesh), objects=Store(Object))
     return types.SimpleNamespace(data=data)
 
 
-def context(stage):
-    bpy = fake_bpy()
-    materials = {name: object() for name in SPEC["materials"]}
-    return dict(bpy=bpy, scene=Untouchable(), stage=stage, spec=SPEC, materials=materials,
-                collection=Collection("10-drawing"), lots=list(SPEC["example_lots"]), root=ROOT)
+def context(stage, bpy=None, exposure="absent"):
+    ctx = dict(bpy=bpy or fake_bpy(), scene=Untouchable(), stage=stage, spec=SPEC,
+               materials={name: object() for name in SPEC["materials"]},
+               collection=Collection("10-drawing"), lots=list(SPEC["example_lots"]), root=ROOT)
+    if exposure != "absent":
+        ctx["exposure"] = exposure
+    return ctx
+
+
+def output_of(mat):
+    outs = [n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial"]
+    assert len(outs) == 1, len(outs)
+    return outs[0]
+
+
+def evaluate_gate(mat, alpha, attr):
+    """Coverage factor reaching the material output, evaluated like Cycles from the node links."""
+    link = output_of(mat).inputs["Surface"].links[0]
+    node = link.from_socket.node
+    if node.kind != "ShaderNodeMixShader":
+        return 1.0
+    assert node.inputs[1].links[0].from_socket.node.kind == "ShaderNodeBsdfTransparent"
+    assert node.inputs[2].links[0].from_socket.node.kind == "ShaderNodeAddShader"
+
+    def value(socket):
+        if not socket.links:
+            return socket.default_value
+        src = socket.links[0].from_socket
+        kind = src.node.kind
+        if kind == "ShaderNodeObjectInfo":
+            assert src.name in ("Alpha", "Color")
+            return alpha
+        if kind == "ShaderNodeAttribute":
+            assert src.node.props["attribute_name"] == U.REVEAL_ATTR and src.name == "Fac"
+            return attr
+        assert kind == "ShaderNodeMath", kind
+        a, b, c = (value(s) for s in src.node.inputs)
+        op = src.node.props["operation"]
+        r = {"ADD": lambda: a + b, "SUBTRACT": lambda: a - b, "MULTIPLY": lambda: a * b,
+             "DIVIDE": lambda: a / b, "MULTIPLY_ADD": lambda: a * b + c}[op]()
+        return min(1.0, max(0.0, r)) if src.node.props.get("use_clamp") else r
+
+    return value(node.inputs[0])
 
 
 # ---------------------------------------------------------------- projection helpers
 
 def project(frame, p):
+    """Pixel position from the top left at 1920x1080 and depth, as core.contract.project."""
     cx, cy, cz, shift = pose(frame)
     d = p[1] - cy
-    return 0.5 - shift + (p[0] - cx) / d * FOCAL / W, 0.5 + (p[2] - cz) / d * FOCAL / H, d
+    s = SPEC["camera"]["lens"] / (d * SPEC["camera"]["sensor"])
+    return (0.5 - shift + (p[0] - cx) * s) * W, (0.5 - (p[2] - cz) * s * W / H) * H, d
+
+
+@functools.lru_cache(maxsize=None)
+def post_bands(frame):
+    bands = []
+    for edge in SPEC["panes"]["edges"]:
+        us = [project(frame, (edge + sx * hw, y, 1.0))[0] for hw, y0, y1 in POST_PROFILE for y in (y0, y1)
+              for sx in (-1, 1)]
+        bands.append((edge, min(us), max(us)))
+    return tuple(bands)
+
+
+def status(frame, p, state="drawing"):
+    """'visible' in the pane of `state`, or why not: out of frame, behind a post, another pane."""
+    u, v, d = project(frame, p)
+    if d <= 0:
+        return "behind camera"
+    if not (0 <= u < W and 0 <= v < H):
+        return "out of frame"
+    for edge, lo, hi in post_bands(frame):
+        if lo <= u <= hi:
+            return "post %+.1f" % edge
+    for name, (a, b) in spans(frame).items():
+        if a * W <= u < b * W:
+            return "visible" if name == state else "in " + name
+    return "out of frame"
 
 
 def drawing_frames():
     return [f for f in range(1, SPEC["frames"] + 1) if "drawing" in spans(f)]
 
 
-def inside(frame, uv):
-    a, b = spans(frame)["drawing"]
-    return a <= uv[0] <= b and 0.0 <= uv[1] <= 1.0
+def inside(frame, p):
+    return status(frame, p) == "visible"
+
+
+def far_px(line):
+    return 2 * line["radius"] * FOCAL / (max(p[1] for p in line["points"]) - SPEC["camera"]["y"])
+
+
+def samples(points, step=0.02):
+    out = []
+    for a, b in zip(points, points[1:]):
+        n = max(1, math.ceil(math.dist(a, b) / step))
+        out += [tuple(a[k] + (b[k] - a[k]) * i / n for k in range(3)) for i in range(n)]
+    return out + [points[-1]]
+
+
+def edge_samples():
+    """Points of the stone edge with the frame the pen passes them, as the shader interpolates."""
+    out = []
+    for line in PLAN["edge"]:
+        pts, vals = line["points"], line["reveal"]
+        for a, b, va, vb in zip(pts, pts[1:], vals, vals[1:]):
+            n = max(1, math.ceil(math.dist(a, b) / 0.02))
+            for i in range(n + 1):
+                t = i / n
+                out.append((tuple(a[k] + (b[k] - a[k]) * t for k in range(3)), va + (vb - va) * t))
+    return out
+
+
+def corners():
+    """Control corners from continuity before line thickness and offset, and the plan points that draw them."""
+    isl, sofa = C["island"], C["sofa"]
+    (x0, x1), (y0, y1), top = isl["x"], isl["y"], isl["top_z"]
+    (sx0, sx1), (sy0, sy1) = sofa["x"], sofa["y"]
+    ref = {
+        "island top front left": (x0, y0, top), "island top front right": (x1, y0, top),
+        "island top back right": (x1, y1, top), "island top back left": (x0, y1, top),
+        "waterfall foot front": (x1, y0, 0.0),
+        "sofa seat front left": (sx0, sy0, sofa["seat_z"]), "sofa seat front right": (sx1, sy0, sofa["seat_z"]),
+        "sofa back rear left": (sx0, sy1, sofa["back_z"]),
+    }
+    pts = [p for lines in PLAN.values() for line in lines for p in line["points"]]
+    drawn = {name: min(pts, key=lambda p: math.dist(p, q)) for name, q in ref.items()}
+    return ref, drawn
 
 
 PLAN = U.drawing(SPEC)
@@ -232,7 +515,90 @@ ALL = [line for lines in PLAN.values() for line in lines]
 FRAMES = drawing_frames()
 
 
-# ---------------------------------------------------------------- tests
+# ---------------------------------------------------------------- material
+
+class MaterialTests(unittest.TestCase):
+    def test_stub_reproduces_round1_keyerror(self):
+        """The round-1 routine kept the output node by identity; this stand-in fails it like Blender."""
+        mat = fake_bpy().data.materials.new("probe")
+        mat.use_nodes = True
+        nodes = mat.node_tree.nodes
+        out = next(n for n in nodes if n.bl_idname == "ShaderNodeOutputMaterial")
+        for node in [n for n in nodes if n is not out]:
+            nodes.remove(node)
+        out = out or nodes.new("ShaderNodeOutputMaterial")
+        with self.assertRaises(KeyError):
+            out.inputs["Surface"]
+
+    def test_materials_complete_with_fresh_wrappers(self):
+        for modern in (False, True):
+            ctx = context("drawing", fake_bpy(modern), exposure=-1.05)
+            U.build(ctx)
+            mats = ctx["bpy"].data.materials
+            self.assertEqual(mats.names(), ["10_ink_w1", "10_ink_w2", "10_ink_w3"])
+            for mat in mats:
+                kinds = sorted(n.bl_idname for n in mat.node_tree.nodes)
+                base = ["ShaderNodeAddShader", "ShaderNodeBsdfDiffuse", "ShaderNodeEmission", "ShaderNodeOutputMaterial"]
+                gate = ["ShaderNodeAttribute", "ShaderNodeBsdfTransparent", "ShaderNodeMath", "ShaderNodeMath",
+                        "ShaderNodeMixShader", "ShaderNodeObjectInfo"]
+                self.assertEqual(kinds, sorted(base + (gate if mat.name.endswith("w1") else [])), mat.name)
+                self.assertTrue(output_of(mat).inputs["Surface"].is_linked)
+                self.assertEqual(mat.cycles.emission_sampling, "NONE")
+                glow = next(n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeEmission")
+                r, g, b, _ = glow.inputs["Color"].default_value
+                self.assertTrue(r >= g >= b and r - b >= 0.2 and b >= 0.5, "warm white")
+                self.assertEqual(mat.get("10_role"), "ink-" + mat.name[-2:])
+
+    def test_repeated_call_reuses_material_and_follows_exposure(self):
+        bpy = fake_bpy()
+        U.build(context("drawing", bpy))
+        first = {m.name: m for m in bpy.data.materials}
+        U.build(context("drawing", bpy, exposure=-1.05))
+        self.assertEqual({m.name: m for m in bpy.data.materials}, first)
+        for weight in U.TIER_PX:
+            glow = next(n for n in first["10_ink_" + weight].node_tree.nodes if n.bl_idname == "ShaderNodeEmission")
+            self.assertAlmostEqual(glow.inputs["Strength"].default_value, U.ink_strength(weight, -1.05))
+
+    def test_failed_material_is_never_reused(self):
+        bpy = fake_bpy()
+        broken = {"armed": True}
+        original = Nodes.new
+
+        def flaky(self, kind):
+            if kind == "ShaderNodeMixShader" and broken.pop("armed", False):
+                raise RuntimeError("node type unavailable")
+            return original(self, kind)
+
+        Nodes.new = flaky
+        try:
+            with self.assertRaises(RuntimeError):
+                U.ink_material(bpy, "w1", -1.05)
+        finally:
+            Nodes.new = original
+        self.assertEqual(len(bpy.data.materials), 0, "half-built material removed")
+        mat = U.ink_material(bpy, "w1", -1.05)
+        self.assertEqual(mat.name, "10_ink_w1")
+        self.assertTrue(output_of(mat).inputs["Surface"].is_linked)
+        self.assertIs(U.ink_material(bpy, "w1", -1.05), mat)
+
+    def test_exposure_balance(self):
+        for exposure in (-2.45, -1.05, 0.0):
+            for weight, k in U.INK_WEIGHT.items():
+                strength = U.ink_strength(weight, exposure)
+                self.assertAlmostEqual(strength, 5.5 * 2 ** (-2.45 - exposure) * k)
+                self.assertAlmostEqual(strength * 2 ** exposure, 5.5 * 2 ** -2.45 * k)  # same radiance on screen
+        self.assertAlmostEqual(U.ink_strength("w1", -1.05), 2.084, places=3)
+        ink = U.INK_WEIGHT
+        self.assertTrue(ink["w1"] > 2 * ink["w2"] and ink["w2"] > 1.5 * ink["w3"] > 0)
+        for exposure, expected in (("absent", -2.45), (None, -2.45), (-1.05, -1.05)):
+            ctx = context("drawing", exposure=exposure)
+            U.build(ctx)
+            glow = next(n for n in ctx["bpy"].data.materials["10_ink_w1"].node_tree.nodes
+                        if n.bl_idname == "ShaderNodeEmission")
+            self.assertAlmostEqual(glow.inputs["Strength"].default_value, U.ink_strength("w1", expected))
+
+
+# ---------------------------------------------------------------- stage gate
 
 class StageGate(unittest.TestCase):
     def test_other_stages_create_nothing(self):
@@ -246,56 +612,125 @@ class StageGate(unittest.TestCase):
             self.assertEqual(ctx["collection"].objects.items, [], stage)
 
     def test_drawing_objects(self):
-        ctx = context("drawing")
+        ctx = context("drawing", exposure=-1.05)
         before = dict(ctx["materials"])
         objects = U.build(ctx)
         data = ctx["bpy"].data
-        self.assertEqual(len(objects), len(U.GROUPS))
+        self.assertEqual([o["10_group"] for o in objects], list(U.GROUPS))
         self.assertEqual(ctx["collection"].objects.items, objects)
-        self.assertEqual(set(data.objects.values()), set(objects))
+        self.assertEqual(set(data.objects), set(objects))
         self.assertEqual(ctx["materials"], before)
-        self.assertEqual(list(data.materials), ["10_ink"])
         for obj in objects:
-            mesh = obj.data
+            mesh, group = obj.data, obj["10_group"]
             self.assertTrue(obj.name.startswith("10_") and mesh.name.startswith("10_"))
-            self.assertEqual(mesh.materials, [data.materials["10_ink"]])
+            self.assertEqual(mesh.materials, [data.materials["10_ink_" + U.GROUP_INK[group]]])
             self.assertTrue(mesh.validated and mesh.updated)
             for name in ("10_tier", "10_line"):
                 self.assertEqual(len(mesh.attributes[name].values), len(mesh.faces))
+            self.assertEqual(U.REVEAL_ATTR in mesh.attributes, group == "edge")
+            self.assertEqual(bool(obj.keys), group == "edge")
             self.assertTrue(obj.visible_camera and obj.visible_transmission)
-            self.assertFalse(obj.visible_diffuse or obj.visible_glossy or obj.visible_shadow)
+            self.assertFalse(obj.visible_diffuse or obj.visible_glossy or obj.visible_shadow, "no shadow on concrete")
+        edge = objects[0].data.attributes[U.REVEAL_ATTR]
+        self.assertEqual(edge.domain, "POINT")
+        self.assertTrue(0.0 <= min(edge.values) and max(edge.values) <= 1.0)
 
-    def test_material_is_warm_white_and_quiet(self):
-        ctx = context("drawing")
-        U.build(ctx)
-        mat = ctx["bpy"].data.materials["10_ink"]
-        self.assertEqual(sorted(n.bl_idname for n in mat.node_tree.nodes),
-                         ["ShaderNodeAddShader", "ShaderNodeBsdfDiffuse", "ShaderNodeEmission",
-                          "ShaderNodeOutputMaterial"])
-        out = next(n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial")
-        self.assertIn(out.inputs["Surface"], [b for _, b in mat.node_tree.links])
-        glow = next(n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeEmission")
-        r, g, b, _ = glow.inputs["Color"].default_value
-        self.assertTrue(r >= g >= b and r - b >= 0.2 and b >= 0.5, "warm white")
-        self.assertGreater(glow.inputs["Strength"].default_value, 0)
-        self.assertEqual(mat.cycles.emission_sampling, "NONE")
-        self.assertEqual(len(mat.node_tree.links), 3)
 
+# ---------------------------------------------------------------- plan
 
 class Plan(unittest.TestCase):
     def test_deterministic(self):
         def digest():
             h = zlib.crc32(b"")
             for lines in U.drawing(SPEC).values():
-                v, f, t, i = U.mesh_arrays(lines)
-                h = zlib.crc32(repr((v, f, t, i)).encode(), h)
+                h = zlib.crc32(repr(U.mesh_arrays(lines)).encode(), h)
             return h
         self.assertEqual(digest(), digest())
 
-    def test_stable_ids_follow_names(self):
+    def test_old_spec_draws_the_same(self):
+        old = {k: v for k, v in SPEC.items() if k != "continuity"}
+        new = copy.deepcopy(old)
+        new["continuity"] = copy.deepcopy(SPEC.get("continuity", U.CONTINUITY))
+        self.assertEqual(U.drawing(old), U.drawing(new))
+        self.assertEqual(U.drawing(old), PLAN)
+
+    def test_numbers_follow_continuity(self):
+        spec = copy.deepcopy(SPEC)
+        spec["continuity"] = copy.deepcopy(C)
+        spec["continuity"]["sofa"]["x"] = [-0.50, 2.30]
+        spec["continuity"]["island"]["top_z"] = 0.95
+        plan = U.drawing(spec)
+        self.assertEqual({line["key"].split("/")[1] for line in plan["labels"]}, {"0:2600", "0:2800"})
+        self.assertAlmostEqual(max(p[2] for line in plan["edge"] for p in line["points"]), 0.95)
+
+    def test_island_bound_to_continuity_and_real_fronts(self):
+        isl = C["island"]
+        (x0, x1), (y0, y1), top = isl["x"], isl["y"], isl["top_z"]
+        outline = next(line for line in PLAN["edge"] if line["key"] == "island/stone-edge")
+        self.assertEqual(outline["points"], [(x1, y0, top), (x1, y1, top), (x0, y1, top), (x0, y0, top), (x1, y0, top)])
+        fall = next(line for line in PLAN["edge"] if line["key"] == "island/waterfall-edge")
+        self.assertEqual([p[:2] for p in fall["points"]], [(x1, y0)] * 2)
+        self.assertTrue(0.003 <= fall["points"][0][2] <= 0.006 and fall["points"][1][2] == top)
+        frame = U.island_frame(C)
+        widths = [b - a for a, b in frame["fronts"]]
+        self.assertEqual(len(widths), 4)
+        self.assertTrue(all(abs(w - 0.624) < 1e-9 for w in widths), widths)
+        self.assertAlmostEqual(frame["front_y"] - y0, 0.30)  # fronts under the seating overhang
+        self.assertAlmostEqual(frame["fronts"][-1][1], x1 - 0.06 - 0.002)  # against the stone waterfall
+        self.assertAlmostEqual(frame["fronts"][0][0], x0 + 0.03)
+        fz0, fz1 = frame["front_z"]
+        self.assertTrue(0.10 < fz0 < fz1 < top - 0.06)
+        face = next(line for line in PLAN["furniture"] if line["key"] == "island/fronts")
+        self.assertEqual({p[1] for p in face["points"]}, {frame["front_y"]})
+        joints = sorted(line["points"][0][0] for line in PLAN["openings"] if "joint" in line["key"])
+        gaps = [0.5 * (a[1] + b[0]) for a, b in zip(frame["fronts"], frame["fronts"][1:])]
+        self.assertEqual(len(joints), 3)
+        for j, g in zip(joints, gaps):
+            self.assertAlmostEqual(j, g)
+        arcs = [line for line in PLAN["openings"] if line["key"].startswith("arc")]
+        self.assertEqual(len(arcs), 1, "one arc")
+        left, hinge = frame["fronts"][U.OPEN_FRONT]
+        pts = arcs[0]["points"]
+        for p in pts:
+            self.assertAlmostEqual(math.dist(p[:2], (hinge, frame["front_y"])), hinge - left, places=9)
+            self.assertTrue(fz0 < p[2] < fz1)
+        self.assertAlmostEqual(pts[0][0], left)  # closed: free edge of the real front
+        self.assertAlmostEqual(pts[-1][1], frame["front_y"] - (hinge - left))  # open toward the glass
+
+    def test_sofa_and_table_bound_to_continuity(self):
+        sofa, table = C["sofa"], C["table"]
+        pts = [p for line in PLAN["furniture"] if line["key"].startswith("sofa/") for p in line["points"]]
+        self.assertEqual((min(p[0] for p in pts), max(p[0] for p in pts)), tuple(sofa["x"]))
+        self.assertEqual((min(p[1] for p in pts), max(p[1] for p in pts)), tuple(sofa["y"]))
+        self.assertEqual(max(p[2] for p in pts), sofa["back_z"])
+        seat = next(line for line in PLAN["furniture"] if line["key"] == "sofa/seat")
+        self.assertEqual({p[2] for p in seat["points"]}, {sofa["seat_z"]})
+        top = next(line for line in PLAN["furniture"] if line["key"] == "table/top")["points"]
+        (cx, cy), (w, d) = table["center_xy"], table["size_xy"]
+        self.assertAlmostEqual(max(p[0] for p in top) - min(p[0] for p in top), w)
+        self.assertAlmostEqual(max(p[1] for p in top) - min(p[1] for p in top), d)
+        self.assertEqual({p[2] for p in top}, {table["top_z"]})
+        r = table["corner_radius"]
+        corner = (cx + w / 2 - r, cy + d / 2 - r)
+        near = [p for p in top if p[0] > corner[0] and p[1] > corner[1]]
+        self.assertTrue(near and all(abs(math.dist(p[:2], corner) - r) < 1e-9 for p in near))
         for line in ALL:
-            self.assertEqual(zlib.crc32(line["base"].encode()) & 0x7FFFFFFF,
-                             U.mesh_arrays([line])[3][0])
+            self.assertTrue(all(p[0] < 2.7 for p in line["points"]) or line["key"].startswith(("axis", "light")),
+                            "tree strip x > 2.7 stays free")
+
+    def test_one_focus_three_weights(self):
+        self.assertEqual([g for g, w in U.GROUP_INK.items() if w == "w1"], ["edge"])
+        self.assertTrue(all(line["tier"] == "w1" for line in PLAN["edge"]))
+        dims = {line["key"].split("/")[0] for line in PLAN["dimensions"]}
+        self.assertEqual(dims, {"main", "sofa"})
+        tiers = {line["key"]: line["tier"] for line in PLAN["dimensions"]}
+        self.assertEqual((tiers["main/tick0"], tiers["main/line"], tiers["sofa/tick0"]), ("w1", "w3", "w2"))
+        ink = U.GROUP_INK
+        tick = (U.TIER_PX["w1"], U.INK_WEIGHT[ink["dimensions"]])
+        line = (U.TIER_PX["w3"], U.INK_WEIGHT[ink["dimensions"]])
+        bow = (U.TIER_PX["w3"], U.INK_WEIGHT[ink["openings"]])
+        self.assertEqual(len({tick, line, bow}), 3, "ticks, dimension line and the arc differ in pen or ink")
+        self.assertTrue(tick[0] > line[0] and line[1] > bow[1])
 
     def test_inside_room_and_offsets(self):
         room = SPEC["room"]
@@ -312,53 +747,25 @@ class Plan(unittest.TestCase):
             self.assertTrue(0.003 - 1e-9 <= centre <= 0.006 + 1e-9, (line["key"], centre))
             self.assertGreaterEqual(gap, 0.001, line["key"])
 
-    def test_furniture_matches_task_06(self):
-        def bounds(prefix, tiers=("contour",)):
-            pts = [p for line in PLAN["furniture"] if line["key"].startswith(prefix) and line["tier"] in tiers
-                   for p in line["points"]]
-            return (min(p[0] for p in pts), max(p[0] for p in pts)), (min(p[1] for p in pts), max(p[1] for p in pts))
-        self.assertEqual(bounds("island/"), ((-3.5, -0.9), (3.0, 4.3)))
-        self.assertEqual(bounds("sofa/"), ((-0.6, 2.45), (3.0, 4.65)))
-        (x0, x1), (y0, y1) = bounds("table/")
-        self.assertAlmostEqual((x0 + x1) / 2, 1.2)
-        self.assertAlmostEqual((y0 + y1) / 2, 2.0)
-        for line in PLAN["furniture"] + PLAN["openings"]:
-            self.assertTrue(all(p[0] < 2.7 for p in line["points"]), "tree strip x > 2.7 stays free")
-        plans = [line for line in PLAN["furniture"] if line["key"].endswith("/plan")]
-        self.assertEqual(len(plans), 3)
-        self.assertEqual(len({round(p[2], 9) for line in plans for p in line["points"]}), 1, "one floor level")
-
-    def test_axes_follow_facade_grid(self):
-        xs = sorted({round(line["points"][0][0], 6) for line in PLAN["axes"]})
-        self.assertEqual(xs, [x for x in SPEC["panes"]["edges"] if SPEC["room"]["x"][0] < x < SPEC["room"]["x"][1]])
-        self.assertTrue(all(line["lying"] and line["tier"] == "axis" for line in PLAN["axes"]))
-
     def test_pen_hierarchy(self):
-        def far_px(line):
-            return 2 * line["radius"] * FOCAL / (max(p[1] for p in line["points"]) - SPEC["camera"]["y"])
-        floor = {}
         for line in ALL:
-            floor.setdefault(line["tier"], []).append(far_px(line))
-        self.assertGreaterEqual(min(floor["axis"]), U.TIER_PX["axis"] - 1e-9)
-        self.assertGreaterEqual(min(floor["detail"]), 0.85 * U.TIER_PX["detail"])  # capped on the far wall
-        self.assertGreaterEqual(min(floor["contour"]), 0.75 * U.TIER_PX["contour"])
-        for prefix in ("island/", "sofa/", "table/"):
-            radii = {line["tier"]: line["radius"] for line in PLAN["furniture"]
-                     if line["key"].startswith(prefix) and not line["lying"]}
-            self.assertGreater(radii["contour"], radii.get("detail", 0.0), prefix)
-        leaf = [l["radius"] for l in PLAN["openings"] if l["tier"] == "axis"]
-        arcs = [l["radius"] for l in PLAN["openings"] if l["tier"] == "detail"]
-        self.assertGreater(min(arcs), max(leaf))
+            want = U.TIER_PX[line["tier"]]
+            self.assertGreaterEqual(far_px(line), want * (0.95 if line["lying"] else 1.0) - 1e-9, line["key"])
+        self.assertTrue(U.TIER_PX["w1"] > U.TIER_PX["w2"] > U.TIER_PX["w3"] >= 1.5)
+        r = {g: max(line["radius"] for line in PLAN[g]) for g in ("edge", "furniture")}
+        self.assertGreater(r["edge"], r["furniture"])
 
     def test_text_is_minimal_digits(self):
         labels = {line["key"].split("/")[1].split(":")[1] for line in PLAN["labels"]}
-        self.assertEqual(labels, {"2600", "300", "3050", "1300", "2400"})
-        self.assertLessEqual(len({line["key"].rsplit("/", 1)[0] for line in PLAN["labels"]}), 6)
+        isl, sofa = C["island"], C["sofa"]
+        width = lambda xs: "%d" % round((xs[1] - xs[0]) * 1000)  # noqa: E731
+        self.assertEqual(labels, {width(isl["x"]), width(sofa["x"])})
+        self.assertEqual(labels, {"2600", "2960"})
         self.assertTrue(set(U.GLYPHS) <= set("0123456789"))
 
     def test_budget(self):
         verts = sum(len(U.mesh_arrays(lines)[0]) for lines in PLAN.values())
-        self.assertLess(verts, 30000)
+        self.assertLess(verts, 8000)
 
     def test_tubes_are_closed(self):
         for line in ALL:
@@ -381,43 +788,118 @@ class Plan(unittest.TestCase):
             n = U._cross(U._sub(b, a), U._sub(c, a))
             self.assertGreater(U._dot(n, U._sub(centre, (centre[0], 3, 1))), 0)
 
+    def test_stable_ids_follow_names(self):
+        for line in ALL:
+            self.assertEqual(zlib.crc32(line["base"].encode()) & 0x7FFFFFFF, U.mesh_arrays([line])[3][0])
+
     def test_module_source(self):
         tree = ast.parse((HERE / "build.py").read_text(encoding="utf8"))
         imports = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         self.assertEqual(imports, {"math", "zlib"})
         self.assertFalse(any(isinstance(n, ast.ImportFrom) for n in ast.walk(tree)))
         attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
-        self.assertFalse(attrs & {"ops", "context", "scene", "world", "render", "view_settings"})
+        self.assertFalse(attrs & {"ops", "context", "scene", "world", "render", "view_settings", "frame_current"})
+        compares = [n for n in ast.walk(tree) if isinstance(n, ast.Compare)]
+        self.assertFalse(any(isinstance(op, (ast.Is, ast.IsNot)) and not (isinstance(n.comparators[0], ast.Constant))
+                             for n in compares for op in n.ops), "no identity tests on bpy wrappers")
 
+
+# ---------------------------------------------------------------- reveal
+
+class Reveal(unittest.TestCase):
+    def setUp(self):
+        self.ctx = context("drawing", exposure=-1.05)
+        self.objects = {o["10_group"]: o for o in U.build(self.ctx)}
+
+    def test_keys_on_every_frame_and_reversible(self):
+        edge = self.objects["edge"]
+        f0, f1 = U.REVEAL
+        self.assertEqual(sorted(edge.keys[3]), [float(f) for f in range(f0 - 1, f1 + 1)])
+        forward = [edge.evaluated(3, f) for f in range(1, SPEC["frames"] + 1)]
+        backward = [edge.evaluated(3, f) for f in range(SPEC["frames"], 0, -1)][::-1]
+        self.assertEqual(forward, backward)
+        self.assertEqual(forward, [U.reveal_alpha(f) for f in range(1, SPEC["frames"] + 1)])
+        self.assertTrue(all(a <= b for a, b in zip(forward, forward[1:])))
+        self.assertTrue(66 <= f0 and f1 <= 110)
+
+    def test_schedule_nothing_before_complete_after(self):
+        pts = edge_samples()
+        drawn = lambda f: [U.revealed(U.reveal_alpha(f), v) for _, v in pts]  # noqa: E731
+        self.assertEqual(max(drawn(66)), 0.0)
+        self.assertEqual(min(drawn(110)), 1.0)
+        self.assertEqual(min(drawn(115)), 1.0)
+        share = [sum(drawn(f)) / len(pts) for f in range(66, 111)]
+        self.assertTrue(all(a <= b + 1e-12 for a, b in zip(share, share[1:])))
+        self.assertTrue(0.15 < share[81 - 66] < 0.5, share[81 - 66])
+
+    def test_shader_gate_matches_schedule(self):
+        mats = self.ctx["bpy"].data.materials
+        edge = self.objects["edge"]
+        for f in (60, 66, 70, 81, 95, 109, 110, 140):
+            alpha = edge.evaluated(3, f)
+            for value in (0.0, 0.1, 0.3, 0.5, 0.75, 1.0 - 1 / 44, (f - 66) / 44):
+                self.assertAlmostEqual(evaluate_gate(mats["10_ink_w1"], alpha, value), U.revealed(alpha, value))
+        static = self.objects["furniture"]
+        self.assertEqual(evaluate_gate(mats["10_ink_w1"], static.color[3], 0.0), 1.0)  # no attribute, no keys
+        self.assertEqual(evaluate_gate(mats["10_ink_w2"], 0.0, 1.0), 1.0)
+
+    def test_pen_seen_while_drawing(self):
+        pts = edge_samples()
+        seen = []
+        for f in range(U.PEN["foot"], U.PEN["FL"] + 1):
+            tips = [p for p, v in pts if 0.0 < U.revealed(U.reveal_alpha(f), v) < 1.0]
+            seen.append(any(inside(f, p) for p in tips))
+        self.assertGreaterEqual(sum(seen) / len(seen), 0.95, seen)
+        hidden = [p for p, v in pts if not inside(round(U.REVEAL[0] + v * (U.REVEAL[1] - U.REVEAL[0])), p)]
+        self.assertLess(len(hidden) / len(pts), 0.05)
+
+    def test_perspective_picked_up_at_81(self):
+        isl = C["island"]
+        x1, top = isl["x"][1], isl["top_z"]
+        end = [(p, v) for p, v in edge_samples() if abs(p[0] - x1) < 1e-9 and abs(p[2] - top) < 1e-9]
+        for f in (81, 82):
+            self.assertTrue(all(U.revealed(U.reveal_alpha(f), v) == 1.0 and inside(f, p) for p, v in end), f)
+
+
+# ---------------------------------------------------------------- framing
 
 class Framing(unittest.TestCase):
-    """Projected evidence along the contract trajectory, drawing pane only."""
+    def test_projection_matches_contract(self):
+        if not hasattr(contract, "project"):
+            self.skipTest("round-1 contract without project()")
+        for f in (1, 81, 115, 144, 288):
+            for p in ((-3.5, 3.0, 0.92), (2.38, 4.4, 0.7), (0.0, 5.6, 2.84)):
+                u, v = contract.project(f, p)
+                pu, pv, _ = project(f, p)
+                self.assertAlmostEqual(pu, u * W, places=6)
+                self.assertAlmostEqual(pv, v * H, places=6)
 
     def test_no_point_behind_or_near_clip(self):
-        nearest = min(p[1] - pose(f)[1] for line in ALL for p in line["points"] for f in (1, 144, 288))
+        nearest = min(p[1] - pose(f)[1] for line in ALL for p in line["points"] for f in range(1, 289, 7))
         self.assertGreater(nearest, 1.0)
 
     def test_every_group_reaches_the_drawing_pane(self):
         for group, lines in PLAN.items():
-            seen = {f for f in FRAMES[::2] for line in lines for p in line["points"] if inside(f, project(f, p))}
-            self.assertGreaterEqual(len(seen), 20, group)
+            seen = {f for f in FRAMES[::3] for line in lines for p in line["points"][:: max(1, len(line["points"]) // 6)]
+                    if inside(f, p)}
+            self.assertGreaterEqual(len(seen), 12, group)
 
     def test_labels_fully_readable_somewhere(self):
         labels = {}
         for line in PLAN["labels"]:
             labels.setdefault(line["key"].rsplit("/", 1)[0], []).extend(line["points"])
         for key, pts in labels.items():
-            frames = [f for f in FRAMES if all(inside(f, project(f, p)) for p in pts)]
-            self.assertGreaterEqual(len(frames), 10, key)
+            frames = [f for f in FRAMES if all(inside(f, p) for p in pts)]
+            self.assertGreaterEqual(len(frames), 30, key)
 
     def test_thin_but_not_subpixel(self):
         worst = min(2 * line["radius"] * FOCAL / project(f, p)[2] for line in ALL for f in FRAMES[::4]
-                    for p in line["points"] if inside(f, project(f, p)))
+                    for p in line["points"] if inside(f, p))
         self.assertGreaterEqual(worst, 1.5)
 
     def test_dashes_and_gaps_readable(self):
         dashes = {}
-        for line in PLAN["axes"] + PLAN["services"] + PLAN["openings"]:
+        for line in PLAN["axes"] + PLAN["services"]:
             if line["key"] != line["base"]:
                 dashes.setdefault(line["base"], []).append(line["points"])
         worst = (math.inf, None)
@@ -425,45 +907,91 @@ class Framing(unittest.TestCase):
             pairs = [(p[0], p[-1]) for p in pieces] + [(a[-1], b[0]) for a, b in zip(pieces, pieces[1:])]
             for f in FRAMES[::3]:
                 for a, b in pairs:
-                    pa, pb = project(f, a), project(f, b)
-                    if inside(f, pa) and inside(f, pb):
-                        worst = min(worst, (math.hypot((pa[0] - pb[0]) * W, (pa[1] - pb[1]) * H), base, f))
+                    if inside(f, a) and inside(f, b):
+                        (ua, va, _), (ub, vb, _) = project(f, a), project(f, b)
+                        worst = min(worst, (math.hypot(ua - ub, va - vb), base, f))
         self.assertGreaterEqual(worst[0], 3.0, worst)
+
+    def test_niche_line_seen_under_soffit(self):
+        soffit, lip = C["soffit_z"], C["cove_start_y"]
+        line = [p for ln in PLAN["services"] for p in ln["points"]]
+        cove = (0.0, *C["cove_yz"])
+
+        def height_at_lip(f, p):
+            cx, cy, cz, _ = pose(f)
+            return cz + (p[2] - cz) * (lip - cy) / (p[1] - cy)
+
+        margin = min(soffit - height_at_lip(f, p) - ln["radius"] for f in range(1, 289)
+                     for ln in PLAN["services"] for p in ln["points"][::4])
+        self.assertGreater(margin, 0.02)
+        self.assertTrue(all(p[2] > soffit and p[1] > lip for p in line), "inside the niche")
+        self.assertTrue(all(height_at_lip(f, cove) > soffit for f in range(1, 289)), "the cove line itself is hidden")
+
+    def test_corners_match_continuity(self):
+        ref, drawn = corners()
+        self.assertGreaterEqual(len(ref), 6)
+        for f in CHECK_FRAMES:
+            for name, q in ref.items():
+                (u, v, _), (du, dv, _) = project(f, q), project(f, drawn[name])
+                error = math.hypot(u - du, v - dv)
+                self.assertLess(error, 0.01 if name != "waterfall foot front" else 2.5, (f, name, error))
+        self.assertEqual(status(156, ref["island top front right"]), "post +0.0")
+        self.assertEqual(status(115, ref["island top front left"]), "visible")
 
 
 # ---------------------------------------------------------------- report
 
 def report():
-    """Framing evidence in the spirit of blender-camera-framing: bounds, tightest frames."""
+    """Evidence for the local render: framing, corners, reveal and weights."""
     print("drawing pane frames", FRAMES[0], "...", FRAMES[-1], f"({len(FRAMES)})")
     full = [f for f in FRAMES if spans(f)["drawing"] == (0.0, 1.0)]
     print("drawing fills the frame", full[0], "...", full[-1])
     for group, lines in PLAN.items():
-        v, fcs, _, _ = U.mesh_arrays(lines)
-        seen, bounds, tight = [], [1, 1, 0, 0], [None] * 4
+        v, fcs, _, _, _ = U.mesh_arrays(lines)
+        seen, bounds, tight = [], [W, H, 0, 0], [None] * 4
         for f in FRAMES:
-            uv = [project(f, p) for line in lines for p in line["points"]]
-            uv = [q for q in uv if inside(f, q)]
+            uv = [project(f, p) for line in lines for p in line["points"] if inside(f, p)]
             if not uv:
                 continue
             seen.append(f)
-            l, b = min(q[0] for q in uv), min(q[1] for q in uv)
-            r, t = max(q[0] for q in uv), max(q[1] for q in uv)
-            for i, (val, better) in enumerate(((l, l < bounds[0]), (b, b < bounds[1]),
-                                               (r, r > bounds[2]), (t, t > bounds[3]))):
+            l, t = min(q[0] for q in uv), min(q[1] for q in uv)
+            r, b = max(q[0] for q in uv), max(q[1] for q in uv)
+            for i, (val, better) in enumerate(((l, l < bounds[0]), (t, t < bounds[1]), (r, r > bounds[2]), (b, b > bounds[3]))):
                 if better:
                     bounds[i], tight[i] = val, f
-        px = [2 * line["radius"] * FOCAL / (max(p[1] for p in line["points"]) - SPEC["camera"]["y"]) for line in lines]
-        print(f"{group:10s} lines {len(lines):4d} verts {len(v):5d} faces {len(fcs):5d} | frames {seen[0]}-{seen[-1]}"
-              f" ({len(seen)}) | LBRT {[round(x, 3) for x in bounds]} tightest {tight}"
-              f" | far px {min(px):.2f}-{max(px):.2f}")
+        px = [far_px(line) for line in lines]
+        print(f"{group:10s} ink {U.GROUP_INK[group]} lines {len(lines):3d} verts {len(v):5d} | frames {seen[0]}-{seen[-1]}"
+              f" ({len(seen)}) | LTRB px {[round(x) for x in bounds]} tightest {tight} | far px {min(px):.2f}-{max(px):.2f}")
     labels = {}
     for line in PLAN["labels"]:
         labels.setdefault(line["key"].rsplit("/", 1)[0], []).extend(line["points"])
     for key, pts in labels.items():
-        frames = [f for f in FRAMES if all(inside(f, project(f, p)) for p in pts)]
-        print(f"label {key:16s} fully inside the pane {frames[0]}-{frames[-1]} ({len(frames)} frames)")
-    print("review frames", sorted({FRAMES[0], FRAMES[-1], 69, 115, 143}))
+        frames = [f for f in FRAMES if all(inside(f, p) for p in pts)]
+        print(f"label {key:12s} fully inside the pane {frames[0]}-{frames[-1]} ({len(frames)} frames)")
+    print("\nweights: pen px at the far end @1920 / @960, ink after exposure, energy per length @960")
+    for w in U.TIER_PX:
+        k = U.INK_WEIGHT[w]
+        print(f"  {w}: {U.TIER_PX[w]:.1f} / {U.TIER_PX[w] / 2:.2f} px, ink {k:.2f}"
+              f" (strength {U.ink_strength(w, -1.05):.3f} at -1.05 EV), energy {U.TIER_PX[w] / 2 * k:.2f}")
+    print("\ncorners from continuity, px @1920 from the top left; error of the drawn point; state")
+    ref, drawn = corners()
+    for f in CHECK_FRAMES:
+        print(f"  frame {f}: " + "+".join(spans(f)))
+        for name, q in ref.items():
+            (u, v, _), (du, dv, _) = project(f, q), project(f, drawn[name])
+            print(f"    {name:24s} ({u:7.1f}, {v:6.1f})  error {math.hypot(u - du, v - dv):5.2f}  {status(f, q)}")
+    print("\nreveal of the stone edge: share drawn, pen seen in the drawing pane")
+    pts = edge_samples()
+    for f in (60, 66, 67, 70, 75, 81, 82, 90, 100, 106, 108, 109, 110, 115):
+        share = sum(U.revealed(U.reveal_alpha(f), v) for _, v in pts) / len(pts)
+        tips = [p for p, v in pts if 0.0 < U.revealed(U.reveal_alpha(f), v) < 1.0]
+        print(f"  {f:3d}: alpha {U.reveal_alpha(f):.3f} drawn {share:6.1%} pen {'seen' if any(inside(f, p) for p in tips) else '-'}")
+    soffit, lip = C["soffit_z"], C["cove_start_y"]
+    margin = min(soffit - (pose(f)[2] + (p[2] - pose(f)[2]) * (lip - pose(f)[1]) / (p[1] - pose(f)[1]))
+                 for f in range(1, 289) for ln in PLAN["services"] for p in ln["points"][::4])
+    print(f"\nlight line on the far wall at z={U.continuity(SPEC)['soffit_z'] + U.NICHE_RISE:.2f}: "
+          f"lowest clearance under the soffit edge {margin * 1000:.0f} mm over 288 frames")
+    print("review frames", sorted({FRAMES[0], FRAMES[-1], *CHECK_FRAMES, 66, 110}))
 
 
 if __name__ == "__main__":

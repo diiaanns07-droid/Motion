@@ -1,13 +1,16 @@
 """10 · Spatial drawing for the drawing stage.
 
 Thin warm-white 3D linework that previews the next interior stage over the bare
-concrete: dash-dot axes of the facade grid, opening arcs, furniture envelopes from
-task 06, the concealed light line from task 08 and dimension chains with
-single-stroke digits, all in world space and seen in perspective.
+concrete, in world space and seen in perspective. One focus: the stone edge of the
+island inks itself in between source frames 66 and 110. Everything else stays at a
+second or third weight: the island build-up with its four real fronts, the sofa and
+table envelopes, one main dimension 2600 and a secondary 2960, one opening arc,
+dash-dot grid axes and the light line inside the ceiling niche. Sizes come from
+spec.continuity, with the same numbers as a fallback for the round-1 spec.
 
 The plan and the tube meshes are computed in pure Python, so they can be checked
-without Blender. build(ctx) only stores them as meshes in ctx["collection"] and
-creates nothing in the other stages.
+without Blender. build(ctx) only stores them as meshes in ctx["collection"], keys one
+object colour for the reveal and creates nothing in the other stages.
 """
 import math
 import zlib
@@ -15,25 +18,38 @@ import zlib
 STAGE = "drawing"
 PREFIX = "10_"
 
-# Contract values: x/y extents from task 06, the light line from task 08.
-ISLAND = {"x": (-3.5, -0.9), "y": (3.0, 4.3)}
-SOFA = {"x": (-0.6, 2.45), "y": (3.0, 4.65)}
-TABLE_CENTER = (1.2, 2.0)
-LIGHT_LINE = (5.40, 2.94)  # y, z
+# spec.continuity of round 2. A spec without it (round-1 base) gets the same numbers.
+CONTINUITY = {
+    "island": {"x": [-3.5, -0.9], "y": [3.0, 4.3], "top_z": 0.92},
+    "sofa": {"x": [-0.58, 2.38], "y": [3.02, 4.40], "seat_z": 0.37, "back_z": 0.70},
+    "table": {"center_xy": [1.2, 2.0], "size_xy": [1.16, 0.68], "top_z": 0.40, "corner_radius": 0.24},
+    "soffit_z": 2.80,
+    "cove_start_y": 5.20,
+    "cove_yz": [5.40, 2.94],
+}
 
-# Assumptions. No task fixes heights, the door layout or the table size (see NOTES.md).
-ISLAND_TOP = 0.90
-DOOR_HINGES = (-2.85, -1.55)  # two leaves meeting at the island centre
-DOOR_LEAF = 0.65
-DOOR_Z = (0.10, 0.86)
-SOFA_SEAT, SOFA_BACK, SOFA_BACK_DEPTH = 0.40, 0.70, 0.26
-TABLE_SIZE, TABLE_TOP = (0.90, 0.55), 0.38
+# Build-up of the island that unit 06 shows in finish: stone slab and a stone waterfall end
+# on +x, oak body set back under a seating overhang toward the glass, four equal fronts.
+SLAB = 0.06
+WATERFALL = 0.06
+JOINT = 0.002
+OVERHANG = 0.30
+END_SET = 0.03  # slab overhang over the body at the free -x end
+KICK, FRONT_LIFT, FRONT_REVEAL = 0.10, 0.003, 0.003
+FRONTS, FRONT_GAP = 4, 0.004
+OPEN_FRONT = FRONTS - 1  # the front next to the waterfall shows its opening arc
+SOFA_BACK_DEPTH = 0.26  # assumption: no task fixes the depth of the back
 
-# Pen weights: on-screen width in pixels at the far end of a line, 1920 px wide frame.
-# Lower REF_WIDTH to thicken every pen for a low-resolution preview.
+# Three weights. Pen: on-screen width in pixels at the far end of an object, 1920 px wide
+# frame (lower REF_WIDTH to thicken every pen for a low-resolution preview). Ink: radiance
+# after the exposure of the pass.
 REF_WIDTH = 1920
-TIER_PX = {"contour": 2.6, "detail": 2.0, "axis": 1.6}
-TIER_ID = {"contour": 0, "detail": 1, "axis": 2}
+TIER_PX = {"w1": 3.2, "w2": 2.0, "w3": 1.5}
+TIER_ID = {"w1": 0, "w2": 1, "w3": 2}
+INK_WEIGHT = {"w1": 1.0, "w2": 0.45, "w3": 0.25}
+GROUP_INK = {"edge": "w1", "furniture": "w2", "dimensions": "w2", "labels": "w2",
+             "openings": "w3", "axes": "w3", "services": "w3"}
+GROUPS = tuple(GROUP_INK)
 SIDES = 8
 OFFSET = (0.003, 0.006)  # centreline distance from a visible plane
 CLEARANCE = 0.0015  # surface gap kept by a tube lying on a plane
@@ -43,23 +59,61 @@ R_LYING = OFFSET[1] - CLEARANCE
 # Line types in metres along the line: on, off, on, off...
 AXIS = (0.50, 0.09, 0.09, 0.09)  # dash-dot
 HIDDEN = (0.16, 0.06)  # dashed
-OPEN = (0.12, 0.07)  # alternate position of a leaf; dots would shrink below 3 px end-on
 
-# Dimension layout.
-DIM_Z = 1.10  # dimension level around the island and sofa
-WALL_DIM_Z = 2.50  # axis chain on the far wall
-AXIS_START_Y = 0.30  # keeps clear of the mullions and reveals
-AXIS_TOP = 2.86  # below the light line
+# Layout.
+DIM_Z = 1.10  # main dimension above the stone edge, in the plane of the island front
+SOFA_DIM_Z = 0.20  # secondary dimension across the sofa front, below the seat edge
+AXIS_START_Y = 2.40  # floor part starts under the lower frame edge
+AXIS_GAP = 0.10  # axes stop under the soffit
+NICHE_RISE = 0.04  # light line on the far wall inside the strip seen under the soffit
 EXTEND = 0.04  # dimension and extension line overshoot
-TICK = 0.07
-TEXT_H = 0.075
-WALL_TEXT_H = 0.10
+TICK = 0.06
+TEXT_H, SOFA_TEXT_H = 0.075, 0.06
+ARC_Z = 0.5  # opening arc at half the front height: at its bottom edge it ran 11 px from the frame
+
+# Reveal of the stone edge, keyed on absolute source frames at 60 fps, played both ways.
+REVEAL = (66, 110)
+REVEAL_SOFT = 1.0  # frames of soft pen tip
+REVEAL_ATTR = "10_reveal"
+# Frames at which the pen passes the corners: it rises along the waterfall, picks up the
+# receding end, runs along back and front toward the free end as the post uncovers them
+# and closes the free end last. FR is passed twice: as the start of the end and of the front.
+PEN = {"foot": 67, "FR": 70, "BR": 80, "front": 80, "BL": 106, "FL": 109}
 
 INK = (1.0, 0.86, 0.69)  # warm white emission, scene linear
 INK_ALBEDO = (0.80, 0.72, 0.60)
-INK_STRENGTH = 5.5  # about 1.0 after the drawing exposure -2.45 of core/proof.py
+INK_STRENGTH = 5.5  # start balance: about 1.0 after the round-1 drawing exposure -2.45
+EXPOSURE_REF = -2.45  # exposure of the round-1 pilot, used when ctx brings none
 
-GROUPS = ("axes", "furniture", "openings", "dimensions", "labels", "services")
+
+def continuity(spec):
+    """spec.continuity where present, the round-2 numbers otherwise."""
+    merged = dict(CONTINUITY)
+    merged.update(spec.get("continuity") or {})
+    return merged
+
+
+def ink_strength(weight, exposure=EXPOSURE_REF):
+    """Emission that lands near INK_WEIGHT[weight] after the exposure of the pass."""
+    return INK_STRENGTH * 2.0 ** (EXPOSURE_REF - exposure) * INK_WEIGHT[weight]
+
+
+def reveal_alpha(frame):
+    """Keyed pen position, 0 before and 1 after the reveal: a pure function of the frame."""
+    f0, f1 = REVEAL
+    return min(1.0, max(0.0, (frame - f0) / (f1 - f0)))
+
+
+def reveal_value(frame):
+    """Attribute value of a point the pen passes at `frame`."""
+    f0, f1 = REVEAL
+    return (frame - f0) / (f1 - f0)
+
+
+def revealed(alpha, value):
+    """Shader gate, evaluated as the material does it: 1 drawn, 0 not yet."""
+    f0, f1 = REVEAL
+    return min(1.0, max(0.0, (alpha - value) * (f1 - f0) / REVEAL_SOFT + 0.5))
 
 
 def build(ctx):
@@ -67,66 +121,146 @@ def build(ctx):
     if ctx.get("stage") != STAGE:
         return []
     bpy = ctx["bpy"]
-    material = ink_material(bpy)
+    exposure = ctx.get("exposure", EXPOSURE_REF)
+    if exposure is None:
+        exposure = EXPOSURE_REF
+    materials = {weight: ink_material(bpy, weight, exposure) for weight in TIER_PX}
     objects = []
     for group, lines in drawing(ctx["spec"]).items():
         if not lines:
             continue
-        verts, faces, tiers, ids = mesh_arrays(lines)
+        verts, faces, tiers, ids, reveal = mesh_arrays(lines)
         mesh = bpy.data.meshes.new(PREFIX + group)
         mesh.from_pydata(verts, [], faces)
         mesh.validate(verbose=False)
         if len(mesh.polygons) == len(faces):  # stored by name on faces, like a captured field
             for name, values in (("10_tier", tiers), ("10_line", ids)):
                 mesh.attributes.new(name, "INT", "FACE").data.foreach_set("value", values)
-        mesh.materials.append(material)
+        if reveal is not None and len(mesh.vertices) == len(verts):
+            mesh.attributes.new(REVEAL_ATTR, "FLOAT", "POINT").data.foreach_set("value", reveal)
+        mesh.materials.append(materials[GROUP_INK[group]])
         mesh.update()
         obj = bpy.data.objects.new(PREFIX + "drawing_" + group, mesh)
         obj["10_group"] = group
+        obj["10_weight"] = GROUP_INK[group]
         # A drawing aid: seen by the camera and through glass, but casts and bounces nothing.
         for flag in ("visible_diffuse", "visible_glossy", "visible_shadow", "visible_volume_scatter"):
             if hasattr(obj, flag):
                 setattr(obj, flag, False)
         ctx["collection"].objects.link(obj)
+        if reveal is not None:
+            key_reveal(obj)
         objects.append(obj)
     return objects
 
 
-def ink_material(bpy):
-    """Warm-white line material from standard nodes. Emission keeps the colour under the cold fill."""
-    name = PREFIX + "ink"
-    old = bpy.data.materials.get(name)
-    if old is not None and old.get("10_role") == "ink":
-        return old
-    mat = bpy.data.materials.new(name)
-    mat["10_role"] = "ink"
+def key_reveal(obj):
+    """Pen position in the object colour, one key per source frame: exact forward and back."""
+    f0, f1 = REVEAL
+    for frame in range(f0 - 1, f1 + 1):
+        a = reveal_alpha(frame)
+        obj.color = (a, a, a, a)
+        obj.keyframe_insert(data_path="color", frame=frame)
+
+
+# ---------------------------------------------------------------- material
+
+def ink_material(bpy, weight, exposure=EXPOSURE_REF):
+    """Warm-white line material of one weight, rebuilt from scratch unless a complete one exists."""
+    role = "ink-" + weight
+    strength = ink_strength(weight, exposure)
+    for mat in bpy.data.materials:
+        if mat.get("10_role") == role and _ink_ready(mat):
+            for node in mat.node_tree.nodes:  # a repeated call follows the exposure of this pass
+                if node.bl_idname == "ShaderNodeEmission":
+                    node.inputs["Strength"].default_value = strength
+            return mat
+    mat = bpy.data.materials.new(PREFIX + "ink_" + weight)
+    try:
+        _ink_nodes(mat, weight, strength)
+    except Exception:
+        bpy.data.materials.remove(mat)  # never leave a half-built material to be picked up later
+        raise
+    mat["10_role"] = role  # only a complete material is tagged
+    return mat
+
+
+def _ink_ready(mat):
+    tree = getattr(mat, "node_tree", None)
+    if tree is None:
+        return False
+    outs = [n for n in tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial"]
+    glow = [n for n in tree.nodes if n.bl_idname == "ShaderNodeEmission"]
+    return len(outs) == 1 and len(glow) == 1 and outs[0].inputs["Surface"].is_linked
+
+
+def _ink_nodes(mat, weight, strength):
     mat.diffuse_color = (*INK, 1.0)
     try:
         mat.use_nodes = True
     except (AttributeError, TypeError):
         pass
     nodes, links = mat.node_tree.nodes, mat.node_tree.links
-    out = next((n for n in nodes if n.bl_idname == "ShaderNodeOutputMaterial"), None)
-    for node in [n for n in nodes if n is not out]:
-        nodes.remove(node)
-    out = out or nodes.new("ShaderNodeOutputMaterial")
+    nodes.clear()  # Python wrappers of nodes are not stable, so nothing is kept by identity
+    out = nodes.new("ShaderNodeOutputMaterial")
     diffuse = nodes.new("ShaderNodeBsdfDiffuse")
     glow = nodes.new("ShaderNodeEmission")
     add = nodes.new("ShaderNodeAddShader")
-    diffuse.inputs["Color"].default_value = (*INK_ALBEDO, 1.0)
+    k = INK_WEIGHT[weight]
+    diffuse.inputs["Color"].default_value = (*(c * k for c in INK_ALBEDO), 1.0)
     glow.inputs["Color"].default_value = (*INK, 1.0)
-    glow.inputs["Strength"].default_value = INK_STRENGTH
-    glow.label = "Ink strength, tune with exposure"
+    glow.inputs["Strength"].default_value = strength
+    glow.label = "Ink %s: 5.5 * 2^(-2.45 - exposure) * %.2f" % (weight, k)
     links.new(diffuse.outputs[0], add.inputs[0])
     links.new(glow.outputs[0], add.inputs[1])
-    links.new(add.outputs[0], out.inputs["Surface"])
-    for node, location in ((diffuse, (-420, 140)), (glow, (-420, -80)), (add, (-200, 0)), (out, (0, 0))):
+    shader = add.outputs[0]
+    placed = [(out, (320, 0)), (add, (120, 0)), (diffuse, (-120, 140)), (glow, (-120, -60))]
+    if weight == GROUP_INK["edge"]:
+        shader = _reveal_nodes(nodes, links, shader, placed)
+    links.new(shader, out.inputs["Surface"])
+    for node, location in placed:
         node.location = location
     try:
         mat.cycles.emission_sampling = "NONE"  # thin strips are not light sources
     except (AttributeError, TypeError):
         pass
-    return mat
+
+
+def _reveal_nodes(nodes, links, shader, placed):
+    """Transparent until the keyed pen (object colour) passes the point's reveal attribute.
+
+    A mesh without the attribute reads 0 and an object without keys has colour 1, so it stays drawn."""
+    attr = nodes.new("ShaderNodeAttribute")
+    attr.attribute_name = REVEAL_ATTR
+    info = nodes.new("ShaderNodeObjectInfo")
+    ahead = nodes.new("ShaderNodeMath")
+    ahead.operation = "SUBTRACT"
+    gate = nodes.new("ShaderNodeMath")
+    gate.operation = "MULTIPLY_ADD"
+    gate.use_clamp = True
+    gate.inputs[1].default_value = (REVEAL[1] - REVEAL[0]) / REVEAL_SOFT
+    gate.inputs[2].default_value = 0.5
+    clear = nodes.new("ShaderNodeBsdfTransparent")
+    mix = nodes.new("ShaderNodeMixShader")
+    links.new(_output(info, "Alpha", "Color"), ahead.inputs[0])
+    links.new(_output(attr, "Fac"), ahead.inputs[1])
+    links.new(ahead.outputs[0], gate.inputs[0])
+    links.new(gate.outputs[0], mix.inputs[0])
+    links.new(clear.outputs[0], mix.inputs[1])
+    links.new(shader, mix.inputs[2])
+    placed += [(attr, (-560, -260)), (info, (-560, -420)), (ahead, (-360, -300)), (gate, (-160, -300)),
+               (clear, (120, -160)), (mix, (300, -120))]
+    placed[0] = (placed[0][0], (500, 0))
+    return mix.outputs[0]
+
+
+def _output(node, *names):
+    for name in names:
+        try:
+            return node.outputs[name]
+        except (KeyError, IndexError):
+            continue
+    raise KeyError(names)
 
 
 # ---------------------------------------------------------------- vectors
@@ -191,6 +325,17 @@ def arc(center, radius, a0, a1, u, v, error=0.0005):
             for a in (a0 + (a1 - a0) * i / n for i in range(n + 1))]
 
 
+def rounded_rect(center, size, radius, z):
+    """Closed outline of a rectangle with round corners, counter-clockwise from +x."""
+    (cx, cy), (w, d) = center, size
+    hx, hy = w / 2 - radius, d / 2 - radius
+    points = []
+    for i, (sx, sy) in enumerate(((1, 1), (-1, 1), (-1, -1), (1, -1))):
+        a0 = i * math.pi / 2
+        points += arc((cx + sx * hx, cy + sy * hy, z), radius, a0, a0 + math.pi / 2, (1, 0, 0), (0, 1, 0))
+    return points
+
+
 def dashed(points, pattern, anchor=0.0):
     """Split a polyline into dashes. The first dash of the pattern is centred at arclength `anchor`."""
     lengths = [_dist(a, b) for a, b in zip(points, points[1:])]
@@ -223,129 +368,133 @@ def _slice(points, lengths, lo, hi):
     return out
 
 
+def island_frame(c):
+    """Corners and planes of the island that unit 06 builds, from continuity."""
+    isl = c["island"]
+    (x0, x1), (y0, y1), top = isl["x"], isl["y"], isl["top_z"]
+    under = top - SLAB
+    inner = x1 - WATERFALL - JOINT
+    body_x0 = x0 + END_SET
+    width = (inner - body_x0 - (FRONTS - 1) * FRONT_GAP) / FRONTS
+    fronts = [(body_x0 + i * (width + FRONT_GAP), body_x0 + i * (width + FRONT_GAP) + width) for i in range(FRONTS)]
+    return dict(x=(x0, x1), y=(y0, y1), top=top, under=under, stone_in=x1 - WATERFALL, inner=inner,
+                body_x0=body_x0, front_y=y0 + OVERHANG, front_z=(KICK + FRONT_LIFT, under - FRONT_REVEAL),
+                fronts=fronts)
+
+
 def drawing(spec):
     """Deterministic plan: {group: [line dict]} with points in metres and a tube radius."""
+    c = continuity(spec)
     room = spec["room"]
     groups = {g: [] for g in GROUPS}
 
-    def put(group, key, tier, points, radius, closed=False, lying=False, pattern=None, anchor=0.0):
+    def put(group, key, tier, points, radius, closed=False, lying=False, pattern=None, anchor=0.0, reveal=None):
         if lying:
             points = onto_room(spec, points, lift(radius))
         pieces = dashed(points + points[:1] if closed else points, pattern, anchor) if pattern else [points]
         for i, piece in enumerate(pieces):
-            groups[group].append({"key": key if len(pieces) == 1 else f"{key}/{i:03d}", "base": key,
-                                  "tier": tier, "radius": radius, "points": piece,
-                                  "closed": closed and not pattern, "lying": lying})
+            line = {"key": key if len(pieces) == 1 else f"{key}/{i:03d}", "base": key, "tier": tier,
+                    "radius": radius, "points": piece, "closed": closed and not pattern, "lying": lying}
+            if reveal is not None:
+                line["reveal"] = list(reveal)
+            groups[group].append(line)
 
     def weight(tier, *paths, lying=False):
         return pen(spec, tier, [p for path in paths for p in path], lying)
 
-    # One floor level for every footprint, from the deepest one.
-    floor_r = weight("detail", [(0.0, max(ISLAND["y"][1], SOFA["y"][1]), 0.0)], lying=True)
-    floor = lift(floor_r)
+    # Focus: the stone edge, one pen and one reveal. Top outline from the waterfall end, then
+    # down the waterfall front edge to the floor.
+    isl = island_frame(c)
+    (x0, x1), (y0, y1), top = isl["x"], isl["y"], isl["top"]
+    outline = [(x1, y0, top), (x1, y1, top), (x0, y1, top), (x0, y0, top), (x1, y0, top)]
+    r1 = weight("w1", outline)
+    times = [PEN["FR"], PEN["BR"], PEN["BL"], PEN["FL"], PEN["front"]]
+    put("edge", "island/stone-edge", "w1", outline, r1, reveal=[reveal_value(t) for t in times])
+    put("edge", "island/waterfall-edge", "w1", [(x1, y0, lift(r1)), (x1, y0, top)], r1,
+        reveal=[reveal_value(PEN["foot"]), reveal_value(PEN["FR"])])
+
+    # Island build-up at the second weight: slab underside, waterfall faces, the fronts.
+    under, stone_in, inner = isl["under"], isl["stone_in"], isl["inner"]
+    r2 = weight("w2", outline)
+    put("furniture", "island/slab", "w2", [(stone_in, y0, under), (x0, y0, under), (x0, y1, under)], r2)
+    put("furniture", "island/waterfall-inner", "w2", [(stone_in, y0, lift(r2)), (stone_in, y0, under)], r2)
+    put("furniture", "island/waterfall-back", "w2", [(x1, y1, lift(r2)), (x1, y1, top)], r2)
+    foot = [(x1, y0, 0.0), (x1, y1, 0.0)]
+    put("furniture", "island/waterfall-foot", "w2", foot, weight("w2", foot, lying=True), lying=True)
+    fy, (fz0, fz1), fronts = isl["front_y"], isl["front_z"], isl["fronts"]
+    face = [(fronts[0][0], fy, fz0), (fronts[-1][1], fy, fz0), (fronts[-1][1], fy, fz1), (fronts[0][0], fy, fz1)]
+    put("furniture", "island/fronts", "w2", face, r2, closed=True)
+
+    # Joints between the fronts and one opening arc of the front next to the waterfall.
+    r3 = weight("w3", face)
+    for i, (a, b) in enumerate(zip(fronts, fronts[1:])):
+        gx = 0.5 * (a[1] + b[0])
+        put("openings", f"island/joint{i + 1}", "w3", [(gx, fy, fz0), (gx, fy, fz1)], r3)
+    left, hinge = fronts[OPEN_FRONT]
+    leaf = hinge - left
+    swing = arc((hinge, fy, fz0 + ARC_Z * (fz1 - fz0)), leaf, math.pi, 1.5 * math.pi, (1, 0, 0), (0, 1, 0))
+    put("openings", f"arc/front{OPEN_FRONT + 1}", "w3", swing, weight("w3", swing))
+
+    # Sofa and table envelopes at the second weight.
+    sofa = c["sofa"]
+    sx, sy, seat, back = sofa["x"], sofa["y"], sofa["seat_z"], sofa["back_z"]
+    inner_y = sy[1] - SOFA_BACK_DEPTH
+    rs = weight("w2", [(0.0, sy[1], 0.0)])
+    fl = lift(rs)
+    ends = [[(x, sy[0], fl), (x, sy[0], seat), (x, inner_y, seat), (x, inner_y, back), (x, sy[1], back),
+             (x, sy[1], fl)] for x in sx]
+    for i, end in enumerate(ends):
+        put("furniture", f"sofa/end{i}", "w2", end, rs)
+    for name, y, z in (("seat", sy[0], seat), ("back", inner_y, back), ("rear", sy[1], back)):
+        put("furniture", f"sofa/{name}", "w2", [(sx[0], y, z), (sx[1], y, z)], rs)
+    table = c["table"]
+    top_t = rounded_rect(table["center_xy"], table["size_xy"], table["corner_radius"], table["top_z"])
+    put("furniture", "table/top", "w2", top_t, weight("w2", top_t), closed=True)
+
+    # One main dimension over the stone edge, one secondary across the sofa front.
+    r = dimension(put, weight, "main", (x0, y0, DIM_Z), (x1, y0, DIM_Z), TEXT_H, "w1")
+    for x in (x0, x1):
+        put("dimensions", f"main/ext{x:+.2f}", "w3", [(x, y0, top + 0.03), (x, y0, DIM_Z + EXTEND)], r)
+    dimension(put, weight, "sofa", (sx[0], sy[0], SOFA_DIM_Z), (sx[1], sy[0], SOFA_DIM_Z), SOFA_TEXT_H, "w2")
 
     # Axes of the facade grid along the floor and up the far wall, a long dash on the corner.
     wall_y = room["y"][1]
+    axis_top = c["soffit_z"] - AXIS_GAP
     for x in spec["panes"]["edges"]:
         if room["x"][0] < x < room["x"][1]:
-            path = [(x, AXIS_START_Y, 0.0), (x, wall_y, 0.0), (x, wall_y, AXIS_TOP)]
-            put("axes", f"axis/{x:+.2f}", "axis", path, weight("axis", path, lying=True), lying=True,
+            path = [(x, AXIS_START_Y, 0.0), (x, wall_y, 0.0), (x, wall_y, axis_top)]
+            put("axes", f"axis/{x:+.2f}", "w3", path, weight("w3", path, lying=True), lying=True,
                 pattern=AXIS, anchor=wall_y - AXIS_START_Y)
 
-    # Furniture envelopes. Every edge of one piece shares its pen, footprints lie on the floor.
-    def box(name, x, y, top, verticals="contour"):
-        corners = [(x[0], y[0]), (x[1], y[0]), (x[1], y[1]), (x[0], y[1])]
-        outline = [(u, v, top) for u, v in corners]
-        put("furniture", f"{name}/top", "contour", outline, weight("contour", outline), closed=True)
-        put("furniture", f"{name}/plan", "detail", [(u, v, 0.0) for u, v in corners], floor_r,
-            closed=True, lying=True)
-        r = weight(verticals, outline)
-        for i, (u, v) in enumerate(corners):
-            put("furniture", f"{name}/edge{i}", verticals, [(u, v, floor), (u, v, top)], r)
-
-    box("island", ISLAND["x"], ISLAND["y"], ISLAND_TOP)
-    front = ISLAND["y"][0]
-    x0, x1 = DOOR_HINGES
-    mid = 0.5 * (x0 + x1)
-    doors = [(x0, front, DOOR_Z[0]), (x1, front, DOOR_Z[0]), (x1, front, DOOR_Z[1]), (x0, front, DOOR_Z[1])]
-    r = weight("detail", doors)
-    put("furniture", "island/doors", "detail", doors, r, closed=True)
-    put("furniture", "island/meeting", "detail", [(mid, front, DOOR_Z[0]), (mid, front, DOOR_Z[1])], r)
-
-    sx, sy = SOFA["x"], SOFA["y"]
-    inner = sy[1] - SOFA_BACK_DEPTH
-    ends = [[(x, sy[0], floor), (x, sy[0], SOFA_SEAT), (x, inner, SOFA_SEAT), (x, inner, SOFA_BACK),
-             (x, sy[1], SOFA_BACK), (x, sy[1], floor)] for x in sx]
-    pens = {tier: weight(tier, *ends) for tier in ("contour", "detail")}
-    for i, end in enumerate(ends):
-        put("furniture", f"sofa/end{i}", "contour", end, pens["contour"])
-    for name, y, z, tier in (("seat", sy[0], SOFA_SEAT, "contour"), ("crease", inner, SOFA_SEAT, "detail"),
-                             ("back", inner, SOFA_BACK, "contour"), ("rear", sy[1], SOFA_BACK, "contour")):
-        put("furniture", f"sofa/{name}", tier, [(sx[0], y, z), (sx[1], y, z)], pens[tier])
-    put("furniture", "sofa/plan", "detail",
-        [(sx[0], sy[0], 0.0), (sx[1], sy[0], 0.0), (sx[1], sy[1], 0.0), (sx[0], sy[1], 0.0)], floor_r,
-        closed=True, lying=True)
-
-    (tx, ty), (tw, td) = TABLE_CENTER, TABLE_SIZE
-    box("table", (tx - tw / 2, tx + tw / 2), (ty - td / 2, ty + td / 2), TABLE_TOP, verticals="detail")
-
-    # Opening arcs swept by the top corner of each leaf, open leaves dashed.
-    out = front - DOOR_LEAF
-    for hinge in DOOR_HINGES:
-        shut, open_ = (0.0, -0.5 * math.pi) if hinge < mid else (math.pi, 1.5 * math.pi)
-        path = arc((hinge, front, DOOR_Z[1]), DOOR_LEAF, shut, open_, (1, 0, 0), (0, 1, 0))
-        put("openings", f"arc/{hinge:+.2f}", "detail", path, weight("detail", path))
-        leaf = [(hinge, front, DOOR_Z[1]), (hinge, out, DOOR_Z[1]), (hinge, out, DOOR_Z[0]), (hinge, front, DOOR_Z[0])]
-        put("openings", f"leaf/{hinge:+.2f}", "axis", leaf, weight("axis", leaf), pattern=OPEN)
-
-    # Dimension chain in the plane of the island and sofa fronts.
-    stops = [(ISLAND["x"][0], ISLAND_TOP), (ISLAND["x"][1], ISLAND_TOP), (sx[0], SOFA_SEAT), (sx[1], SOFA_SEAT)]
-    r = chain(put, weight, "front", [(x, front, DIM_Z) for x, _ in stops], TEXT_H)
-    for x, z in stops:
-        put("dimensions", f"front/ext{x:+.2f}", "detail", [(x, front, z + 0.03), (x, front, DIM_Z + EXTEND)], r)
-    # Receding depth of the island on its free end at the same level.
-    end, back = ISLAND["x"][0], ISLAND["y"][1]
-    r = chain(put, weight, "depth", [(end, y, DIM_Z) for y in ISLAND["y"]], TEXT_H)
-    put("dimensions", "depth/ext", "detail", [(end, back, ISLAND_TOP + 0.03), (end, back, DIM_Z + EXTEND)], r)
-
-    # Module chain of the facade axes on the far wall.
-    axes = [x for x in spec["panes"]["edges"] if abs(x) <= 2.4 + 1e-9]
-    r = chain(put, weight, "module", [(x, wall_y, WALL_DIM_Z) for x in axes], WALL_TEXT_H, lying=True)
-    for x in axes:
-        put("dimensions", f"module/ext{x:+.2f}", "detail",
-            [(x, wall_y, WALL_DIM_Z - 0.06), (x, wall_y, WALL_DIM_Z + EXTEND)], r, lying=True)
-
-    # Concealed light line of the far-wall niche, dashed as a hidden line, clear of both faces.
-    y, z = LIGHT_LINE
-    r = weight("detail", [(0.0, y, z)], lying=True)
-    o = lift(r)
-    put("services", "light-line", "detail", [(room["x"][0] + 0.1, y - o, z - o), (room["x"][1] - 0.1, y - o, z - o)],
-        r, pattern=HIDDEN, anchor=-room["x"][0] - 0.1)
+    # Light of the niche: the cove itself hides behind the soffit edge, so the line sits on the
+    # far wall in the strip seen under the soffit, where the real light lands in finish.
+    z = c["soffit_z"] + NICHE_RISE
+    path = [(room["x"][0] + 0.1, wall_y, z), (room["x"][1] - 0.1, wall_y, z)]
+    put("services", "light-line", "w3", path, weight("w3", path, lying=True), lying=True,
+        pattern=HIDDEN, anchor=-room["x"][0] - 0.1)
     return groups
 
 
-def chain(put, weight, name, stops, height, lying=False):
-    """Dimension line through `stops` with 45° ticks and the value between neighbouring stops.
+def dimension(put, weight, name, a, b, height, tick_tier):
+    """Dimension line a-b with 45° ticks and its value in millimetres, computed from a and b.
 
-    Digits stand upright in a plane facing the camera axis. Returns the pen of the line."""
+    Ticks, line and digits get their own pens. Digits stand upright in a plane facing the
+    camera axis. Returns the pen of the line."""
     right, up = (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)
-    first, last = stops[0], stops[-1]
-    along = _unit(_sub(last, first))
-    line = [_sub(first, _mul(along, EXTEND)), _add(last, _mul(along, EXTEND))]
-    r = weight("detail", line, lying=lying)
-    put("dimensions", f"{name}/line", "detail", line, r, lying=lying)
+    along = _unit(_sub(b, a))
+    line = [_sub(a, _mul(along, EXTEND)), _add(b, _mul(along, EXTEND))]
+    r = weight("w3", line)
+    put("dimensions", f"{name}/line", "w3", line, r)
     slash = _unit(_add(along, up))
-    ticks = [[_sub(p, _mul(slash, TICK / 2)), _add(p, _mul(slash, TICK / 2))] for p in stops]
-    r_tick = weight("contour", *ticks, lying=lying)
+    ticks = [[_sub(p, _mul(slash, TICK / 2)), _add(p, _mul(slash, TICK / 2))] for p in (a, b)]
+    r_tick = weight(tick_tier, *ticks)
     for i, tick in enumerate(ticks):
-        put("dimensions", f"{name}/tick{i}", "contour", tick, r_tick, lying=lying)
-    for i, (a, b) in enumerate(zip(stops, stops[1:])):
-        value = "%d" % round(_dist(a, b) * 1000)
-        strokes = text(value, _add(_mul(_add(a, b), 0.5), _mul(up, 0.03)), right, up, height)
-        r_text = max(height / 28, weight("detail", *[p for p, _ in strokes], lying=lying))
-        r_text = min(r_text, R_LYING) if lying else r_text
-        for j, (points, closed) in enumerate(strokes):
-            put("labels", f"{name}/{i}:{value}/{j:02d}", "detail", points, r_text, closed=closed, lying=lying)
+        put("dimensions", f"{name}/tick{i}", tick_tier, tick, r_tick)
+    value = "%d" % round(_dist(a, b) * 1000)
+    strokes = text(value, _add(_mul(_add(a, b), 0.5), _mul(up, 0.025)), right, up, height)
+    r_text = max(height / 28, weight("w2", *[p for p, _ in strokes]))
+    for j, (points, closed) in enumerate(strokes):
+        put("labels", f"{name}/0:{value}/{j:02d}", "w2", points, r_text, closed=closed)
     return r
 
 
@@ -415,45 +564,46 @@ def plane_normal(points, hint=None):
     return normal
 
 
-def _clean(points, closed):
+def _clean(tagged, closed):
     out = []
-    for p in points:
-        if not out or _dist(p, out[-1]) > 1e-9:
-            out.append(p)
-    if closed and len(out) > 2 and _dist(out[0], out[-1]) < 1e-9:
+    for p, v in tagged:
+        if not out or _dist(p, out[-1][0]) > 1e-9:
+            out.append((p, v))
+    if closed and len(out) > 2 and _dist(out[0][0], out[-1][0]) < 1e-9:
         out.pop()
     return out
 
 
-def _split(points):
+def _split(tagged):
     """Break an open polyline where a mitre would spike."""
-    parts, current = [], [points[0]]
+    points = [p for p, _ in tagged]
+    parts, current = [], [tagged[0]]
     for i in range(1, len(points) - 1):
-        current.append(points[i])
+        current.append(tagged[i])
         t_in = _unit(_sub(points[i], points[i - 1]))
         t_out = _unit(_sub(points[i + 1], points[i]))
         if _dot(t_in, t_out) < MITRE_LIMIT:
             parts.append(current)
-            current = [points[i]]
-    current.append(points[-1])
+            current = [tagged[i]]
+    current.append(tagged[-1])
     return parts + [current]
 
 
-def tube(points, radius, closed=False, sides=SIDES):
-    """Mitred prism around a planar polyline: (verts, faces), caps on open ends."""
-    points = _clean(points, closed)
-    if closed:
-        pieces = [points]
-    else:
-        pieces = _split(points)
-    verts, faces = [], []
+def tube(points, radius, closed=False, sides=SIDES, values=None):
+    """Mitred prism around a planar polyline: (verts, faces), caps on open ends.
+
+    With per-point `values`, returns (verts, faces, per-vertex values taken from each ring)."""
+    tagged = _clean(list(zip(points, values if values is not None else [0.0] * len(points))), closed)
+    pieces = [tagged] if closed else _split(tagged)
+    verts, faces, out = [], [], []
     for piece in pieces:
         n = len(piece)
         if n < 2:
             continue
-        normal = plane_normal(piece + piece[:1] if closed else piece)
+        pts = [p for p, _ in piece]
+        normal = plane_normal(pts + pts[:1] if closed else pts)
         count = n if closed else n - 1
-        tangents = [_unit(_sub(piece[(i + 1) % n], piece[i])) for i in range(count)]
+        tangents = [_unit(_sub(pts[(i + 1) % n], pts[i])) for i in range(count)]
         base = len(verts)
         for i in range(n):
             if closed:
@@ -468,7 +618,8 @@ def tube(points, radius, closed=False, sides=SIDES):
                 phi = (k + 0.5) * 2 * math.pi / sides
                 o = _add(_mul(normal, radius * math.cos(phi)), _mul(e2, radius * math.sin(phi)))
                 o = _sub(o, _mul(t_in, _dot(o, mitre) / cos_half))
-                verts.append(_add(piece[i], o))
+                verts.append(_add(pts[i], o))
+                out.append(piece[i][1])
         for i in range(count):
             a, b = base + i * sides, base + ((i + 1) % n) * sides
             for k in range(sides):
@@ -478,17 +629,20 @@ def tube(points, radius, closed=False, sides=SIDES):
             faces.append(tuple(base + k for k in reversed(range(sides))))
             last = base + (n - 1) * sides
             faces.append(tuple(last + k for k in range(sides)))
-    return verts, faces
+    return (verts, faces, out) if values is not None else (verts, faces)
 
 
 def mesh_arrays(lines):
-    """Concatenate tubes, with the tier and a stable line id per face."""
-    verts, faces, tiers, ids = [], [], [], []
+    """Concatenate tubes: verts, faces, tier and stable line id per face, reveal per vertex or None."""
+    verts, faces, tiers, ids, reveal = [], [], [], [], []
+    revealing = any("reveal" in line for line in lines)
     for line in lines:
-        v, f = tube(line["points"], line["radius"], line["closed"])
+        values = line.get("reveal", [0.0] * len(line["points"]))
+        v, f, r = tube(line["points"], line["radius"], line["closed"], values=values)
         base = len(verts)
         verts.extend(v)
+        reveal.extend(r)
         faces.extend(tuple(base + i for i in face) for face in f)
         tiers.extend([TIER_ID[line["tier"]]] * len(f))
         ids.extend([zlib.crc32(line["base"].encode()) & 0x7FFFFFFF] * len(f))
-    return verts, faces, tiers, ids
+    return verts, faces, tiers, ids, (reveal if revealing else None)
