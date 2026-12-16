@@ -117,19 +117,21 @@ class Meter(unittest.TestCase):
         self.assertEqual(meter.true_peak([x]), meter.true_peak([x], exhaustive=True))
 
     def test_click_scan_flags_gross_discontinuities(self):
-        _, _, _, (left, _) = sound.read_wav(produced()[0])
-        clean, _ = meter.click_scan(padded(left))
-        self.assertLess(clean, 8.0)
-        for t in (2.0, 3.0, 4.5):
-            i = round(t * RATE) + 123
-            spike = list(left)
-            spike[i] += 0.1                     # -20 dBFS click
-            self.assertGreater(meter.click_scan(padded(spike))[0], 8.0, t)
-        for t in (3.0, 4.5):
-            i = round(t * RATE) + 123
-            dropout = list(left)
-            dropout[i] = 0.0
-            self.assertGreater(meter.click_scan(padded(dropout))[0], 8.0, t)
+        final, _ = rendered()
+        for name in ("string", "car", "glass", "room"):
+            left = final[name][0]
+            self.assertLess(meter.click_scan(padded(left))[0], 8.0, name)
+            for t in (1.0, 2.5, 3.9, 4.4):
+                i = round(t * RATE) + 123
+                if not any(left[i - 480:i + 480]):
+                    continue
+                rms = math.sqrt(energy(left[i - 4800:i + 4800]) / 9600)
+                spike, dropout = list(left), list(left)
+                spike[i] += 6.0 * rms                    # a click 6 dB over three times the local RMS
+                dropout[i] = 0.0
+                self.assertGreater(meter.click_scan(padded(spike))[0], 12.0, (name, t))
+                if name == "glass":
+                    self.assertGreater(meter.click_scan(padded(dropout))[0], 8.0, (name, t))
         tone = [0.0] * 4800 + [0.2 * math.sin(2 * math.pi * 147 * n / RATE + 1.0) for n in range(9600)]
         self.assertGreater(meter.click_scan(tone)[0], 8.0)   # a tone that starts without a fade
 
@@ -150,6 +152,7 @@ class File(unittest.TestCase):
 
     def test_repeated_runs_are_identical(self):
         self.assertEqual(self.default.read_bytes(), self.second.read_bytes())
+        self.assertEqual(sound.pcm_digest(self.default), sound.pcm_digest(self.second))
 
     def test_in_process_render_matches_the_file(self):
         final, _ = rendered()
@@ -202,6 +205,11 @@ class File(unittest.TestCase):
         for c in self.ch:
             ratio, where = meter.click_scan(padded(c))
             self.assertLess(ratio, 8.0, f"{ratio:.1f} at {where / RATE:.3f} s")
+        final, _ = rendered()
+        for name, pair in final.items():          # the string's strike and the car's dip included
+            for c in pair:
+                ratio, where = meter.click_scan(padded(c))
+                self.assertLess(ratio, 8.0, f"{name}: {ratio:.1f} at {where / RATE:.3f} s")
 
     def test_no_dc_offset(self):
         for c in self.ch:
@@ -228,75 +236,210 @@ class File(unittest.TestCase):
         self.assertLessEqual(peak, -1.0)
 
 
+class Street(unittest.TestCase):
+    """One trajectory for picture and sound, measured from the moving camera."""
+
+    def test_trajectory_is_the_shared_one(self):
+        street, _ = sound.street()
+        v = street["direction"] * street["speed_kmh"] / 3.6
+        self.assertEqual((street["car_x_frame1"], street["speed_kmh"], street["lane_y"], street["road_z"]),
+                         (-15.5, 20.0, -24.25, -0.45))
+        for f in (1, 81.25, 190.51, 199, 207.75, 288):
+            x, y, z = sound.car_at(f)
+            self.assertAlmostEqual(x, -15.5 + v * (f - 1) / SPEC["fps"], places=12)
+            self.assertEqual((y, z), (-24.25, -0.45))
+            if hasattr(sound.contract, "car_origin") and "continuity" in SPEC:
+                self.assertEqual(sound.car_at(f), sound.contract.car_origin(f))
+
+    def test_three_car_moments_are_distinct(self):
+        car = sound.car_markers()
+        self.assertTrue(190.5 < car["x_match"] < 190.52, car["x_match"])
+        self.assertEqual(car["nearest_sampled"], 199)
+        self.assertTrue(car["x_match"] < car["nearest"] < car["arrival"])
+        self.assertAlmostEqual(car["delay"], car["r_min"] / sound.SOUND_SPEED, places=12)
+        self.assertTrue(0.065 < car["delay"] < 0.072, car["delay"])
+        self.assertAlmostEqual(car["arrival"] - car["nearest"], car["delay"] * SPEC["fps"], places=9)
+
+    def test_car_frame_only_shifts_the_clock(self):
+        self.assertEqual(sound.car_offset(None), 0.0)
+        for frame in (60.0, 120.0, 250.0):
+            offset = sound.car_offset(frame)
+            self.assertAlmostEqual(sound.car_markers(offset)["x_match"], frame, places=6)
+            a, b = sound.car_at(100, offset), sound.car_at(101, offset)
+            self.assertAlmostEqual((b[0] - a[0]) * SPEC["fps"] * 3.6, 20.0, places=9)
+            self.assertEqual(a[1:], (-24.25, -0.45))
+
+    def test_path_is_relative_to_the_moving_camera(self):
+        tl = sound.Timeline()
+        path = sound.car_path(tl)
+        for j in (0, 1000, 3158, 3300, 4799):
+            cx, cy, cz, _ = sound.contract.pose(tl.frames[j])
+            x, y, z = sound.car_at(tl.frames[j])
+            r = math.dist((cx, cy, cz), (x, y, z))
+            self.assertAlmostEqual(path["r"][j], r, places=9)
+            self.assertAlmostEqual(path["delay"][j], r / sound.SOUND_SPEED * RATE, places=6)
+            self.assertAlmostEqual(path["air_db"][j], sound.AIR_DB_PER_M * r, places=9)
+            self.assertAlmostEqual(math.sin(path["azimuth"][j]), (x - cx) / math.hypot(x - cx, y - cy), places=9)
+        self.assertLess(path["azimuth"][0], 0.0)      # starts on the left
+        self.assertGreater(path["azimuth"][-1], 0.0)  # leaves on the right
+
+    def test_air_filter_loses_exactly_the_computed_decibels(self):
+        for loss in (1.0, 2.03, 2.27):
+            a = sound.air_coeff(loss)
+            w = 2 * math.pi * 8000 / RATE
+            gain = (1 - a) / abs(1 - a * complex(math.cos(w), -math.sin(w)))
+            self.assertAlmostEqual(-20 * math.log10(gain), loss, places=9)
+
+
+def doppler_ratio(x, t, f_source, span=0.5):
+    """Measured frequency ratio of one engine harmonic around time t (Goertzel scan)."""
+    a = round((t - span / 2) * RATE)
+    seg = x[a:a + round(span * RATE)]
+    n = len(seg)
+    win = [0.5 - 0.5 * math.cos(2 * math.pi * i / (n - 1)) for i in range(n)]
+    grid = [f_source * (1 + 0.0005 * k) for k in range(-16, 17)]
+    power = []
+    for f in grid:
+        k = 2 * math.pi * f / RATE
+        re = sum(v * w * math.cos(k * i) for i, (v, w) in enumerate(zip(seg, win)))
+        im = sum(v * w * math.sin(k * i) for i, (v, w) in enumerate(zip(seg, win)))
+        power.append(math.log(re * re + im * im))
+    i = max(range(1, len(grid) - 1), key=power.__getitem__)
+    d = 0.5 * (power[i - 1] - power[i + 1]) / (power[i - 1] - 2 * power[i] + power[i + 1])
+    return (grid[i] + d * (grid[i + 1] - grid[i])) / f_source
+
+
 class Mix(unittest.TestCase):
-    """hyperframes-sound §4 and §5, the transition and the sync with the contract."""
+    """The review: one accent, layers on the spans, a collected distant car, no jerks."""
 
     @classmethod
     def setUpClass(cls):
         cls.final, cls.info = rendered()
         cls.hits = sound.hit_levels(cls.final, cls.info["blocks"])
+        cls.mix = sound.combine((1.0, p) for p in cls.final.values())
+        cls.attack = cls.info["cues"]["string"]
 
-    def test_each_hit_sits_3_to_6_db_over_the_bed(self):
-        for name, hit in self.hits.items():
-            self.assertGreaterEqual(hit["max"], 3.0, name)
-            self.assertLessEqual(hit["max"], 6.0, name)
-            self.assertAlmostEqual(hit["max"], sound.HIT_DB[name], delta=0.05)
-
-    def test_hits_land_on_their_cues(self):
-        for name in self.hits:
-            weighted = [meter.k_weight(c) for c in self.final[name]]
-            body = sound.body_blocks(weighted)
-            self.assertIn(self.info["blocks"][name], body, name)
-        z = meter.block_powers([meter.k_weight(c) for c in self.final["string"]])
-        loudest = 0.1 * max(range(len(z)), key=z.__getitem__) + 0.2
-        self.assertTrue(0.0 <= loudest - self.info["cues"]["string"] <= 0.4, loudest)
-
-    def test_cues_come_from_the_contract(self):
-        frame = self.info["frames_cue"]["string"]
+    def test_string_attack_lands_on_the_last_post(self):
+        frame = self.info["markers"]["string attack"]
         self.assertAlmostEqual(sound.contract.screen_x(frame, sound.STRING["edge"]), 0.5, places=9)
-        self.assertAlmostEqual(self.info["cues"]["car"], sound.frame_time(sound.CAR["frame"]), delta=0.02)
+        self.assertTrue(207.7 < frame < 207.8, frame)
+        onset = round(self.attack * RATE)
+        for c in self.final["string"]:
+            self.assertTrue(all(v == 0.0 for v in c[:onset]))
+            self.assertNotEqual(c[onset + 24], 0.0)
 
-    def test_bed_is_not_mostly_under_150_hz(self):
-        bed = sound.combine((1.0, self.final[s]) for s in ("wind", "room"))
+    def test_string_is_the_one_accent(self):
+        hit = self.hits["string"]
+        self.assertTrue(3.0 <= hit["max"] <= 6.0, hit["max"])
+        self.assertAlmostEqual(hit["max"], sound.HIT_DB["string"], delta=0.05)
+        m = meter.momentary([meter.k_weight(c) for c in self.mix])
+        top = max(range(len(m)), key=m.__getitem__)
+        self.assertTrue(self.attack - 0.2 <= 0.1 * top + 0.2 <= self.attack + 0.6, 0.1 * top + 0.2)
+        self.assertLess(sum(v >= m[top] - 1.5 for v in m), len(m) // 4)    # no constant maximum
+        before, after = sound.around(self.mix, self.attack)
+        self.assertGreater(after - before, 2.0)
+
+    def test_string_is_centred_natural_and_warm(self):
+        onset = round(self.attack * RATE)
+        left, right = (c[onset:onset + round(0.3 * RATE)] for c in self.final["string"])
+        self.assertLess(abs(10 * math.log10(energy(left) / energy(right))), 0.5)
+        env = [math.sqrt(energy(left[i:i + 48]) / 48) for i in range(0, round(0.2 * RATE), 48)]
+        top = max(env)
+        rise = next(i for i, v in enumerate(env) if v >= 0.9 * top) - next(i for i, v in enumerate(env) if v >= 0.1 * top)
+        self.assertLess(rise, 30)                                  # milliseconds: a strike, not a swell
+        early = butterworth_lowpass(left[480:5280], 400.0)
+        late = butterworth_lowpass(left[-round(0.1 * RATE):], 400.0)
+        late_all = left[-round(0.1 * RATE):]
+        self.assertGreater(energy(late) / energy(late_all), energy(early) / energy(left[480:5280]))
+
+    def test_tyre_band_steps_aside_for_the_string(self):
+        a, b = round(self.attack * RATE), round((self.attack + 0.6) * RATE)
+
+        def band(pair):
+            out = 0.0
+            for c in pair:
+                seg = c[a:b]
+                low, high = sound.svf(seg, 120.0, 0.7071, "lp"), sound.svf(seg, 1500.0, 0.7071, "hp")
+                out += energy([x - y - z for x, y, z in zip(seg, low, high)])
+            return out
+
+        self.assertGreater(10 * math.log10(band(self.final["string"]) / band(self.final["car"])), 12.0)
+        times, env = self.info["duck"]
+        self.assertEqual(env[round(self.attack * 1000)], 1.0)
+        self.assertEqual(env[round((self.attack - 0.3) * 1000)], 0.0)
+        self.assertEqual(env[round((self.attack + 1.0) * 1000)], 0.0)
+
+    def test_doppler_follows_the_moving_camera(self):
+        car = [a + b for a, b in zip(*self.final["car"])]
+        path = self.info["path"]
+        harmonic = sound.CAR_SOURCE["rpm"] / 60.0 * 2.0 * 4
+        for t, sign in ((0.6, 1), (4.2, -1)):
+            expected = 1 - (path["r"][round((t + 0.25) * 1000)] - path["r"][round((t - 0.25) * 1000)]) / 0.5 / sound.SOUND_SPEED
+            measured = doppler_ratio(car, t, harmonic)
+            self.assertEqual(math.copysign(1, measured - 1), sign)
+            self.assertLess(abs(1200 * math.log2(measured / expected)), 3.0)
+
+    def test_layers_follow_the_spans(self):
+        for name, (times, weights) in self.info["layers"].items():
+            for j in (0, 1337, 2392, 3158, 3446, 4800):
+                shares = sound.contract.spans(1 + times[j] * SPEC["fps"])
+                want = sum((b - a) * sound.LAYERS[name][s] for s, (a, b) in shares.items())
+                self.assertAlmostEqual(weights[j], want, places=12)
+        head, tail = slice(round(0.05 * RATE), round(0.3 * RATE)), slice(round(4.47 * RATE), round(4.5 * RATE))
+        level = {k: (sum(energy(c[head]) for c in v), sum(energy(c[tail]) for c in v)) for k, v in self.final.items()}
+        self.assertGreater(level["wind"][0], 100 * level["glass"][0])
+        self.assertGreater(level["wind"][0], 100 * level["room"][0])
+        self.assertGreater(level["glass"][1], level["wind"][1])
+        self.assertGreater(level["room"][1], level["wind"][1])
+
+    def test_highs_fade_without_a_jerk(self):
+        def top_band(pair, i):
+            out = 0.0
+            for c in pair:
+                seg = c[i:i + 4800]
+                out += energy([x - y for x, y in zip(seg, butterworth_lowpass(seg, 4000.0))])
+            return 10 * math.log10(out + 1e-30)
+
+        levels = [top_band(self.mix, i) for i in range(round(0.2 * RATE), round(4.45 * RATE), 4800)]
+        steps = [b - a for a, b in zip(levels, levels[1:])]
+        self.assertGreater(min(steps), -2.0)
+        self.assertGreater(levels[-1] - levels[0], -10.0)          # the top dims, it is not cut off
+
+    def test_wind_is_wide_thin_and_the_bed_is_not_in_the_basement(self):
+        left, right = self.final["wind"]
+        self.assertLess(sum(map(operator.mul, left, right)) / math.sqrt(energy(left) * energy(right)), 0.2)
+        low = sum(energy(butterworth_lowpass(c, 300.0)) for c in self.final["wind"])
+        self.assertLess(low / sum(energy(c) for c in self.final["wind"]), 0.05)
+        bed = sound.combine((1.0, self.final[s]) for s in ("wind", "glass", "room"))
         share = sum(energy(butterworth_lowpass(c, 150.0)) for c in bed) / sum(energy(c) for c in bed)
         self.assertLess(share, 0.25)
 
+    def test_car_stays_under_the_street_bed(self):
+        street = meter.block_powers([meter.k_weight(c) for c in sound.combine((1.0, self.final[s]) for s in ("wind", "glass", "room"))])
+        car = meter.block_powers([meter.k_weight(c) for c in self.final["car"]])
+        worst = max(meter.lufs(c) - meter.lufs(s) for c, s in zip(car[1:-2], street[1:-2]))
+        self.assertLessEqual(worst, sound.CAR_UNDER_STREET_DB + 0.05)
+
     def test_gusts_rotate_takes_and_leave_the_cues_clear(self):
-        takes = [g["take"] for g in self.info["gusts"]]
-        self.assertGreaterEqual(len(takes), 2)
-        self.assertEqual(len(set(takes)), len(takes))
-        sweeps = [math.copysign(1.0, g["pan"][1] - g["pan"][0]) for g in self.info["gusts"]]
+        gusts = self.info["gusts"]
+        self.assertGreaterEqual(len(gusts), 2)
+        self.assertEqual(len({g["take"] for g in gusts}), len(gusts))
+        sweeps = [math.copysign(1.0, g["pan"][1] - g["pan"][0]) for g in gusts]
         self.assertTrue(all(a != b for a, b in zip(sweeps, sweeps[1:])), sweeps)
-        for g in self.info["gusts"]:
-            for name, t in self.info["cues"].items():
-                before, after = sound.CLEAR[name]
-                self.assertFalse(t - before < g["centre"] < t + after, (g["take"], name))
-        for frame in (40, 150, 250):
-            cues = {"car": sound.frame_time(frame), "string": self.info["cues"]["string"]}
-            plan = sound.plan_gusts(random.Random(frame), 4.8, cues)
-            self.assertEqual(len({g["take"] for g in plan}), len(plan))
+        marks = self.info["markers"]
+        for g in gusts:
+            for name in ("post shell|drawing", "post drawing|finish"):
+                self.assertGreater(abs(g["centre"] - sound.frame_time(marks[name])), sound.CLEAR["post"])
+            self.assertFalse(self.attack - sound.CLEAR["string"][0] < g["centre"] < self.attack + sound.CLEAR["string"][1])
+            self.assertGreater(abs(g["centre"] - self.info["cues"]["car"]), sound.CLEAR["car"])
+        for a, b in zip(gusts, gusts[1:]):
+            self.assertGreater(b["centre"] - a["centre"], 1.2)
 
-    def test_street_closes_and_room_opens_with_the_stages(self):
-        times, cozy = self.info["cozy"]
-        self.assertEqual(cozy[0], 0.0)
-        self.assertAlmostEqual(cozy[-1], 1.0, places=9)
-        self.assertTrue(all(b >= a - 1e-12 for a, b in zip(cozy, cozy[1:])))
-        head, tail = slice(round(0.2 * RATE), round(1.0 * RATE)), slice(round(4.0 * RATE), round(4.6 * RATE))
-
-        def high_share(pair, part):
-            seg = [c[part] for c in pair]
-            low = sum(energy(butterworth_lowpass(c, 2000.0)) for c in seg)
-            return 1.0 - low / sum(energy(c) for c in seg)
-
-        mix = sound.combine((1.0, p) for p in self.final.values())
-        self.assertLess(high_share(mix, tail), 0.5 * high_share(mix, head))
-        room, wind = self.final["room"], self.final["wind"]
-        self.assertLess(sum(energy(c[head]) for c in room), 1e-3 * sum(energy(c[head]) for c in wind))
-        self.assertGreater(sum(energy(c[tail]) for c in room), sum(energy(c[tail]) for c in wind))
-
-    def test_mono_compatible(self):
-        left, right = sound.combine((1.0, p) for p in self.final.values())
-        self.assertGreater(sum(map(operator.mul, left, right)) / math.sqrt(energy(left) * energy(right)), 0.2)
+    def test_balance_and_mono(self):
+        balance, corr, fold = sound.stereo(self.mix)
+        self.assertLess(abs(balance), 1.0)
+        self.assertGreater(corr, 0.2)
+        self.assertGreater(fold, -3.0)
 
 
 class Source(unittest.TestCase):
