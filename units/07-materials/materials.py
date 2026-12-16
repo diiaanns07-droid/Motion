@@ -7,7 +7,10 @@ spec["materials"]. A repeated call returns the materials created before.
 * Texture space is the world position in meters (Geometry > Position). A
   pattern depends on the surface position and face orientation only, so it is
   identical in every stage, for any object scale and however a surface is
-  split into objects.
+  split into objects. Boards and veneer panels of unit 05 also carry stable
+  per-part attributes (05_element, 05_rand, metre UVMap); when present they
+  give every part its own region of the pattern instead of a painted layout.
+* Glass is a thin, optically two-sided pane: one response per surface.
 * Colours are written as sRGB 0..1 and converted to scene-linear values.
 * Nothing outside the module's own materials is touched: no scene, world,
   lights, colour management, collections, images or bpy.ops.
@@ -18,10 +21,13 @@ from collections import namedtuple
 
 UNIT = "07"
 PREFIX = "07_"
-VERSION = 1
+VERSION = 2                             # round 2: glass, 05 attributes, stone, textile, relief
 SPACE = "world position, meters"
 TAG_UNIT, TAG_KEY, TAG_VERSION = "motion_unit", "motion_key", "motion_version"
 BSDF_NAME, OUTPUT_NAME = "07_bsdf", "07_output"
+# Attributes written by unit 05 on its boards and panels (FACE domain): part id
+# from 1, a stable random value and a metre UV map with a random offset per part.
+PART_ID, PART_RAND, PART_UV = "05_element", "05_rand", "UVMap"
 
 
 def _srgb(r, g, b):
@@ -37,21 +43,22 @@ SIZES_M = {
     "concrete": {"mottle": 0.85, "cloud": 0.14, "blotch": 0.45, "sand": 0.004,
                  "pore_cell": 0.03, "pore_r_min": 0.0006, "pore_r_max": 0.006,
                  "relief": 0.0015},
-    "oak": {"ring_spacing": 0.006, "wobble_across": 0.09, "wobble_along": 1.6,
+    "oak": {"ring_spacing": 0.006, "leaf_shift": 0.0071, "wobble_across": 0.09, "wobble_along": 1.6,
             "growth_across": 0.3, "growth_along": 3.0, "contrast_across": 0.012, "contrast_along": 0.5,
             "streak_across": 0.025, "streak_along": 0.9,
-            "pore_across": 0.0007, "pore_along": 0.010, "relief": 0.00025},
+            "pore_across": 0.0007, "pore_along": 0.010, "relief": 0.0004},
     "parquet": {"board_width": 0.20, "board_length": 2.0, "joint": 0.0002, "bevel": 0.0015,
                 "ring_spacing": 0.005, "wobble_across": 0.08, "wobble_along": 1.4,
                 "growth_across": 0.25, "growth_along": 2.5, "contrast_across": 0.01, "contrast_along": 0.4,
                 "streak_across": 0.03, "streak_along": 0.8,
                 "pore_across": 0.0007, "pore_along": 0.010, "relief": 0.0008},
-    "stone": {"cloud": 0.6, "fleck": 0.08, "vein_spacing": 1.1, "vein_turbulence": 0.9,
-              "vein_thickness": 0.4, "vein_mask": 2.0, "hair_spacing": 0.45, "hair_turbulence": 0.4,
-              "hair_thickness": 0.4, "hair_mask": 1.3, "relief": 0.0002},
+    "stone": {"cloud": 0.6, "fleck": 0.08, "thickness": 0.4, "vein_spacing": 1.1, "vein_turbulence": 0.9,
+              "vein_mask": 2.0, "layer_spacing": 1.7, "layer_turbulence": 1.2, "layer_mask": 2.4,
+              "sharp_spacing": 0.9, "sharp_turbulence": 0.5, "sharp_mask": 1.6,
+              "isle_spacing": 2.6, "isle_turbulence": 0.7, "isle_mask": 2.0, "relief": 0.0002},
     "aluminum": {"smudge": 0.18, "blast": 0.0015},
     "textile": {"thread": 0.0012, "heather": 0.005, "slub_along": 0.03,
-                "slub_across": 0.002, "wear": 0.3, "relief": 0.0003},
+                "slub_across": 0.002, "nub": 0.012, "wear": 0.3, "relief": 0.0005},
     "glass": {},
 }
 
@@ -67,6 +74,7 @@ ROUGHNESS = {
     "glass": (0.0, 0.02),
 }
 FALLBACK_ROUGHNESS = (0.5, 0.5)
+ISLAND = {"x": [-3.5, -0.9], "y": [3.0, 4.3], "top_z": 0.92}     # used when spec has no continuity
 
 PALETTE = {
     "concrete_cool": _srgb(0.545, 0.553, 0.557),
@@ -80,10 +88,12 @@ PALETTE = {
     "stone_base": _srgb(0.69, 0.67, 0.635),
     "stone_light": _srgb(0.74, 0.725, 0.69),
     "stone_vein": _srgb(0.86, 0.85, 0.82),
-    "stone_hair": _srgb(0.42, 0.41, 0.40),
+    "stone_layer": _srgb(0.79, 0.775, 0.745),
+    "stone_sharp": _srgb(0.36, 0.35, 0.34),
     "aluminum": _srgb(0.915, 0.92, 0.925),          # metallic F0, anodised
     "yarn_a": _srgb(0.56, 0.52, 0.47),
     "yarn_b": _srgb(0.50, 0.465, 0.42),
+    "sheen_tint": (1.0, 0.96, 0.9, 1.0),            # warm rim on cushion edges
     "glass_tint": (0.965, 0.978, 0.972, 1.0),       # linear transmittance of one pane
 }
 GLASS_IOR = 1.52
@@ -180,10 +190,10 @@ def _is_socket(value):
 class _Tree:
     """Builds one node tree. Every helper returns an output socket."""
 
-    def __init__(self, tree, seed, key):
+    def __init__(self, tree, seed, key, anchor=None):
         self.tree, self.nodes, self.links = tree, tree.nodes, tree.links
-        self.seed, self.key, self.count = seed, key, 0
-        self._geometry = None
+        self.seed, self.key, self.count, self.anchor = seed, key, 0, anchor
+        self._geometry, self._attributes = None, {}
 
     def node(self, kind, label="", **props):
         node = self.nodes.new(kind)
@@ -232,6 +242,21 @@ class _Tree:
     def true_normal(self):
         return _out(self.geometry(), "True Normal")
 
+    def attribute(self, name, output="Fac"):
+        """Mesh attribute by name (Cycles reads a missing one as 0). One node per name."""
+        if name not in self._attributes:
+            self._attributes[name] = self.node("ShaderNodeAttribute", "attribute " + name,
+                                               attribute_type="GEOMETRY", attribute_name=name)
+        return _out(self._attributes[name], output)
+
+    def parts(self):
+        """Unit 05 parts: id from 1 (0 without the attribute), random 0..1, presence flag."""
+        element, rand = self.attribute(PART_ID), self.attribute(PART_RAND)
+        return element, rand, self.math("GREATER_THAN", element, 0.5, label="05 parts present")
+
+    def square(self, value):
+        return self.math("MULTIPLY", value, value)
+
     # -- vectors
     def separate(self, vector):
         node = self.node("ShaderNodeSeparateXYZ")
@@ -244,13 +269,13 @@ class _Tree:
             self.feed(_in(node, key), value)
         return _out(node, "Vector")
 
-    def mapping(self, vector, size, label=""):
+    def mapping(self, vector, size, label="", offset=None):
         """World meters -> texture units of one feature `size` (scalar or per axis)."""
         sizes = (size,) * 3 if isinstance(size, (int, float)) else tuple(size)
         label = label or "feature %s mm" % "x".join("%g" % round(s * 1000, 2) for s in sizes)
         node = self.node("ShaderNodeMapping", label, vector_type="POINT")
         self.feed(_in(node, "Vector"), vector)
-        _assign(_in(node, "Location"), self.offset())
+        _assign(_in(node, "Location"), offset if offset is not None else self.offset())
         _assign(_in(node, "Scale"), tuple(1.0 / s for s in sizes))
         return _out(node, "Vector")
 
@@ -260,6 +285,12 @@ class _Tree:
             if value is not None:
                 self.feed(node.inputs[index], value)
         return _out(node, "Vector")
+
+    def distance(self, a, b):
+        node = self.node("ShaderNodeVectorMath", operation="DISTANCE")
+        self.feed(node.inputs[0], a)
+        self.feed(node.inputs[1], b)
+        return _out(node, "Value")
 
     def dot(self, a, b):
         node = self.node("ShaderNodeVectorMath", operation="DOT_PRODUCT")
@@ -382,6 +413,9 @@ class _Tree:
         if sheen:
             self.set_first(node, ("Sheen Weight", "Sheen"), sheen[0])
             self.set_first(node, ("Sheen Roughness",), sheen[1], required=False)
+            tint = _find(node.inputs, "Sheen Tint") if len(sheen) > 2 else None
+            if tint is not None and tint.type == "RGBA":        # a float factor before 4.0
+                _assign(tint, sheen[2])
         return _out(node, "BSDF")
 
     def output(self, shader):
@@ -420,12 +454,14 @@ def _concrete(t):
     gate = t.math("LESS_THAN", rnd.X, density)
     shape = t.map_range(distance, t.math("MULTIPLY", radius, 0.55), radius, 1.0, 0.0, "SMOOTHSTEP")
     pore = t.math("MULTIPLY", shape, gate, label="bug hole mask")
+    depth = t.map_range(radius, s["pore_r_min"] / cell, s["pore_r_max"] / cell, 0.3, 1.0, label="hole depth")
     shade = t.math("MULTIPLY", shade, t.math("MULTIPLY_ADD", pore, -0.7, 1.0))
     color = t.scale_color(base, shade, "concrete colour")
     sig = t.math("MULTIPLY_ADD", sand, 0.5, t.math("MULTIPLY_ADD", cloud, 0.4, t.math("MULTIPLY", pore, 0.5)))
     rough = t.map_range(sig, 0.15, 1.05, *ROUGHNESS["concrete"], label="roughness")
-    height = t.math("MULTIPLY_ADD", sand, 0.25,
-                    t.math("MULTIPLY_ADD", cloud, 0.15, t.math("MULTIPLY_ADD", pore, -1.0, 1.0)))
+    # Sand (4 mm) is below one pixel at the back wall (4.4 mm at 1920 px): a trace only.
+    height = t.math("MULTIPLY_ADD", sand, 0.04, t.math("MULTIPLY_ADD", cloud, 0.15, t.math(
+        "MULTIPLY_ADD", t.math("MULTIPLY", pore, depth), -1.0, 1.0)))
     return t.principled(color, rough, t.bump(height, s["relief"]))
 
 
@@ -460,25 +496,53 @@ def _grain(t, q, palette, s):
                   t.math("MULTIPLY_ADD", late, -0.75, 1.0), label="pore mask")
     shade = t.math("MULTIPLY", t.map_range(streak, 0.3, 0.7, 0.86, 1.10),
                    t.math("MULTIPLY_ADD", pore, -0.4, 1.0))
-    return t.scale_color(color, shade, "wood colour"), late, pore
+    return t.scale_color(color, shade, "wood colour"), late, pore, streak
 
 
 def _oak(t):
-    """Oak veneer. Fibres run vertically on walls and along X on flat faces."""
+    """Oak veneer. Fibres run vertically on walls and along X on flat faces.
+
+    On unit 05 panels (05_element present) every leaf gets a sequence shift of
+    the cut and every second leaf is mirrored, so the figure breaks at each
+    joint and alternates calmly like book-matched veneer. Without the attribute
+    the field stays continuous (round 1 behaviour).
+    """
     s, p = SIZES_M["oak"], t.position()
     axes = t.separate(p)
     flat = t.math("GREATER_THAN", t.math("ABSOLUTE", t.separate(t.true_normal()).Z), 0.7071,
                   label="flat face")
     q = t.mix_vector(flat, p, t.combine(axes.Z, axes.Y, axes.X))
-    color, late, pore = _grain(t, q, PALETTE["oak"], s)
-    sig = t.math("MULTIPLY_ADD", pore, 0.55, t.math("MULTIPLY_ADD", late, -0.2, 0.45))
+    element, rand, present = t.parts()
+    parity = t.math("MULTIPLY_ADD", t.math("FLOOR", t.math("MULTIPLY", element, 0.5)), -2.0, element)
+    mirror = t.math("MULTIPLY_ADD", parity, -2.0, 1.0, label="leaf mirror +1/-1")
+    qa = t.separate(q)
+    q = t.combine(t.math("MULTIPLY_ADD", qa.X, mirror, t.math("MULTIPLY", element, s["leaf_shift"])),
+                  t.math("MULTIPLY", qa.Y, mirror), qa.Z)
+    color, late, pore, streak = _grain(t, q, PALETTE["oak"], s)
+    # Mirrored leaves catch the light differently: every second leaf 3.5 % darker
+    # and a touch rougher, plus a small random tone per leaf.
+    tone = t.math("MULTIPLY_ADD", parity, -0.035, t.math(
+        "MULTIPLY_ADD", t.math("MULTIPLY_ADD", present, -0.5, rand), 0.04, 1.0), label="leaf tone")
+    color = t.scale_color(color, tone, "veneer colour")
+    sig = t.math("MULTIPLY_ADD", pore, 0.55, t.math("MULTIPLY_ADD", late, -0.2,
+                                                    t.math("MULTIPLY_ADD", parity, 0.05, 0.45)))
     rough = t.map_range(sig, 0.0, 1.0, *ROUGHNESS["oak"], label="roughness")
-    height = t.math("MULTIPLY_ADD", pore, -0.8, t.math("MULTIPLY_ADD", late, 0.25, 0.75))
+    # Rings (6 mm) and pores (0.7 mm) are at or below one pixel: they shape colour
+    # and roughness, while the normal gets only a trace of them. The 25 mm figure
+    # streaks carry a gentle undulation that a grazing light can pick up.
+    height = t.math("MULTIPLY_ADD", streak, 0.6, t.math("MULTIPLY_ADD", pore, -0.08,
+                                                       t.math("MULTIPLY", late, 0.06)))
     return t.principled(color, rough, t.bump(height, s["relief"]))
 
 
 def _parquet(t):
-    """Oak boards along Y: 0.20 m wide, 2.0 m long, joints at x = k * 0.20 m."""
+    """Oak boards with fibres along Y.
+
+    On unit 05 boards (05_element present) the physical layout is used as is:
+    no painted joints, one tone and one region of the log per board taken from
+    05_rand and the metre UVMap (V runs along the board). On bare geometry the
+    material draws its own boards: 0.20 m wide, 2.0 m long, joints at x = k * 0.20 m.
+    """
     s, p = SIZES_M["parquet"], t.position()
     axes = t.separate(p)
     width, length = s["board_width"], s["board_length"]
@@ -496,35 +560,60 @@ def _parquet(t):
     face = t.map_range(edge, s["joint"], s["bevel"], 0.0, 1.0, "SMOOTHSTEP")
     # Joints belong to the walking surface only: vertical faces (edges, risers) stay plain.
     flat = t.math("GREATER_THAN", t.math("ABSOLUTE", t.separate(t.true_normal()).Z), 0.5)
-    face = t.math("MAXIMUM", face, t.math("MULTIPLY_ADD", flat, -1.0, 1.0), label="board face")
+    face = t.math("MAXIMUM", face, t.math("MULTIPLY_ADD", flat, -1.0, 1.0))
+    element, rand, present = t.parts()
+    face = t.math("MAXIMUM", face, present, label="board face")      # physical boards: no painted grid
     value, offset = t.white_3d(t.combine(row, col, 0.0))
-    q = t.vmath("MULTIPLY_ADD", offset, (37.0, 41.0, 43.0), t.combine(axes.X, axes.Z, axes.Y))
-    color, late, pore = _grain(t, q, PALETTE["parquet"], s)
-    color = t.rgb_mix(t.separate(offset).X, color, PALETTE["board_warm"], "MULTIPLY")
-    shade = t.math("MULTIPLY", t.map_range(value, 0.0, 1.0, 0.82, 1.10, label="board tone"),
+    q_own = t.vmath("MULTIPLY_ADD", offset, (37.0, 41.0, 43.0), t.combine(axes.X, axes.Z, axes.Y))
+    uv = t.separate(t.attribute(PART_UV, "Vector"))
+    q_part = t.combine(uv.X, t.math("MULTIPLY", rand, 13.7), uv.Y)
+    q = t.mix_vector(present, q_own, q_part)
+    color, late, pore, _ = _grain(t, q, PALETTE["parquet"], s)
+    warm_own = t.separate(offset).X
+    warm = t.math("MULTIPLY_ADD", present, t.math("SUBTRACT", t.math("FRACT", t.math("MULTIPLY", rand, 7.31)),
+                                                  warm_own), warm_own)
+    color = t.rgb_mix(warm, color, PALETTE["board_warm"], "MULTIPLY")
+    tone = t.math("MULTIPLY_ADD", present, t.math("SUBTRACT", rand, value), value)
+    shade = t.math("MULTIPLY", t.map_range(tone, 0.0, 1.0, 0.82, 1.10, label="board tone"),
                    t.math("MULTIPLY_ADD", face, 0.65, 0.35))
     color = t.scale_color(color, shade, "board colour")
     sig = t.math("MULTIPLY_ADD", face, -0.75, t.math("MULTIPLY_ADD", pore, 0.25,
                                                      t.math("MULTIPLY_ADD", late, -0.1, 0.95)))
     rough = t.map_range(sig, 0.0, 1.0, *ROUGHNESS["parquet"], label="roughness")
-    height = t.math("MULTIPLY_ADD", pore, -0.1, face)
+    height = t.math("MULTIPLY_ADD", pore, -0.03, face)
     return t.principled(color, rough, t.bump(height, s["relief"]), coat=(0.25, 0.30))
 
 
-def _vein_family(t, p, s, prefix, direction, amplitude, width, mask_range, halo, label):
+def _vein_family(t, p, s, prefix, direction, amplitude, width, mask_range, halo, label, edge=0.0, anchor=None,
+                 detail=3.0, boost=None, suppress=None, thickness=None):
     """Warped parallel veins: a phase grows along `direction` (spacing in meters),
     turbulence bends it, lines sit where the phase crosses an integer, a coarse
-    mask lets each vein fade in and out. `width` is a fraction of the spacing."""
+    mask lets each vein fade in and out. `width` is a fraction of the spacing,
+    `edge` the flat share of the profile (0 soft, 0.75 crisp)."""
     norm = math.sqrt(sum(c * c for c in direction))
-    phase = t.math("MULTIPLY_ADD", t.noise(t.mapping(p, s[prefix + "_turbulence"]), 3.0, 0.55, 0.2),
-                   2.0 * amplitude, t.math("MULTIPLY", t.dot(p, tuple(c / norm for c in direction)),
-                                           1.0 / s[prefix + "_spacing"]))
+    unit = tuple(c / norm for c in direction)
+    offset = t.offset()
+    bend = t.noise(t.mapping(p, s[prefix + "_turbulence"], offset=offset), detail, 0.55, 0.2)
+    if anchor:
+        # Same field read at the anchor: subtracting it puts phase 0, a vein, there.
+        bend = t.math("SUBTRACT", bend, t.noise(t.mapping(anchor, s[prefix + "_turbulence"], "anchor",
+                                                            offset=offset), detail, 0.55, 0.2))
+        along = t.dot(t.vmath("SUBTRACT", p, anchor), unit)
+    else:
+        along = t.dot(p, unit)
+    phase = t.math("MULTIPLY_ADD", bend, 2.0 * amplitude, t.math("MULTIPLY", along, 1.0 / s[prefix + "_spacing"]))
     gap = t.math("ABSOLUTE", t.math("SUBTRACT", t.math("FRACT", t.math("ADD", phase, 0.5)), 0.5))
-    thickness = t.noise(t.mapping(p, s[prefix + "_thickness"]), 1.0, 0.5)
+    if thickness is None:
+        thickness = t.noise(t.mapping(p, s["thickness"]), 1.0, 0.5, label="vein thickness")
     w = t.math("MULTIPLY_ADD", thickness, 1.3 * width, 0.35 * width)
     mask = t.map_range(t.noise(t.mapping(p, s[prefix + "_mask"]), 1.0, 0.5),
                        mask_range[0], mask_range[1], 0.0, 1.0, "SMOOTHSTEP")
-    line = t.math("MULTIPLY", t.map_range(gap, 0.0, w, 1.0, 0.0, "SMOOTHSTEP"), mask, label=label)
+    if boost is not None:
+        mask = t.math("MAXIMUM", mask, boost)
+    if suppress is not None:
+        mask = t.math("MULTIPLY", mask, t.math("SUBTRACT", 1.0, suppress))
+    inner = t.math("MULTIPLY", w, edge) if edge else 0.0
+    line = t.math("MULTIPLY", t.map_range(gap, inner, w, 1.0, 0.0, "SMOOTHSTEP"), mask, label=label)
     if not halo:
         return line, None
     glow = t.math("MULTIPLY", t.map_range(gap, 0.0, t.math("MULTIPLY", w, halo), 1.0, 0.0, "SMOOTHSTEP"),
@@ -533,21 +622,38 @@ def _vein_family(t, p, s, prefix, direction, amplitude, width, mask_range, halo,
 
 
 def _stone(t):
-    """Honed light stone: soft clouds, rare long light veins, rarer dark hairlines."""
+    """Honed light stone: soft clouds, rare long light veins with halos, broad light
+    layers along the same bedding and a rarer crisp dark vein. All fields are 3D,
+    so a vein continues over the island edge onto the front and end faces."""
     s, p = SIZES_M["stone"], t.position()
     cloud = t.noise(t.mapping(p, s["cloud"]), 5.0, 0.55, 0.4, label="clouds")
     fleck = t.noise(t.mapping(p, s["fleck"]), 3.0, 0.5, label="flecks")
     base = t.ramp(cloud, [(0.30, PALETTE["stone_dark"]), (0.50, PALETTE["stone_base"]),
                           (0.68, PALETTE["stone_light"])], label="stone body")
     base = t.scale_color(base, t.map_range(fleck, 0.3, 0.7, 0.96, 1.03))
-    vein, halo = _vein_family(t, p, s, "vein", (0.55, 0.3, 0.78), 1.0, 0.006, (0.42, 0.58), 10.0, "vein")
-    hair, _ = _vein_family(t, p, s, "hair", (0.8, 0.25, -0.55), 0.45, 0.003, (0.55, 0.66), None, "hairline")
-    color = t.rgb_mix(t.math("MULTIPLY", halo, 0.35), base, PALETTE["stone_vein"])
+    near = None
+    thick = t.noise(t.mapping(p, s["thickness"]), 1.0, 0.5, label="vein thickness")
+    if t.anchor:
+        near = t.map_range(t.distance(p, t.anchor), 1.4, 0.6, 0.0, 1.0, "SMOOTHSTEP", label="near the island corner")
+    layer, _ = _vein_family(t, p, s, "layer", (0.55, 0.3, 0.78), 0.6, 0.03, (0.45, 0.6), None, "broad layer",
+                            thickness=thick)
+    vein, halo = _vein_family(t, p, s, "vein", (0.55, 0.3, 0.78), 1.0, 0.006, (0.42, 0.58), 10.0, "vein",
+                              detail=1.5, suppress=near, thickness=thick)
+    if t.anchor:
+        # One calm vein through the island corner: over the top, the front and the end face.
+        isle, glow = _vein_family(t, p, s, "isle", (0.55, 0.3, 0.78), 0.3, 0.0028, (0.9, 1.0), 10.0,
+                                  "island vein", anchor=t.anchor, detail=1.5, boost=near, thickness=thick)
+        vein = t.math("MAXIMUM", vein, isle, label="veins")
+        halo = t.math("MAXIMUM", halo, glow)
+    sharp, _ = _vein_family(t, p, s, "sharp", (0.8, 0.25, -0.55), 0.3, 0.004, (0.58, 0.68), None,
+                            "sharp vein", edge=0.75, detail=1.5, thickness=thick)
+    color = t.rgb_mix(t.math("MULTIPLY", layer, 0.55), base, PALETTE["stone_layer"])
+    color = t.rgb_mix(t.math("MULTIPLY", halo, 0.35), color, PALETTE["stone_vein"])
     color = t.rgb_mix(vein, color, PALETTE["stone_vein"])
-    color = t.rgb_mix(t.math("MULTIPLY", hair, 0.55), color, PALETTE["stone_hair"], label="stone colour")
+    color = t.rgb_mix(t.math("MULTIPLY", sharp, 0.8), color, PALETTE["stone_sharp"], label="stone colour")
     sig = t.math("MULTIPLY_ADD", fleck, 0.5, t.math("MULTIPLY_ADD", vein, -0.25, 0.25))
     rough = t.map_range(sig, 0.0, 1.0, *ROUGHNESS["stone"], label="roughness")
-    height = t.math("MULTIPLY_ADD", hair, -0.3, t.math("MULTIPLY_ADD", fleck, 0.1, 0.9))
+    height = t.math("MULTIPLY_ADD", sharp, -0.15, t.math("MULTIPLY_ADD", fleck, 0.1, 0.9))
     return t.principled(color, rough, t.bump(height, s["relief"], 0.5))
 
 
@@ -563,7 +669,13 @@ def _aluminum(t):
 
 
 def _textile(t):
-    """Woven upholstery: sub-millimetre crosshatch, heathered yarn, slubs, sheen."""
+    """Woven upholstery read through a soft warm sheen on cushion edges.
+
+    The 1.2 mm weave, 5 mm heather and slubs stay below one pixel at the sofa
+    (3.2 mm at 1920 px, 6.4 mm at 960 px), so they only touch colour and
+    roughness. The normal carries a 12 mm nubby relief that stays smooth at
+    distance instead of turning into sand.
+    """
     s, p = SIZES_M["textile"], t.position()
     axes = t.separate(p)
     k = 2.0 * math.pi / s["thread"]
@@ -573,42 +685,54 @@ def _textile(t):
     heather = t.noise(t.mapping(p, s["heather"]), 2.0, 0.6, label="heathered yarn")
     slub = t.map_range(t.noise(t.mapping(p, (s["slub_along"], s["slub_across"], s["slub_across"])), 1.0, 0.5),
                        0.64, 0.74, 0.0, 1.0, label="slubs")
+    nub = t.noise(t.mapping(p, s["nub"]), 2.0, 0.45, label="nubby relief")
     wear = t.noise(t.mapping(p, s["wear"]), 3.0, 0.55, label="pile wear")
     color = t.rgb_mix(t.map_range(heather, 0.3, 0.7, 0.0, 1.0), PALETTE["yarn_a"], PALETTE["yarn_b"])
     shade = t.math("MULTIPLY", t.math("MULTIPLY_ADD", slub, 0.07, 1.0), t.map_range(wear, 0.3, 0.7, 0.95, 1.04))
-    shade = t.math("MULTIPLY", shade, t.math("MULTIPLY_ADD", weave, 0.06, 0.97))
+    shade = t.math("MULTIPLY", shade, t.math("MULTIPLY_ADD", weave, 0.04, 0.98))
+    shade = t.math("MULTIPLY", shade, t.map_range(nub, 0.3, 0.7, 0.97, 1.02))
     color = t.scale_color(color, shade, "fabric colour")
     sig = t.math("MULTIPLY_ADD", wear, 0.6, t.math("MULTIPLY", weave, 0.4))
     rough = t.map_range(sig, 0.2, 0.8, *ROUGHNESS["textile"], label="roughness")
-    height = t.math("MULTIPLY_ADD", heather, 0.3, weave)
-    return t.principled(color, rough, t.bump(height, s["relief"]), sheen=(0.85, 0.45))
+    return t.principled(color, rough, t.bump(nub, s["relief"]), sheen=(1.0, 0.35, PALETTE["sheen_tint"]))
 
 
 def _glass(t):
-    """Thin architectural pane: straight transmission plus angle-dependent reflection.
+    """Thin architectural pane, optically two-sided: one response per surface.
 
-    One surface stands for one pane (two interfaces), so a single plane per pane
-    needs no thickness and nothing refracts or darkens the interior. Reflectance
-    uses Schlick's term on |cos| from Layer Weight > Facing, identical for front
-    and back faces (no total internal reflection on back-facing hits).
+    One surface stands for one pane (two interfaces, incoherent), so unit 02
+    places one plane per pane and nothing refracts or darkens the interior.
+    Reflectance is the exact unpolarised Fresnel term of air-glass-air on
+    |cos| from Layer Weight > Facing, identical for front and back faces (no
+    total internal reflection). The mirror lobe answers camera and glossy rays
+    only: shadow and diffuse rays see the same transmission (1 - r) * tint and
+    no reflection, so the panes cast no caustic glints into the room.
     """
-    r0 = ((GLASS_IOR - 1.0) / (GLASS_IOR + 1.0)) ** 2
+    n = GLASS_IOR
     facing = t.node("ShaderNodeLayerWeight", "1 - |cos|")
     _assign(_in(facing, "Blend"), 0.5)
-    surface = t.math("MULTIPLY_ADD", t.math("POWER", _out(facing, "Facing"), 5.0), 1.0 - r0, r0,
-                     label="one interface (Schlick)")
-    pane = t.math("DIVIDE", t.math("MULTIPLY", surface, 2.0), t.math("ADD", surface, 1.0),
-                  label="pane reflectance 2R/(1+R)")
+    c = t.math("SUBTRACT", 1.0, _out(facing, "Facing"), label="|cos| on both sides")
+    ct = t.math("SQRT", t.math("MULTIPLY_ADD", t.square(c), 1.0 / (n * n), 1.0 - 1.0 / (n * n)),
+                label="cos inside glass")
+
+    def pane(a, b):
+        r = t.square(t.math("DIVIDE", a, b))
+        return t.math("DIVIDE", t.math("MULTIPLY", r, 2.0), t.math("ADD", r, 1.0))
+
+    s_pol = pane(t.math("MULTIPLY_ADD", ct, -n, c), t.math("MULTIPLY_ADD", ct, n, c))
+    p_pol = pane(t.math("SUBTRACT", t.math("MULTIPLY", c, n), ct), t.math("MULTIPLY_ADD", c, n, ct))
+    r = t.math("MULTIPLY", t.math("ADD", s_pol, p_pol), 0.5, label="pane reflectance (Fresnel, 2 interfaces)")
+    path = t.node("ShaderNodeLightPath", "ray type")
+    seen = t.math("MAXIMUM", _out(path, "Is Camera Ray"), _out(path, "Is Glossy Ray"), label="camera or glossy ray")
     clear = t.node("ShaderNodeBsdfTransparent", "transmission")
-    _assign(_in(clear, "Color"), PALETTE["glass_tint"])
+    t.feed(_in(clear, "Color"), t.scale_color(PALETTE["glass_tint"], t.math("SUBTRACT", 1.0, r)))
     mirror = t.node("ShaderNodeBsdfGlossy", "reflection", name=BSDF_NAME, distribution="GGX")
-    _assign(_in(mirror, "Color"), (1.0, 1.0, 1.0, 1.0))
+    t.feed(_in(mirror, "Color"), t.math("MULTIPLY", r, seen))
     _assign(_in(mirror, "Roughness"), 0.01)
-    mix = t.node("ShaderNodeMixShader", "thin pane")
-    t.feed(mix.inputs[0], pane)
-    t.feed(mix.inputs[1], _out(clear, "BSDF"))
-    t.feed(mix.inputs[2], _out(mirror, "BSDF"))
-    return _out(mix, "Shader")
+    both = t.node("ShaderNodeAddShader", "thin pane")
+    t.feed(both.inputs[0], _out(clear, "BSDF"))
+    t.feed(both.inputs[1], _out(mirror, "BSDF"))
+    return _out(both, "Shader")
 
 
 def _fallback(t):
@@ -663,10 +787,10 @@ def _viewport(mat, key):
             mat.blend_method = "HASHED"
 
 
-def _build(mat, key, seed):
+def _build(mat, key, seed, anchor=None):
     tree = _node_tree(mat)
     tree.nodes.clear()
-    t = _Tree(tree, seed, key)
+    t = _Tree(tree, seed, key, anchor)
     t.output(BUILDERS.get(key, _fallback)(t))
     _layout(tree)
     _viewport(mat, key)
@@ -691,6 +815,16 @@ def _existing(materials, key):
     return None
 
 
+def _vein_anchor(spec):
+    """Point on the island's front top edge, 0.15 m from its camera-side end.
+
+    One main vein of the stone passes through it and wraps over the top, the
+    front and the end face. Values come from spec.continuity.island; older
+    specs without that block fall back to the task 06 layout."""
+    island = dict(ISLAND, **spec.get("continuity", {}).get("island", {}))
+    return (float(island["x"][1]) - 0.15, float(island["y"][0]), float(island["top_z"]))
+
+
 def _keys(spec):
     keys = []
     for key in spec["materials"]:
@@ -705,6 +839,7 @@ def make_materials(bpy, spec):
     """Return {key: bpy.types.Material} for spec["materials"], creating only what is missing."""
     keys = _keys(spec)
     seed = int(spec.get("seed", 0))
+    anchor = _vein_anchor(spec)
     result = {}
     for key in keys:
         mat = _existing(bpy.data.materials, key)
@@ -712,8 +847,8 @@ def make_materials(bpy, spec):
             if key not in BUILDERS:
                 print("[07-materials] no recipe for %r: neutral grey fallback" % key)
             mat = bpy.data.materials.new(PREFIX + key)
-            _build(mat, key, seed)
+            _build(mat, key, seed, anchor)
         elif mat.get(TAG_VERSION) != VERSION and getattr(mat, "library", None) is None:
-            _build(mat, key, seed)      # an older library version: rebuild in place
+            _build(mat, key, seed, anchor)      # an older library version: rebuild in place
         result[key] = mat
     return result

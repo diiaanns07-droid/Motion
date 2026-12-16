@@ -211,16 +211,26 @@ def white_3d(v):
 
 
 # ------------------------------------------------------------------- samples
+RAY_FLAGS = ("Is Camera Ray", "Is Shadow Ray", "Is Diffuse Ray", "Is Glossy Ray", "Is Singular Ray",
+             "Is Reflection Ray", "Is Transmission Ray")
+RAYS = {"camera": {"Is Camera Ray"}, "shadow": {"Is Shadow Ray"},
+        "diffuse": {"Is Diffuse Ray", "Is Reflection Ray"}, "glossy": {"Is Glossy Ray", "Is Reflection Ray"}}
+
+
 class Sample:
     """Points on a surface: world position P (n,3) in meters, true normal facing
-    the viewer, incoming direction I (towards the viewer)."""
+    the viewer, incoming direction I (towards the viewer). `attrs` maps mesh
+    attribute names to per-point values (missing names read as 0, like Cycles);
+    `ray` picks the Light Path flags."""
 
-    def __init__(self, P, Ng, I=None, backfacing=False):
+    def __init__(self, P, Ng, I=None, backfacing=False, attrs=None, ray="camera"):
         self.P = np.asarray(P, dtype=np.float64)
         n = len(self.P)
         self.Ng = np.broadcast_to(np.asarray(Ng, dtype=np.float64), (n, 3)).copy()
         self.I = self.Ng.copy() if I is None else np.broadcast_to(np.asarray(I, dtype=np.float64), (n, 3)).copy()
         self.backfacing = bool(backfacing)
+        self.attrs = {k: np.asarray(v, dtype=np.float64) for k, v in (attrs or {}).items()}
+        self.ray = ray
         self.n = n
 
 
@@ -476,6 +486,57 @@ class Evaluator:
     def n_ShaderNodeBump(self, node):
         return {"Normal": self.s.Ng}
 
+    def n_ShaderNodeAttribute(self, node):
+        if node.attribute_type != "GEOMETRY":
+            raise NotImplementedError("attribute type " + node.attribute_type)
+        value = self.s.attrs.get(node.attribute_name)
+        z = np.zeros(self.s.n)
+        if value is None:
+            return {"Color": np.zeros((self.s.n, 3)), "Vector": np.zeros((self.s.n, 3)), "Fac": z, "Alpha": z}
+        if value.ndim == 1:
+            vec = np.repeat(value[:, None], 3, axis=1)
+            return {"Color": vec, "Vector": vec, "Fac": value, "Alpha": z + 1.0}
+        vec = np.zeros((self.s.n, 3))
+        vec[:, :value.shape[1]] = value
+        return {"Color": vec, "Vector": vec, "Fac": vec[:, :value.shape[1]].mean(axis=1), "Alpha": z + 1.0}
+
+    def n_ShaderNodeLightPath(self, node):
+        flags = RAYS[self.s.ray]
+        out = {name: np.full(self.s.n, float(name in flags)) for name in RAY_FLAGS}
+        for name in ("Ray Length", "Ray Depth", "Diffuse Depth", "Glossy Depth", "Transparent Depth",
+                     "Transmission Depth"):
+            out[name] = np.zeros(self.s.n)
+        return out
+
+    def closures(self, sock, weight):
+        """Closure weights (n,3) reaching `sock`, by kind: transparent, glossy, principled."""
+        node = sock.node
+        kind = node.bl_idname
+        out = {}
+
+        def add(part):
+            for key, value in part.items():
+                out[key] = out.get(key, 0.0) + value
+
+        if kind == "ShaderNodeMixShader":
+            f = np.clip(self.inp(node, 0), 0.0, 1.0)[:, None]
+            for index, w in ((1, weight * (1.0 - f)), (2, weight * f)):
+                if node.inputs[index].links:
+                    add(self.closures(node.inputs[index].links[0].from_socket, w))
+        elif kind == "ShaderNodeAddShader":
+            for index in (0, 1):
+                if node.inputs[index].links:
+                    add(self.closures(node.inputs[index].links[0].from_socket, weight))
+        elif kind == "ShaderNodeBsdfTransparent":
+            out["transparent"] = weight * self.inp(node, "Color")
+        elif kind == "ShaderNodeBsdfGlossy":
+            out["glossy"] = weight * self.inp(node, "Color")
+        elif kind == "ShaderNodeBsdfPrincipled":
+            out["principled"] = weight
+        else:
+            raise NotImplementedError("closure " + kind)
+        return out
+
 
 def fresnel_dielectric_cos(cosi, eta):
     c = np.abs(cosi)
@@ -501,6 +562,16 @@ def input_values(material, sample, node, key):
     """Values of one input socket of a node (name or label) over the sample."""
     tree = material.node_tree
     return Evaluator(tree, sample).inp(find_node(tree, node), key)
+
+
+def closure_weights(material, sample):
+    """Per-kind closure weights (n,3) of the active output's Surface."""
+    tree = material.node_tree
+    out = next(n for n in tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial" and n.is_active_output)
+    surface = out.inputs["Surface"]
+    if not surface.links:
+        return {}
+    return Evaluator(tree, sample).closures(surface.links[0].from_socket, np.ones((sample.n, 3)))
 
 
 def bsdf_values(material, sample, keys=("Base Color", "Roughness", "Metallic")):
@@ -589,14 +660,16 @@ def build_library(spec=None, profile="4.2"):
     return module, module.make_materials(bpy, spec)
 
 
-def glass_curve(material, angles=(0, 15, 30, 45, 60, 75, 85)):
+def glass_curve(material, angles=(0, 15, 30, 45, 60, 75, 85), ray="camera"):
+    """(degrees, backfacing, reflectance) of one glass surface from its closure weights."""
     rows = []
     for deg in angles:
         th = math.radians(deg)
         incoming = (0.0, -math.cos(th), math.sin(th))
         for back in (False, True):
-            s = Sample(np.zeros((1, 3)), (0.0, -1.0, 0.0), incoming, backfacing=back)
-            rows.append((deg, back, float(input_values(material, s, "thin pane", 0)[0])))
+            s = Sample(np.zeros((1, 3)), (0.0, -1.0, 0.0), incoming, backfacing=back, ray=ray)
+            glossy = closure_weights(material, s).get("glossy")
+            rows.append((deg, back, float(luminance(glossy)[0]) if glossy is not None else 0.0))
     return rows
 
 

@@ -33,6 +33,9 @@ VMATH_UNARY = {"LENGTH", "NORMALIZE", "ABSOLUTE", "SIGN", "FLOOR", "CEIL", "FRAC
 BLEND_TYPES = ("MIX DARKEN MULTIPLY BURN LIGHTEN SCREEN DODGE ADD OVERLAY SOFT_LIGHT LINEAR_LIGHT "
                "DIFFERENCE EXCLUSION SUBTRACT DIVIDE HUE SATURATION COLOR VALUE").split()
 DIMS = ("1D", "2D", "3D", "4D")
+LIGHT_PATH = ("Is Camera Ray", "Is Shadow Ray", "Is Diffuse Ray", "Is Glossy Ray", "Is Singular Ray",
+              "Is Reflection Ray", "Is Transmission Ray", "Ray Length", "Ray Depth", "Diffuse Depth",
+              "Glossy Depth", "Transparent Depth", "Transmission Depth")
 
 
 def _principled_inputs(profile):
@@ -236,6 +239,13 @@ def node_specs(profile):
         "ShaderNodeBsdfGlossy": (sk(glossy_in), [("BSDF", "BSDF", S)],
                                  {"distribution": (glossy_dist, "MULTI_GGX" if not legacy else "GGX")}, None),
         "ShaderNodeBsdfTransparent": (sk([("Color", C, (1.0, 1.0, 1.0, 1.0))]), [("BSDF", "BSDF", S)], {}, None),
+        "ShaderNodeAddShader": ([("Shader", "Shader", S, None), ("Shader", "Shader_001", S, None)],
+                                [("Shader", "Shader", S)], {}, None),
+        "ShaderNodeAttribute": ([], [("Color", "Color", C), ("Vector", "Vector", V), ("Fac", "Fac", F),
+                                     ("Alpha", "Alpha", F)],
+                                {"attribute_type": (("GEOMETRY", "OBJECT", "INSTANCER", "VIEW_LAYER"), "GEOMETRY"),
+                                 "attribute_name": (str, "")}, None),
+        "ShaderNodeLightPath": ([], [(n, n, F) for n in LIGHT_PATH], {}, None),
         "ShaderNodeMixShader": ([("Fac", "Fac", F, 0.5), ("Shader", "Shader", S, None),
                                  ("Shader", "Shader_001", S, None)], [("Shader", "Shader", S)], {}, None),
         "ShaderNodeOutputMaterial": (sk(out_in), [],
@@ -436,9 +446,9 @@ class Node:
             object.__setattr__(self, key, value)
         elif key in self._props:
             allowed = self._kinds[key]
-            if allowed is bool:
-                if not isinstance(value, bool):
-                    raise TypeError("%s.%s expects a bool, got %r" % (self.bl_idname, key, value))
+            if allowed in (bool, str):
+                if not isinstance(value, allowed):
+                    raise TypeError("%s.%s expects %s, got %r" % (self.bl_idname, key, allowed.__name__, value))
             elif value not in allowed:
                 raise TypeError('bpy_struct: item.attr = val: enum "%s" not found in %r' % (value, allowed))
             self._props[key] = value
@@ -467,7 +477,8 @@ class Nodes:
                      "ShaderNodeVectorMath": "Vector Math", "ShaderNodeSeparateXYZ": "Separate XYZ",
                      "ShaderNodeCombineXYZ": "Combine XYZ", "ShaderNodeLayerWeight": "Layer Weight",
                      "ShaderNodeBsdfGlossy": "Glossy BSDF", "ShaderNodeBsdfTransparent": "Transparent BSDF",
-                     "ShaderNodeMixShader": "Mix Shader"}
+                     "ShaderNodeMixShader": "Mix Shader", "ShaderNodeAddShader": "Add Shader",
+                     "ShaderNodeAttribute": "Attribute", "ShaderNodeLightPath": "Light Path"}
 
     def __init__(self, tree):
         self._tree, self._items = tree, []

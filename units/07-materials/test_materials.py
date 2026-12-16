@@ -45,10 +45,12 @@ ALLOWED = TEXTURES | {
     "ShaderNodeNewGeometry", "ShaderNodeMapping", "ShaderNodeSeparateXYZ", "ShaderNodeCombineXYZ",
     "ShaderNodeMath", "ShaderNodeVectorMath", "ShaderNodeMapRange", "ShaderNodeMix", "ShaderNodeValToRGB",
     "ShaderNodeLayerWeight", "ShaderNodeBump", "ShaderNodeBsdfPrincipled", "ShaderNodeBsdfGlossy",
-    "ShaderNodeBsdfTransparent", "ShaderNodeMixShader", "ShaderNodeOutputMaterial"}
+    "ShaderNodeBsdfTransparent", "ShaderNodeMixShader", "ShaderNodeOutputMaterial",
+    "ShaderNodeAddShader", "ShaderNodeLightPath", "ShaderNodeAttribute"}
 EXTERNAL = {"ShaderNodeTexImage", "ShaderNodeTexEnvironment", "ShaderNodeTexIES", "ShaderNodeScript",
             "ShaderNodeTexPointDensity", "ShaderNodeGroup", "ShaderNodeTexSky", "ShaderNodeUVMap",
-            "ShaderNodeTexCoord", "ShaderNodeAttribute", "ShaderNodeObjectInfo", "ShaderNodeCameraData"}
+            "ShaderNodeTexCoord", "ShaderNodeObjectInfo", "ShaderNodeCameraData"}
+PART_ATTRIBUTES = {"05_element", "05_rand", "UVMap"}      # written by unit 05, read only here
 # Plausible physical windows the declared roughness ranges must sit in.
 PLAUSIBLE = {"concrete": (0.75, 1.0), "oak": (0.3, 0.6), "stone": (0.2, 0.45), "parquet": (0.38, 0.9),
              "aluminum": (0.3, 0.5), "textile": (0.8, 1.0), "glass": (0.0, 0.05)}
@@ -96,6 +98,7 @@ class Structure(unittest.TestCase):
         self.bpy, self.mats = build()
 
     def test_every_spec_key_is_a_material(self):
+        self.assertEqual(LIB.VERSION, 2)            # round 2 rebuilds round 1 materials in place
         self.assertEqual(list(self.mats), KEYS)
         for key, mat in self.mats.items():
             self.assertIsInstance(mat, self.bpy.types.Material)
@@ -161,7 +164,7 @@ class Structure(unittest.TestCase):
             for link in mat.node_tree.links:
                 self.assertTrue(link.from_socket.enabled and link.to_socket.enabled, (key, link.to_socket))
                 self.assertTrue(link.is_valid and not link.is_muted, key)
-            self.assertLess(len(names), 80, key)
+            self.assertLess(len(names), 120, key)
 
     def test_roughness_is_declared_and_wired(self):
         for key, mat in self.mats.items():
@@ -223,22 +226,41 @@ class Structure(unittest.TestCase):
                 for factor in mapping.inputs["Scale"].default_value:
                     self.assertTrue(any(math.isclose(1.0 / factor, s, rel_tol=1e-9) for s in sizes),
                                     (key, node.label, 1.0 / factor))
+                if mapping.label == "anchor":           # the same field read at one fixed point
+                    self.assertFalse(mapping.inputs["Vector"].is_linked)
+                    continue
                 feeding = upstream(mapping)
                 kinds = {mat.node_tree.nodes[n].bl_idname for n in feeding}
                 self.assertIn("ShaderNodeNewGeometry", kinds, (key, node.label))
+
+    def test_only_unit05_attributes_are_read(self):
+        for key, mat in self.mats.items():
+            for node in nodes_of(mat, "ShaderNodeAttribute"):
+                self.assertEqual(node.attribute_type, "GEOMETRY", key)
+                self.assertIn(node.attribute_name, PART_ATTRIBUTES, key)
+        self.assertEqual({n.attribute_name for n in nodes_of(self.mats["parquet"], "ShaderNodeAttribute")},
+                         PART_ATTRIBUTES)
+        self.assertEqual({n.attribute_name for n in nodes_of(self.mats["oak"], "ShaderNodeAttribute")},
+                         {"05_element", "05_rand"})
 
     def test_glass_is_thin_and_angle_dependent(self):
         mat = self.mats["glass"]
         kinds = sorted(n.bl_idname for n in mat.node_tree.nodes)
         self.assertNotIn("ShaderNodeBsdfPrincipled", kinds)
-        mix = nodes_of(mat, "ShaderNodeMixShader")[0]
-        self.assertEqual(mix.inputs[1].links[0].from_node.bl_idname, "ShaderNodeBsdfTransparent")
-        self.assertEqual(mix.inputs[2].links[0].from_node.bl_idname, "ShaderNodeBsdfGlossy")
+        self.assertNotIn("ShaderNodeBsdfGlass", kinds)
+        out = nodes_of(mat, "ShaderNodeOutputMaterial")[0]
+        both = out.inputs["Surface"].links[0].from_node
+        self.assertEqual(both.bl_idname, "ShaderNodeAddShader")
+        self.assertEqual(sorted(s.links[0].from_node.bl_idname for s in both.inputs),
+                         ["ShaderNodeBsdfGlossy", "ShaderNodeBsdfTransparent"])
         facing = nodes_of(mat, "ShaderNodeLayerWeight")[0]
         self.assertEqual({l.from_socket.identifier for s in facing.outputs for l in s.links}, {"Facing"})
         self.assertEqual(facing.inputs["Blend"].default_value, 0.5)
-        tint = nodes_of(mat, "ShaderNodeBsdfTransparent")[0].inputs["Color"].default_value
-        self.assertGreater(min(tint[:3]), 0.95)
+        path = nodes_of(mat, "ShaderNodeLightPath")[0]
+        self.assertEqual({l.from_socket.identifier for s in path.outputs for l in s.links},
+                         {"Is Camera Ray", "Is Glossy Ray"})
+        self.assertTrue(nodes_of(mat, "ShaderNodeBsdfTransparent")[0].inputs["Color"].is_linked)
+        self.assertGreater(min(LIB.PALETTE["glass_tint"][:3]), 0.95)
 
     def test_build_is_deterministic_and_seeded(self):
         _, other = build()
@@ -264,7 +286,7 @@ class Structure(unittest.TestCase):
         _, legacy = build("3.6")
         self.assertFalse(legacy["parquet"].node_tree.nodes["07_bsdf"].inputs["Clearcoat"].is_linked)
         self.assertEqual(legacy["parquet"].node_tree.nodes["07_bsdf"].inputs["Clearcoat"].default_value, 0.25)
-        self.assertEqual(legacy["textile"].node_tree.nodes["07_bsdf"].inputs["Sheen"].default_value, 0.85)
+        self.assertEqual(legacy["textile"].node_tree.nodes["07_bsdf"].inputs["Sheen"].default_value, 1.0)
         self.assertEqual(legacy["glass"].blend_method, "HASHED")
 
     def test_unknown_key_gets_a_neutral_fallback(self):
@@ -345,9 +367,8 @@ class Patterns(unittest.TestCase):
             tan_v = 0.5 * c["sensor"] * 9 / 16 / c["lens"]
             widest = max(widest, math.degrees(math.atan(math.hypot(tan_h, tan_v))))
         inside = [r for deg, b, r in curve if not b and deg <= widest + 5]
-        self.assertLess(max(inside), 0.09, widest)
-        tint = nodes_of(self.mats["glass"], "ShaderNodeBsdfTransparent")[0].inputs["Color"].default_value
-        two_panes = ((1 - front[0]) * min(tint[:3])) ** 2
+        self.assertLess(max(inside), 0.10, widest)      # exact Fresnel: 0.082 at 0°, 0.097 at 45°
+        two_panes = ((1 - front[0]) * min(LIB.PALETTE["glass_tint"][:3])) ** 2
         self.assertGreater(two_panes, 0.75)
 
     def test_stone_veins_are_rare_but_present(self):
@@ -417,6 +438,120 @@ class Patterns(unittest.TestCase):
             ratio = (dv / du) if along == 1 else (du / dv)
             self.assertLess(ratio, 0.35, (name, ratio))
 
+    # ----------------------------------------------------------- round 2
+    def surface(self, degrees, ray, back=False):
+        th = math.radians(degrees)
+        s = E.Sample(np.zeros((1, 3)), (0.0, -1.0, 0.0), (0.0, -math.cos(th), math.sin(th)),
+                     backfacing=back, ray=ray)
+        w = E.closure_weights(self.mats["glass"], s)
+        r = float(E.luminance(w["glossy"])[0]) if "glossy" in w else 0.0
+        return r, float(E.luminance(w["transparent"])[0])
+
+    def test_glass_gives_one_pane_response_per_surface(self):
+        tint = float(E.luminance(np.array([LIB.PALETTE["glass_tint"][:3]]))[0])
+        for deg, exact in ((0, 0.0817), (35, 0.0864), (65, 0.2029)):      # air-glass-air, n = 1.52
+            r, t = self.surface(deg, "camera")
+            self.assertAlmostEqual(r, exact, delta=5e-4, msg=deg)
+            self.assertAlmostEqual(t, (1.0 - r) * tint, delta=1e-6, msg=deg)
+            self.assertEqual((r, t), self.surface(deg, "camera", back=True))     # optically two-sided
+            for ray in ("shadow", "diffuse"):                                     # no glints, same light
+                r2, t2 = self.surface(deg, ray)
+                self.assertEqual(r2, 0.0, (deg, ray))
+                self.assertAlmostEqual(t2, t, delta=1e-9, msg=(deg, ray))
+            self.assertAlmostEqual(self.surface(deg, "glossy")[0], r, delta=1e-12)
+
+    def test_glass_stack_of_two_surfaces_keeps_the_room_readable(self):
+        def stack(r, t, n):
+            R, T = r, t
+            for _ in range(n - 1):
+                R, T = R + T * T * r / (1.0 - R * r), T * t / (1.0 - R * r)
+            return R, T
+        for deg in (0, 35):
+            r, t = self.surface(deg, "camera")
+            (R2, T2), (R4, T4) = stack(r, t, 2), stack(r, t, 4)
+            self.assertTrue(0.14 < R2 < 0.17 and T2 > 0.79, (deg, R2, T2))   # double glazing
+            self.assertGreater(R4 / R2, 1.6)                                  # old closed panes
+            self.assertGreater((T2 / R2) / (T4 / R4), 1.9)
+
+    def part_samples(self, P, normal, kind):
+        sys.path.insert(0, str(HERE))
+        import measure
+        attrs = measure.floor_parts(P[:, 0], P[:, 1])[0] if kind == "floor" else measure.wall_parts(P[:, 0], P[:, 2])
+        return E.Sample(P, normal, attrs=attrs)
+
+    def test_unit05_parts_break_the_pattern_at_joints_only(self):
+        ys = np.arange(2.7, 5.5, 0.004)
+        spread = {}
+        for name, offsets in (("joint", (0.1895, 0.1925)), ("inside", (0.090, 0.093))):
+            values = []
+            for row in range(-4, 4):
+                x0 = row * 0.192
+                pts = [np.stack([np.full_like(ys, x0 + o), ys, np.zeros_like(ys)], 1) for o in offsets]
+                smp = [self.part_samples(q, (0, 0, 1), "floor") for q in pts]
+                keep = (smp[0].attrs["05_element"] > 0) & (smp[1].attrs["05_element"] > 0)
+                ring = [E.labelled(self.mats["parquet"], q, "growth ring 0..1") for q in smp]
+                values.append(1.0 - abs(np.mean(np.exp(2j * np.pi * (ring[1] - ring[0])[keep]))))
+            spread[name] = float(np.mean(values))
+        self.assertGreater(spread["joint"], 0.7, spread)
+        self.assertLess(spread["inside"], 0.5, spread)
+        xs = np.linspace(-1.0, 1.0, 4001)
+        P = np.stack([xs, np.full_like(xs, 4.0), np.zeros_like(xs)], 1)
+        with_parts = self.part_samples(P, (0, 0, 1), "floor")
+        inside = with_parts.attrs["05_element"] > 0
+        face = E.labelled(self.mats["parquet"], with_parts, "board face")
+        self.assertTrue(np.all(face[inside] == 1.0))                       # no painted second grid
+        bare = E.labelled(self.mats["parquet"], E.Sample(P, (0, 0, 1)), "board face")
+        self.assertGreaterEqual(int(np.sum(np.diff((bare < 0.5).astype(int)) == 1)), 9)   # own grid kept
+        foreign = E.Sample(P, (0, 0, 1), attrs={"UVMap": np.stack([xs * 0.3 % 1, xs * 0.7 % 1], 1)})
+        self.assertTrue(np.allclose(E.bsdf_values(self.mats["parquet"], foreign)["Base Color"],
+                                    E.bsdf_values(self.mats["parquet"], E.Sample(P, (0, 0, 1)))["Base Color"]))
+
+    def test_veneer_leaves_alternate_and_restart(self):
+        zs = np.arange(0.6, 2.4, 0.004)
+        joint, inside, tones = [], [], []
+        for k in range(1, 7):
+            xj = -0.72 + k * 0.604 - 0.002
+            for target, offsets in ((joint, (-0.0025, 0.0025)), (inside, (-0.2, -0.195))):
+                pts = [np.stack([np.full_like(zs, xj + o), np.full_like(zs, 5.6), zs], 1) for o in offsets]
+                ring = [E.labelled(self.mats["oak"], self.part_samples(q, (0, -1, 0), "wall"), "growth ring 0..1")
+                        for q in pts]
+                target.append(1.0 - abs(np.mean(np.exp(2j * np.pi * (ring[1] - ring[0])))))
+            P = np.stack([np.full_like(zs, xj - 0.3), np.full_like(zs, 5.6), zs], 1)
+            tones.append(float(E.labelled(self.mats["oak"], self.part_samples(P, (0, -1, 0), "wall"), "leaf tone")[0]))
+        self.assertGreater(np.mean(joint), 0.7)
+        self.assertLess(np.mean(inside), 0.5)
+        odd, even = tones[0::2], tones[1::2]          # panels 1, 3, 5 (mirrored) vs 2, 4, 6
+        self.assertGreater(np.mean(even) - np.mean(odd), 0.02, tones)
+        self.assertLess(max(abs(t - 1.0) for t in tones), 0.06, tones)
+        P = np.stack([np.full_like(zs, 1.0), np.full_like(zs, 5.6), zs], 1)
+        self.assertTrue(np.all(E.labelled(self.mats["oak"], E.Sample(P, (0, -1, 0)), "leaf tone") == 1.0))
+
+    def test_island_vein_wraps_the_corner_and_stays_local(self):
+        mat = self.mats["stone"]
+        t = np.linspace(0.0, 1.0, 3001)
+        top_front = np.stack([-3.5 + 2.6 * t, np.full_like(t, 3.0), np.full_like(t, 0.92)], 1)
+        front_end = np.stack([np.full_like(t, -0.9), np.full_like(t, 3.0), 0.92 * t], 1)
+        for line, na, nb, da, db in ((top_front, (0, 0, 1), (0, -1, 0), (0, 0.0005, 0), (0, 0, -0.0005)),
+                                     (front_end, (0, -1, 0), (1, 0, 0), (0, 0.0005, 0), (-0.0005, 0, 0))):
+            a = E.labelled(mat, E.Sample(line + da, na), "island vein")
+            b = E.labelled(mat, E.Sample(line + db, nb), "island vein")
+            self.assertGreaterEqual(int(np.sum(np.diff((a > 0.5).astype(int)) == 1)), 1)
+            self.assertGreater(float(np.corrcoef(a, b)[0, 1]), 0.8)
+        wall, _ = self.grid((-6.0, 5.6, 0.0), (1, 0, 0), (0, 0, 1), (5.28, 2.8), 0.01, (0, -1, 0))
+        self.assertEqual(float(E.labelled(mat, wall, "island vein").max()), 0.0)
+        for lab in ("broad layer", "sharp vein"):
+            share = float((E.labelled(mat, wall, lab) > 0.5).mean())
+            self.assertTrue(0.0002 < share < (0.03 if lab == "broad layer" else 0.005), (lab, share))
+
+    def test_subpixel_relief_stays_out_of_the_normal(self):
+        sys.path.insert(0, str(HERE))
+        import measure
+        with redirect_stdout(io.StringIO()):
+            out = measure.subpixel_table(self.mats, "test")
+        limits = {"oak": 2.5, "parquet": 1.5, "textile": 1.2, "concrete": 4.0}
+        for key, limit in limits.items():
+            self.assertLess(out[(key, 1920)][1], limit, key)
+        self.assertLess(out[("textile", 1920)][1], 1.5 * out[("textile", 1920)][0])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -20,7 +20,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 EXTERNAL = {"ShaderNodeTexImage", "ShaderNodeTexEnvironment", "ShaderNodeTexIES", "ShaderNodeScript",
             "ShaderNodeTexPointDensity", "ShaderNodeGroup", "ShaderNodeTexSky", "ShaderNodeUVMap",
-            "ShaderNodeTexCoord", "ShaderNodeAttribute", "ShaderNodeObjectInfo"}
+            "ShaderNodeTexCoord", "ShaderNodeObjectInfo"}       # attributes are checked by name below
 
 
 def load_library():
@@ -84,8 +84,22 @@ def check(lib, spec):
             ok = low - 1e-6 <= rough.default_value <= high + 1e-6
         if not ok:
             problems.append("%s: roughness not limited to %s..%s" % (key, low, high))
+        for node in tree.nodes:
+            if node.bl_idname == "ShaderNodeAttribute" and (
+                    node.attribute_type != "GEOMETRY" or node.attribute_name not in ("05_element", "05_rand", "UVMap")):
+                problems.append("%s: unexpected attribute read %r" % (key, node.attribute_name))
         print("07 check %-9s %3d nodes %3d links  roughness %.2f..%.2f"
               % (key, len(tree.nodes), len(tree.links), low, high))
+    glass = first["glass"].node_tree
+    if not any(n.bl_idname == "ShaderNodeLightPath" for n in glass.nodes) or \
+            not glass.nodes["07_bsdf"].inputs["Color"].is_linked:
+        problems.append("glass: reflection is not limited to camera and glossy rays")
+    # A material saved by round 1 is rebuilt in place, keeping its datablock.
+    stone = first["stone"]
+    pointer, stone["motion_version"] = stone.as_pointer(), 1
+    again = lib.make_materials(bpy, spec)["stone"]
+    if again.as_pointer() != pointer or again.get("motion_version") != lib.VERSION:
+        problems.append("stone: an older version was not rebuilt in place")
     return first, problems
 
 
@@ -127,6 +141,32 @@ def _sphere(name, center, radius, segments=48, rings=24):
     return mesh
 
 
+def _parts_floor(name, x0, y0, material):
+    """Five boards along Y with unit 05 style face attributes and a metre UVMap."""
+    verts, faces, ids, rands, uvs = [], [], [], [], []
+    for i in range(5):
+        for j, (y_lo, y_hi) in enumerate(((0.0, 0.33), (0.335, 0.8))):
+            a, b = x0 - 0.5 + i * 0.2, x0 - 0.5 + i * 0.2 + 0.196
+            base = len(verts)
+            corners = [(a, y0 + y_lo, 0.001), (b, y0 + y_lo, 0.001), (b, y0 + y_hi, 0.001), (a, y0 + y_hi, 0.001)]
+            verts += corners
+            faces.append((base, base + 1, base + 2, base + 3))
+            ids.append(1 + i * 2 + j)
+            rands.append(((i * 7 + j * 3) % 10) / 10.0 + 0.05)
+            uvs += [c for v in corners for c in (v[0] + 3.1 * i, v[1] + 1.7 * j)]
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    layer = mesh.uv_layers.new(name="UVMap")
+    try:
+        layer.uv.foreach_set("vector", uvs)
+    except AttributeError:
+        layer.data.foreach_set("uv", uvs)
+    mesh.attributes.new(name="05_element", type="INT", domain="FACE").data.foreach_set("value", ids)
+    mesh.attributes.new(name="05_rand", type="FLOAT", domain="FACE").data.foreach_set("value", rands)
+    mesh.update()
+    return mesh
+
+
 def render_swatches(mats, path):
     """Throw-away scene: per material a 1 m wall panel, a floor piece and a sphere."""
     scene = bpy.data.scenes.new("07_swatches")
@@ -151,6 +191,8 @@ def render_swatches(mats, path):
         _object(scene, "07_floor_" + key, _quad("07_floor_" + key, [(x - 0.5, -0.8, 0), (x + 0.5, -0.8, 0),
                                                                      (x + 0.5, 0, 0), (x - 0.5, 0, 0)]), floor)
         _object(scene, "07_ball_" + key, _sphere("07_ball_" + key, (x, -0.45, 0.24), 0.22), mats[key])
+        if key == "parquet":     # boards that carry unit 05 attributes: no painted seams expected
+            _object(scene, "07_parts_parquet", _parts_floor("07_parts_parquet", x, -1.7, mats[key]), mats[key])
         if key == "glass":       # something to see through the pane
             _object(scene, "07_behind_glass", _quad("07_behind_glass", [(x - 0.5, 0.4, 0.1), (x + 0.5, 0.4, 0.1),
                                                                         (x + 0.5, 0.4, 1.1), (x - 0.5, 0.4, 1.1)]),
