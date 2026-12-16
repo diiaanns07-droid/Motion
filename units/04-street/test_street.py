@@ -773,7 +773,8 @@ W, H = 960, 540
 F_PX = W * LENS / SENSOR                       # focal length in pixels at 960 wide
 REVIEW_FRAMES = (80, 81, 82, 114, 115, 116, 144, 145, 173, 190, 191, 199, 207, 208, 209)
 ROUND1 = {"headlamp_style": "box", "headlamp_radiance": 60.0, "lamp_globe_radiance": 10.0, "lamp_power_w": 10.0,
-          "beam_power_w": 120.0, "beam_tilt_deg": 2.0}
+          "beam_power_w": 120.0, "beam_tilt_deg": 2.0,
+          "lamp_x0": 2.0, "lamp_far_x0": None, "lamp_far_spacing": None}   # first-round lantern layout
 VARIANTS = {"A box (round 1)": ROUND1, "B wrap, no strip": {"strip_radiance": 0.0}, "C wrap + strip": {}}
 PRISMS = [(U.BODY_PROFILE, U.BODY_HALF_WIDTH), (U.CABIN_PROFILE, U.CABIN_HALF_WIDTH)]
 
@@ -981,7 +982,8 @@ def review_rows(ctx, frames, parts=None):
 MATH_EVAL = {"ADD": lambda a, b, c: a + b, "SUBTRACT": lambda a, b, c: a - b, "MULTIPLY": lambda a, b, c: a * b,
              "MULTIPLY_ADD": lambda a, b, c: a * b + c, "ABSOLUTE": lambda a, b, c: abs(a),
              "MINIMUM": lambda a, b, c: min(a, b), "MAXIMUM": lambda a, b, c: max(a, b),
-             "MODULO": lambda a, b, c: math.fmod(a, b) if b else 0.0, "DIVIDE": lambda a, b, c: a / b if b else 0.0}
+             "MODULO": lambda a, b, c: math.fmod(a, b) if b else 0.0, "DIVIDE": lambda a, b, c: a / b if b else 0.0,
+             "SQRT": lambda a, b, c: math.sqrt(a) if a > 0 else 0.0}
 
 
 def as_float(value):
@@ -991,6 +993,14 @@ def as_float(value):
 
 
 def evaluate(tree, socket, env):
+    """Value of an output socket; memoised per sample, since layers reuse earlier values."""
+    memo = env.setdefault("_memo", {})
+    if id(socket) not in memo:
+        memo[id(socket)] = _evaluate(tree, socket, env)
+    return memo[id(socket)]
+
+
+def _evaluate(tree, socket, env):
     node = socket.node
 
     def inp(i):
@@ -1041,6 +1051,233 @@ def sound_rows(spec=SPEC2):
                          x=x, y=y, z=z, dist=d, azimuth=math.degrees(math.atan2(x - cx, y - cy)),
                          radial=(d2 - d1) * spec["fps"]))
     return rows
+
+
+# --------------------------------------------------------------- round 3 measuring
+# Close-up 289..432 and the gold sphere. core/extension.py exists only on the round-3 base;
+# the same formulas from tasks/round-three are kept here and compared when it is present.
+
+try:
+    import extension  # noqa: E402  (round-3 base only)
+    extension.camera_at(1)
+except Exception:  # first-round base: no module, or no continuity in the spec
+    extension = None
+
+CLOSEUP = dict(A=None, B=(3.465, 1.842, 1.36), H=(3.40, 2.38, 1.34), radius=0.085, end_lens=51.0,
+               arc=(-0.30, 0.09), hold=288, last=432)
+ACCEPT = (81, 115, 144, 173, 191, 199, 208, 279, 288, 289, 352, 432)
+ROUND2_LAYOUT = {"lamp_x0": 2.0, "lamp_far_x0": None, "lamp_far_spacing": None}
+ROUND2_ROAD = {"dry": 0.24}                     # and no puddle or packed stretch
+GLASS_RT = 0.04 + 0.04 * 0.92 ** 2              # two uncoated layers near normal incidence
+BUMP_SIGMA = 0.02                               # rad, estimate of the aggregate bump's normal spread
+
+
+def _unit(v):
+    n = math.sqrt(sum(c * c for c in v))
+    return tuple(c / n for c in v)
+
+
+def closeup_camera(frame):
+    """(eye, forward, shift, lens mm) for 1..432; contract pose up to the hold."""
+    c = CLOSEUP
+    if frame <= c["hold"]:
+        x, y, z, shift = contract.pose(frame)
+        return (x, y, z), (0.0, 1.0, 0.0), shift, float(LENS)
+    a = contract.pose(c["hold"])[:3]
+    t = (frame - c["hold"]) / (c["last"] - c["hold"])
+    u = t * t * t * (10 + t * (6 * t - 15))
+    d0, d1 = math.dist(a, c["H"]), math.dist(c["B"], c["H"])
+    p = (d0 - d0 * math.exp(math.log(d1 / d0) * u)) / (d0 - d1)
+    x, y, z = (q + (r - q) * p for q, r in zip(a, c["B"]))
+    bend = math.sin(math.pi * p) ** 2
+    eye = (x + c["arc"][0] * bend, y, z + c["arc"][1] * bend)
+    blend = 1 - (1 - u) ** 4
+    aim = _unit(tuple(h - e for h, e in zip(c["H"], eye)))
+    fwd = _unit(tuple(q + (r - q) * blend for q, r in zip((0.0, 1.0, 0.0), aim)))
+    return eye, fwd, contract.pose(c["hold"])[3] * (1 - blend), LENS + (c["end_lens"] - LENS) * u
+
+
+def _basis(fwd):
+    right = _unit((fwd[1], -fwd[0], 0.0))       # cross(fwd, +Z)
+    up = (right[1] * fwd[2] - right[2] * fwd[1], right[2] * fwd[0] - right[0] * fwd[2],
+          right[0] * fwd[1] - right[1] * fwd[0])
+    return right, up
+
+
+def project_any(frame, point, plane=None):
+    """Top-left UV through the camera of any frame; plane mirrors the point in glass y=plane."""
+    eye, fwd, shift, lens = closeup_camera(frame)
+    if plane is not None:
+        point = (point[0], 2 * plane - point[1], point[2])
+    right, up = _basis(fwd)
+    d = [p - e for p, e in zip(point, eye)]
+    depth = sum(a * b for a, b in zip(fwd, d))
+    if depth <= 0:
+        return None
+    s = lens / (SENSOR * depth)
+    return 0.5 - shift + sum(a * b for a, b in zip(right, d)) * s, 0.5 - sum(a * b for a, b in zip(up, d)) * s * 16 / 9
+
+
+def sphere_ray(frame, u, v):
+    """Pixel ray reflected by the ideal gold sphere: (hit, direction) or None."""
+    eye, fwd, shift, lens = closeup_camera(frame)
+    right, up = _basis(fwd)
+    s = SENSOR / lens
+    inc = _unit(tuple(a + s * ((u - 0.5 + shift) * b + (0.5 - v) * c / (16 / 9)) for a, b, c in zip(fwd, right, up)))
+    off = [e - h for e, h in zip(eye, CLOSEUP["H"])]
+    b = sum(a * c for a, c in zip(inc, off))
+    disc = b * b - sum(c * c for c in off) + CLOSEUP["radius"] ** 2
+    if disc < 0 or b >= 0:
+        return None
+    k = -b - math.sqrt(disc)
+    hit = tuple(e + k * d for e, d in zip(eye, inc))
+    n = _unit(tuple(h - c for h, c in zip(hit, CLOSEUP["H"])))
+    dn = sum(a * c for a, c in zip(inc, n))
+    return hit, tuple(d - 2 * dn * c for d, c in zip(inc, n))
+
+
+def ball_image(frame, target):
+    """UV on the sphere that reflects target, the ray's crossing of the glass plane y=0, and
+    whether it passes clear glass between the opaque profiles (calculation, ideal mirror)."""
+    def miss(u, v):
+        r = sphere_ray(frame, u, v)
+        if r is None:
+            return 9.0, None
+        hit, d = r
+        to = _unit(tuple(t - h for t, h in zip(target, hit)))
+        return math.acos(max(-1.0, min(1.0, sum(a * b for a, b in zip(d, to))))), r
+    best = min(((miss(0.3 + 0.4 * i / 40, 0.3 + 0.4 * j / 40)[0], 0.3 + 0.4 * i / 40, 0.3 + 0.4 * j / 40)
+                for i in range(41) for j in range(41)))
+    _, u, v = best
+    step = 0.01
+    for _ in range(40):
+        u, v = min((miss(u + du, v + dv)[0], u + du, v + dv)
+                   for du in (-step, 0, step) for dv in (-step, 0, step))[1:]
+        step /= 2
+    err, (hit, d) = miss(u, v)
+    s = -hit[1] / d[1] if d[1] < 0 else None
+    cross = tuple(h + s * c for h, c in zip(hit, d)) if s else None
+    edges = SPEC["panes"]["edges"]
+    clear = bool(cross) and 0.0 < cross[2] < 2.80 and any(
+        a + SPEC["panes"]["post_width"] / 2 < cross[0] < b - SPEC["panes"]["post_width"] / 2
+        for a, b in zip(edges, edges[1:]))
+    return dict(uv=(u, v), error=err, cross=cross, clear=clear)
+
+
+def lamp_faces(ctx):
+    """Glowing faces of the headlamps in car space: (part, centre, unit normal, area, luminance)."""
+    obs, out = objects(ctx), []
+    for name in ("headlamp_L", "headlamp_strip_L", "headlamp_R", "headlamp_strip_R"):
+        obj = obs.get("04_" + name)
+        if obj is None:
+            continue
+        lum, verts = emission_of(obj.data.materials[0]), obj.data.vertices
+        for face in obj.data.faces:
+            n = face_normal(verts, face)
+            area = math.sqrt(sum(c * c for c in n)) / 2
+            centre = tuple(sum(verts[i][k] for i in face) / len(face) + obj.location[k] for k in range(3))
+            out.append((name, centre, tuple(c / (2 * area) for c in n), area, lum))
+    return out
+
+
+def trail_map(ctx, frame, fields=None, step=0.05, half=1.2, y_span=(-22.0, -12.1), keep_posts=False):
+    """Calculated image of the glowing lamp faces in the wet road, seen in the pane: GGX with
+    the road roughness at each road point, broadened by the aggregate bump (none in water)
+    and by the face's own angular size, never brighter than Fresnel x source. Pixels behind
+    an opaque profile are dropped unless keep_posts. Returns {pixel at 960x540: {part:
+    linear value after glass and AgX exposure}}. Not a render."""
+    p = U.settings(ctx.get("overrides"), ctx["spec"])
+    to_world, to_car = car_frame(ctx, frame)
+    cx, cy, cz, _ = contract.pose(frame)
+    eye = (cx, -cy, cz)
+    zr = p["road_z"]
+    fields = fields or (lambda x, y: U.road_fields(y, 0.5, 0.5, p, x))
+    faces = [(name, to_world(c), c, n, a, lum) for name, c, n, a, lum in lamp_faces(ctx) if lum > 0]
+    glint = to_world(U.headlamp_local(p)[0])
+    img = (glint[0], glint[1], 2 * zr - glint[2])
+    xc = eye[0] + (eye[2] - zr) / (eye[2] - img[2]) * (img[0] - eye[0])
+    f0 = ((U.ROAD["ior"] - 1) / (U.ROAD["ior"] + 1)) ** 2
+    out = {}
+    for i in range(-round(half / step), round(half / step) + 1):
+        x = xc + i * step
+        for j in range(round((y_span[1] - y_span[0]) / step) + 1):
+            y = y_span[0] + j * step
+            road = (x, y, zr)
+            fl = fields(x, y)
+            alpha = fl["roughness"] ** 2
+            wo = _unit(tuple(e - r for e, r in zip(eye, road)))
+            values = {}
+            for name, fc, centre, n, area, lum in faces:
+                d = [f - r for f, r in zip(fc, road)]
+                dist = math.sqrt(sum(c * c for c in d))
+                wi = [c / dist for c in d]
+                cos_e = -sum(a * b for a, b in zip(n, wi))
+                if cos_e <= 0 or wi[2] <= 0 or blocked(centre, to_car(road)):
+                    continue
+                src = math.sqrt(area * cos_e / math.pi) / dist
+                sig = BUMP_SIGMA * (1 - fl.get("water", 0.0))
+                a = math.sqrt(alpha * alpha + sig * sig + src * src)
+                h = _unit(tuple(p_ + q for p_, q in zip(wi, wo)))
+                a2 = a * a
+                dterm = a2 / (math.pi * (h[2] ** 2 * (a2 - 1) + 1) ** 2)
+                fres = f0 + (1 - f0) * (1 - max(0.0, sum(p_ * q for p_, q in zip(wo, h)))) ** 5
+
+                def g1(w):
+                    c2 = max(1e-9, w[2] * w[2])
+                    return 2 / (1 + math.sqrt(1 + a2 * (1 - c2) / c2))
+                brdf = dterm * fres * g1(wi) * g1(wo) / (4 * wi[2] * wo[2])
+                value = min(brdf * lum * area * cos_e * wi[2] / dist ** 2, fres * lum)
+                values[name] = values.get(name, 0.0) + value
+            if not values:
+                continue
+            u, v = uv(frame, road)
+            if 0 <= u <= 1 and 0 <= v <= 1 and (keep_posts or post_band(frame, u) is None):
+                cell = out.setdefault((int(u * W), int(v * H)), {})
+                for name, value in values.items():
+                    cell[name] = max(cell.get(name, 0.0), value * GLASS_RT * EXPOSURE)
+    return out
+
+
+def trail_runs(tmap, threshold=0.03):
+    """Lit pixels, vertical extent, separate vertical runs and peak of a trail map."""
+    lit = {k: sum(v.values()) for k, v in tmap.items() if sum(v.values()) >= threshold}
+    if not lit:
+        return dict(px=0, length=0, runs=[], peak=0.0, x=None, y=None)
+    rows = sorted({k[1] for k in lit})
+    runs, start = [], rows[0]
+    for a, b in zip(rows, rows[1:] + [None]):
+        if b != a + 1:
+            runs.append(a - start + 1)
+            start = b
+    xs = [k[0] for k in lit]
+    return dict(px=len(lit), length=rows[-1] - rows[0] + 1, runs=runs, peak=max(lit.values()),
+                x=(min(xs), max(xs)), y=(rows[0], rows[-1]))
+
+
+def trail_part(tmap, part, threshold=0.03):
+    """Centre, main-axis angle (degrees, 90 = vertical) and length of one part's image."""
+    pts = [(k, v[part]) for k, v in tmap.items() if v.get(part, 0.0) >= threshold]
+    if not pts:
+        return None
+    w = sum(v for _, v in pts)
+    mx = sum(k[0] * v for k, v in pts) / w
+    my = sum(k[1] * v for k, v in pts) / w
+    sxx = sum((k[0] - mx) ** 2 * v for k, v in pts) / w
+    syy = sum((k[1] - my) ** 2 * v for k, v in pts) / w
+    sxy = sum((k[0] - mx) * (k[1] - my) * v for k, v in pts) / w
+    lam = (sxx + syy) / 2 + math.sqrt(((sxx - syy) / 2) ** 2 + sxy ** 2)
+    return dict(centre=(mx, my), angle=abs(0.5 * math.degrees(math.atan2(2 * sxy, sxx - syy))),
+                length=4 * math.sqrt(lam), peak=max(v for _, v in pts))
+
+
+def with_round2_road(fn):
+    """Evaluate fn with the round-2 road: dry asphalt roughness 0.24, no puddle or packed ruts."""
+    saved = U.ROAD["roughness"]["dry"]
+    U.ROAD["roughness"]["dry"] = ROUND2_ROAD["dry"]
+    try:
+        return fn(lambda ctx: (lambda x, y: U.road_fields(y, 0.5, 0.5, U.settings(ctx.get("overrides"), ctx["spec"]))))
+    finally:
+        U.ROAD["roughness"]["dry"] = saved
 
 
 # ---------------------------------------------------------------------------- tests
@@ -1364,11 +1601,12 @@ class Round2(unittest.TestCase):
         kinds = {n.bl_idname for n in mat.node_tree.nodes}
         self.assertIn("ShaderNodeNewGeometry", kinds, "world position: stable metres")
         self.assertNotIn("ShaderNodeTexCoord", kinds)
-        for y in (p["road_y"][0] + 0.05 * i for i in range(281)):
-            for edge in (0.0, 0.35, 0.5, 1.0):
-                for grain in (0.0, 0.5, 1.0):
-                    env = {"position": (7.0, y, p["road_z"]), "noise": {"04 edge noise": edge, "04 grain noise": grain}}
-                    ref = U.road_fields(y, edge, grain, p)
+        # round 3: the road also depends on x (puddle, packed stretch); sweep both
+        for x in (-8.0, 1.6, 2.3, 3.55, 3.9, 6.6, 9.0):
+            for y in (p["road_y"][0] + 0.05 * i for i in range(0, 281, 2)):
+                for edge, grain in ((0.0, 0.0), (0.35, 1.0), (0.5, 0.5), (1.0, 0.0)):
+                    env = {"position": (x, y, p["road_z"]), "noise": {"04 edge noise": edge, "04 grain noise": grain}}
+                    ref = U.road_fields(y, edge, grain, p, x)
                     self.assertAlmostEqual(principled_value(mat, "Base Color", env), ref["albedo"], 12)
                     self.assertAlmostEqual(principled_value(mat, "Roughness", env), ref["roughness"], 12)
 
@@ -1473,6 +1711,124 @@ class Round2(unittest.TestCase):
         self.assertEqual(min(dist, key=dist.get), 199)
 
 
+class Round3(unittest.TestCase):
+    def test_drive_runs_on_to_432(self):
+        """Two keys, linear extrapolation: no stop at 288, no restart after the gesture."""
+        obs = objects(FINAL)
+        root = obs["04_car"]
+        p = U.settings(None, SPEC2)
+        xs = [channel(root, "location", 0, f) for f in range(1, 433)]
+        for f, x in zip(range(1, 433), xs):
+            self.assertAlmostEqual(x, -15.5 + (f - 1) * 20 / (3.6 * 60), 9)
+            self.assertAlmostEqual(x, contract_car_origin(f)[0], 9)
+            self.assertAlmostEqual(channel(root, "location", 1, f), -24.25, 12)
+            self.assertAlmostEqual(channel(root, "location", 2, f), -0.45, 12)
+        steps = [b - a for a, b in zip(xs, xs[1:])]
+        self.assertLess(max(steps) - min(steps), 1e-9, "constant speed through 288 -> 289")
+        for f in (1, 288, 289, 352, 432):
+            for i, side in enumerate("LR"):
+                lens = apply(world_matrix(obs[f"04_headlamp_{side}"], f), (0, 0, 0))
+                want = U.car_to_world(U.GLINT_LOCAL[i], f, p, SPEC2)
+                self.assertLess(math.dist(lens, want), 1e-9)
+                self.assertLess(math.dist(lens, tuple(o + g for o, g in zip(contract_car_origin(f), U.GLINT_LOCAL[i]))),
+                                1e-9)
+        wheel = obs["04_wheel_FL"]
+        spin = [channel(wheel, "rotation_euler", 1, f) for f in (287, 288, 289)]
+        self.assertAlmostEqual(spin[2] - spin[1], spin[1] - spin[0], 12)
+
+    def test_closeup_camera_matches_extension(self):
+        self.assertEqual(closeup_camera(288)[0], contract.pose(288)[:3])
+        self.assertAlmostEqual(closeup_camera(432)[3], 51.0, 12)
+        if extension is None:
+            self.skipTest("first-round base: core/extension.py absent, formulas from tasks/round-three used")
+        for f in range(1, 433):
+            mine, ref = closeup_camera(f), extension.camera_at(f)
+            self.assertLess(math.dist(mine[0], ref[0]), 1e-12)
+            self.assertLess(math.dist(mine[1], ref[1]), 1e-12)
+            self.assertAlmostEqual(mine[2], ref[2], 12)
+            self.assertAlmostEqual(mine[3], ref[3], 12)
+        for f in (300, 352, 432):
+            cu, cv = extension.project_uv(f, CLOSEUP["H"])
+            for du, dv in ((0, 0), (0.004, -0.003), (0.47 - cu, 0.47 - cv)):
+                a, b = sphere_ray(f, cu + du, cv + dv), extension.reflection_ray(f, cu + du, cv + dv)
+                self.assertEqual(a is None, b is None, (f, du, dv))
+                if a is not None:
+                    self.assertLess(math.dist(a[0], b[0]) + math.dist(a[1], b[1]), 1e-12)
+
+    def test_road_water_rim_packed(self):
+        p = U.settings(None, SPEC2)
+        pud, st = U.ROAD["puddle"], U.ROAD["packed"]
+        centre = U.road_fields(pud["y"], 0.5, 0.5, p, pud["x"])
+        self.assertEqual(centre["water"], 1.0)
+        self.assertAlmostEqual(centre["roughness"], U.ROAD["roughness"]["water"], 12)
+        edge = U.road_fields(pud["y"], 0.5, 0.5, p, pud["x"] + pud["ax"] * (1 + pud["rim"] / pud["ay"] / 2))
+        self.assertGreater(edge["rim"], 0.5, "rough slush rim around the water")
+        self.assertGreater(edge["roughness"], 0.5)
+        k = U.ROAD["roughness"]
+        self.assertTrue(k["water"] < k["rut"] < k["dry"] < k["rim"] < k["packed"])
+        rut = p["road_y"][0] + 3.5 * 2 + 1.75 - U.WHEEL_LOCAL[0][1]         # lane 3 inner rut
+        inside = U.road_fields(rut, 0.5, 0.5, p, (st["x0"] + st["x1"]) / 2)
+        outside = U.road_fields(rut, 0.5, 0.5, p, st["x1"] + 2.0)
+        self.assertGreater(inside["packed"], 0.99)
+        self.assertGreater(inside["roughness"], 0.85, "matte packed snow in the rut")
+        self.assertLess(outside["roughness"], 0.1, "wet rut beyond the stretch")
+        between = U.road_fields(rut + 0.78, 0.5, 0.5, p, (st["x0"] + st["x1"]) / 2)
+        self.assertEqual(between["packed"], 0.0, "only the ruts are packed")
+        self.assertEqual(U.road_fields(-12.2, 0.5, 0.5, p, 2.3)["snow"], 1.0, "front snow edge kept")
+        mat = next(m for m in FINAL["bpy"].data.materials if m.name == "04_asphalt")
+        bump = next(n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeBump")
+        link = next(a for a, b in mat.node_tree.links if b is bump.inputs["Strength"])
+        for x, want in ((pud["x"], 0.0), (pud["x"] + 5, U.ROAD["bump"])):
+            env = {"position": (x, pud["y"], p["road_z"]), "noise": {"04 edge noise": 0.5, "04 grain noise": 0.5}}
+            self.assertAlmostEqual(evaluate(mat.node_tree, link, env), want, 12, "no relief under standing water")
+
+    def test_trail_changes_with_the_surface(self):
+        """Calculated: continuous on wet asphalt, sharper on water, broken on packed snow."""
+        grid = dict(step=0.05, half=0.9, y_span=(-20.5, -13.5))
+        wet = trail_runs(trail_map(FINAL, 115, **grid))
+        water = trail_runs(trail_map(FINAL, 173, **grid))
+        packed = trail_runs(trail_map(FINAL, 205, **grid))
+        self.assertGreater(wet["length"], 25)
+        self.assertGreaterEqual(max(wet["runs"]), 0.9 * wet["length"], "continuous trail on wet asphalt")
+        self.assertGreater(water["peak"], 2 * wet["peak"], "water mirrors the lamps sharply")
+        self.assertGreaterEqual(sum(r >= 4 for r in packed["runs"]), 3, "packed snow ruts cut the trail")
+        self.assertLess(packed["peak"], wet["peak"], "light dies into the matte ruts")
+
+    def test_power_unchanged(self):
+        """The surface carries the change; lamp power stays as in round 2."""
+        p = U.settings(None, SPEC2)
+        self.assertEqual((p["headlamp_radiance"], p["strip_radiance"], p["beam_power_w"]), (40.0, 120.0, 150.0))
+        self.assertEqual((p["lamp_globe_radiance"], p["lamp_power_w"], p["lamp_kelvin"]), (3.0, 6.0, 2200.0))
+
+    def test_car_in_the_sphere(self):
+        """Calculated, ideal mirror: a few pixels through the right pane, then behind the profile."""
+        p = U.settings(None, SPEC2)
+        for f, visible in ((352, True), (432, False)):
+            car = U.car_origin(f, p, SPEC2)
+            img = ball_image(f, (car[0], car[1], car[2] + 0.6))
+            self.assertLess(img["error"], 1e-6)
+            self.assertEqual(img["clear"], visible, f)
+        front = ball_image(352, U.car_to_world((2.27, 0.0, 0.68), 352, p, SPEC2))["uv"]
+        rear = ball_image(352, U.car_to_world((-2.27, 0.0, 0.68), 352, p, SPEC2))["uv"]
+        self.assertLess(px(front, rear), 6.0, "too small for a second, readable car")
+        self.assertNotIn("04_car_sphere", objects(FINAL))
+
+    def test_sphere_zone_free_at_432(self):
+        """No lantern globe within 35 px of (0.47, 0.47) in the sphere at 400..432."""
+        for layout, expect_free in ((None, True), (ROUND2_LAYOUT, False)):
+            p = U.settings(layout, SPEC2)
+            nearest = 1e9
+            for f in (400, 416, 432):
+                for x, y, z in U.lamp_sites(p):
+                    if abs(x) > 30:
+                        continue
+                    img = ball_image(f, (x, y, z + p["lamp_height"] + U.GLOBE_RADIUS))
+                    if img["clear"]:
+                        nearest = min(nearest, px(img["uv"], (0.47, 0.47)))
+            with self.subTest(layout="round 2" if layout else "round 3"):
+                self.assertEqual(nearest > 35.0, expect_free, nearest)
+
+
 def terrace_clearance(rows):
     """Height at the terrace edge y=-8 of the ray from the glass to the near headlamp."""
     out = []
@@ -1482,6 +1838,101 @@ def terrace_clearance(rows):
             _, zg = glass_hit(f, p)
             out.append(zg + (-8.0 / p[1]) * (p[2] - zg))
     return out
+
+
+def side_fragment(ctx, frame):
+    """Visible px^2 of the near diffuser's side return (faces turned to +Y), posts included."""
+    part = next(e for e in emitters(ctx) if e["name"] == "headlamp_L")
+    side = dict(part, samples=[s for s in part["samples"] if s[1][1] > 0.9])
+    return look(ctx, frame, [side])["headlamp_L"]["px2"]
+
+
+def report_round3():
+    p = U.settings(None, SPEC2)
+    pud, st = U.ROAD["puddle"], U.ROAD["packed"]
+    print(f"ROUND 3 | close-up camera from {'core/extension.py' if extension else 'tasks/round-three formulas'}; "
+          f"car x = -15.5 + (f-1)*20/(3.6*60), y -24.25, z -0.45, keys 1 and 288, linear beyond")
+    print(f"road: wet asphalt roughness {U.ROAD['roughness']['dry']} (round 2: {ROUND2_ROAD['dry']}); puddle centre "
+          f"({pud['x']}, {pud['y']}) half {pud['ax']} x {pud['ay']} m, rim {pud['rim']} m; packed-snow ruts x "
+          f"{st['x0']}..{st['x1']}; lanterns near x0 {p['lamp_x0']} / far x0 {p['lamp_far_x0']} every "
+          f"{p['lamp_far_spacing']} m (round 2: x0 2, far stagger 10)")
+    print("CALCULATION, not a render: positions from the contract camera; trail = GGX estimate of the glowing faces in "
+          "the road, value = linear after glass 0.074 and -1.05 EV, visible >= 0.03")
+    grid = dict(step=0.05, half=1.0, y_span=(-21.0, -12.5))
+    before = with_round2_road(lambda make: {f: trail_runs(trail_map(FINAL, f, make(FINAL), **grid))
+                                            for f in ACCEPT if f <= 279})
+    print("frame   t s  car x   glint L px (960)  speed px/f  dspeed | trail road x,y  m/s | before len/runs/peak"
+          "        after len/runs/peak         | side px2")
+    for f in ACCEPT:
+        car = U.car_origin(f, p, SPEC2)[0]
+        head = f"{f:5d} {(f - 1) / 60:5.3f} {car:7.3f} "
+        if f <= 279:
+            g = [uv(k, U.headlamps(k, p, SPEC2)[0]) for k in (f - 1, f, f + 1)]
+            sp0, sp1 = (g[1][0] - g[0][0]) * W, (g[2][0] - g[1][0]) * W
+            glint = f"({g[1][0] * W:6.1f},{g[1][1] * H:5.1f})"
+            tm = trail_map(FINAL, f, **grid)
+            after = trail_runs(tm)
+            def road_point(k_):
+                eye, img = contract.pose(k_), U.headlamps(k_, p, SPEC2)[0]
+                s = (eye[2] - p["road_z"]) / (eye[2] - (2 * p["road_z"] - img[2]))
+                return eye[0] + s * (img[0] - eye[0]), -eye[1] + s * (img[1] + eye[1])
+            road, ahead = road_point(f), road_point(f + 1)
+            b = before[f]
+            print(head + f"{glint:17s} {sp1:6.2f}  {sp1 - sp0:+6.3f} | ({road[0]:6.2f},{road[1]:6.2f}) "
+                  f"{(ahead[0] - road[0]) * 60:4.2f} | "
+                  f"{b['length']:3d}/{len(b['runs'])}/{b['peak']:5.2f} {str(b['runs'])[:14]:14s} "
+                  f"{after['length']:3d}/{len(after['runs'])}/{after['peak']:5.2f} {str(after['runs'])[:16]:16s} | "
+                  f"{side_fragment(FINAL, f):5.1f}")
+        elif f <= 342:
+            eye = closeup_camera(f)[0]
+            g = project_any(f, U.headlamps(f, p, SPEC2)[0], plane=0.0)
+            print(head + f"camera outside, glint in the pane at u {g[0]:.3f}: off screen right; car keeps "
+                  f"+{U.car_origin(f, p, SPEC2)[0] - U.car_origin(f - 1, p, SPEC2)[0]:.4f} m per frame, no restart")
+        else:
+            img = ball_image(f, (car, p["lane_y"], p["road_z"] + 0.6))
+            fr = ball_image(f, U.car_to_world((2.27, 0.0, 0.68), f, p, SPEC2))["uv"]
+            rr = ball_image(f, U.car_to_world((-2.27, 0.0, 0.68), f, p, SPEC2))["uv"]
+            where = "clear glass" if img["clear"] else f"profile/wall at x {img['cross'][0]:.2f}"
+            print(head + f"camera inside; car in the sphere at uv ({img['uv'][0]:.4f},{img['uv'][1]:.4f}) "
+                  f"= px ({img['uv'][0] * W:.1f},{img['uv'][1] * H:.1f}), length {px(fr, rr):.1f} px, path {where}")
+    print("\ntwo short reflections (calculated, per glowing part; angle 90 = vertical streak)")
+    for f in (81, 115, 173, 205):
+        tm = trail_map(FINAL, f, **grid)
+        parts = {name: trail_part(tm, name) for name in ("headlamp_L", "headlamp_strip_L", "headlamp_R")}
+        cells = [f"{n.replace('headlamp_', '')}: ({v['centre'][0]:.0f},{v['centre'][1]:.0f}) {v['angle']:.0f} deg "
+                 f"{v['length']:.0f} px peak {v['peak']:.2f}" for n, v in parts.items() if v]
+        pair = ""
+        if parts["headlamp_L"] and parts["headlamp_R"]:
+            (x1, y1), (x2, y2) = parts["headlamp_L"]["centre"], parts["headlamp_R"]["centre"]
+            angle = math.degrees(math.atan2(y1 - y2, x2 - x1))
+            pair = f" | L->R offset {math.hypot(x2 - x1, y2 - y1):.1f} px at {angle:.0f} deg"
+        print(f"{f:5d}  " + " | ".join(cells) + pair)
+    print("\ncar in the sphere, ideal mirror (calculation): frames with a clear path through the right pane")
+    seen = []
+    for f in range(343, 433, 3):
+        car = U.car_origin(f, p, SPEC2)
+        img = ball_image(f, (car[0], car[1], car[2] + 0.6))
+        if img["clear"]:
+            seen.append(f)
+    print(f"   clear on sampled frames {seen[0]}..{seen[-1]}; afterwards the reflected ray meets the x=4.8 profile")
+    for layout, label in ((ROUND2_LAYOUT, "round 2 lanterns"), (None, "round 3 lanterns")):
+        q = U.settings(layout, SPEC2)
+        best = (1e9, None)
+        for f in (400, 416, 432):
+            for x, y, z in U.lamp_sites(q):
+                if abs(x) <= 30:
+                    img = ball_image(f, (x, y, z + q["lamp_height"] + U.GLOBE_RADIUS))
+                    if img["clear"]:
+                        best = min(best, (px(img["uv"], (0.47, 0.47)), (f, x, y)), key=lambda b: b[0])
+        print(f"   {label}: nearest globe to (0.47,0.47) at 400..432: {best[0]:.1f} px (frame {best[1][0]}, "
+              f"lantern x {best[1][1]:+.0f} y {best[1][2]})")
+    print("\nlanterns against headlamps, main camera (calculated weight = px^2 x luminance)")
+    parts = emitters(FINAL)
+    for f in (81, 115, 173, 199, 208, 279):
+        row = look(FINAL, f, parts)
+        car = sum(v["weight"] for k, v in row.items() if k.startswith("headlamp"))
+        print(f"   {f}: globe/car {loudest_globe(FINAL, f)[1] / car if car else float('nan'):.2f}")
+    print()
 
 
 def report_round2():
@@ -1582,6 +2033,7 @@ def report():
 
 if __name__ == "__main__":
     if "--report" in sys.argv:
+        report_round3()
         report_round2()
         report()
     else:

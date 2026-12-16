@@ -12,6 +12,10 @@ import bpy, touch the camera, world, render settings or other collections, and u
 bpy.ops. Round 2: the drive is read from spec["continuity"]["street"] when present (the
 same values stay here as the fallback for the first-round base), the headlamps wrap
 round the corner with a thin edge strip, and the road is wet with darker wheel ruts.
+Round 3: the two keys run on linearly through the 289-432 close-up; under the headlamp
+image the wet asphalt meets a small puddle with a rough slush rim and then a stretch of
+matte packed-snow ruts, so the reflection changes as the car moves; lanterns are moved
+so none shows in the gold sphere near (0.47, 0.47) at frame 432.
 """
 import math
 
@@ -46,7 +50,9 @@ PARAMS = {
     "lamp_globe_radiance": 3.0,    # quieter visible globe, still 2200 K
     "lamp_height": 3.8,            # pole height above the sidewalk
     "lamp_spacing": 20.0,
-    "lamp_x0": 2.0,                # near-side lantern positions are lamp_x0 + k*spacing
+    "lamp_x0": -7.0,               # near-side lanterns at lamp_x0 + k*spacing
+    "lamp_far_x0": 10.0,           # far-side lanterns at lamp_far_x0 + k*lamp_far_spacing; None for
+    "lamp_far_spacing": 26.0,      # the first-round half-spacing stagger. Keeps the ball zone free.
     "lamp_x_limit": 62.0,
     "lamp_y": (-11.4, -26.6),      # near and far sidewalk, 0.6 m behind each curb
 }
@@ -57,11 +63,19 @@ STREET_KEYS = ("car_x_frame1", "speed_kmh", "direction", "lane_y", "road_z", "cu
 ROAD = {
     "rut_core": 0.10, "rut_edge": 0.28, "rut_wobble": 0.16,
     "snow_margin": 0.42, "snow_jitter": 0.50, "snow_soft": 0.05,
-    "albedo": {"dry": 0.042, "rut": 0.020, "snow": 0.55, "grain": 0.02},
-    "roughness": {"dry": 0.24, "rut": 0.06, "snow": 0.85, "grain": 0.08},
+    "albedo": {"dry": 0.042, "rut": 0.020, "snow": 0.55, "grain": 0.02,
+               "water": 0.015, "rim": 0.12, "packed": 0.45},
+    "roughness": {"dry": 0.16, "rut": 0.06, "snow": 0.85, "grain": 0.08,
+                  "water": 0.02, "rim": 0.60, "packed": 0.90},
     "ior": 1.33,                   # water film
     "edge_scale": 0.35,            # ragged edges, noise per metre
     "grain_scale": 18.0,           # aggregate, noise per metre
+    "bump": 0.15,                  # aggregate relief; none under standing water
+    # Round 3, on the path of the headlamp image in the road (y about -16.8): a shallow
+    # puddle with a rough slush rim where the trail passes near frame 173, then a stretch
+    # where the ruts are packed matte snow (frames about 189-225). World metres.
+    "puddle": {"x": 2.3, "y": -16.9, "ax": 1.3, "ay": 0.7, "rim": 0.12, "soft": 0.03, "jitter": 0.12},
+    "packed": {"x0": 3.7, "x1": 6.7, "soft": 0.3, "jitter": 0.4},
 }
 
 # Car in its own frame: origin on the road under the car centre, +X forward, +Y left.
@@ -188,14 +202,18 @@ def wheel_angle(frame, p, spec):
 
 
 def lamp_sites(p):
-    """(x, y, z_base) of every lantern; the far row is staggered by half a spacing."""
+    """(x, y, z_base) of every lantern. Near row from lamp_x0 every lamp_spacing; far row
+    from lamp_far_x0 every lamp_far_spacing (first round: half a spacing after the near row)."""
     sites = []
     z = p["road_z"] + p["curb"]
-    for row, y in enumerate(p["lamp_y"]):
-        start = p["lamp_x0"] + row * p["lamp_spacing"] / 2
-        k_lo = math.ceil((-p["lamp_x_limit"] - start) / p["lamp_spacing"])
-        k_hi = math.floor((p["lamp_x_limit"] - start) / p["lamp_spacing"])
-        sites += [(start + k * p["lamp_spacing"], y, z) for k in range(k_lo, k_hi + 1)]
+    far_spacing = p.get("lamp_far_spacing") or p["lamp_spacing"]
+    far_start = p.get("lamp_far_x0")
+    if far_start is None:
+        far_start = p["lamp_x0"] + p["lamp_spacing"] / 2
+    for (start, spacing), y in zip(((p["lamp_x0"], p["lamp_spacing"]), (far_start, far_spacing)), p["lamp_y"]):
+        k_lo = math.ceil((-p["lamp_x_limit"] - start) / spacing)
+        k_hi = math.floor((p["lamp_x_limit"] - start) / spacing)
+        sites += [(start + k * spacing, y, z) for k in range(k_lo, k_hi + 1)]
     return sites
 
 
@@ -229,8 +247,27 @@ def _ease(x):
     return x * x * (3.0 - 2.0 * x)
 
 
-def road_fields(y, edge_noise, grain_noise, p):
-    """Wet rut, curb slush, albedo and roughness of the carriageway at world y (metres).
+def _road_patches(x, y, edge_noise, grain_noise, r):
+    """Puddle water, its rough slush rim and the packed-snow rut stretch at world (x, y).
+    Same operations, in the same order, as the shader nodes."""
+    pud, st = r["puddle"], r["packed"]
+    dx = (x - pud["x"]) * (1.0 / pud["ax"])
+    dy = (y - pud["y"]) * (1.0 / pud["ay"])
+    q = math.sqrt(dx * dx + dy * dy) + (grain_noise * pud["jitter"] + -pud["jitter"] / 2)
+    s = 1.0 / (2 * pud["soft"])
+    water = 1.0 - _ease(q * s + (0.5 - s))
+    rim_q = 1.0 + pud["rim"] / min(pud["ax"], pud["ay"])
+    rim = (1.0 - _ease(q * s + (0.5 - rim_q * s))) - water
+    jit = edge_noise * st["jitter"] + -st["jitter"] / 2
+    s2 = 1.0 / (2 * st["soft"])
+    inside = ((1.0 - _ease((jit - x) * s2 + (st["x0"] * s2 + 0.5)))
+              * (1.0 - _ease((x - jit) * s2 + (0.5 - st["x1"] * s2))))
+    return water, rim, inside
+
+
+def road_fields(y, edge_noise, grain_noise, p, x=None):
+    """Wet rut, curb slush, puddle, packed snow, albedo and roughness of the carriageway at
+    world (x, y) in metres. Without x the round-3 puddle and packed stretch are left out.
 
     edge_noise and grain_noise are the 0..1 noise values the shader samples at the same
     world position (scales ROAD["edge_scale"], ROAD["grain_scale"] per metre). The ruts sit
@@ -245,12 +282,19 @@ def road_fields(y, edge_noise, grain_noise, p):
     curb = min(y - road_lo, road_hi - y)
     margin = edge_noise * r["snow_jitter"] + r["snow_margin"] - r["snow_jitter"] / 2
     snow = 1.0 - _ease((curb - margin) / (2 * r["snow_soft"]) + 0.5)
-    a, k = r["albedo"], r["roughness"]
-    albedo = (wet * (a["rut"] - a["dry"]) + a["dry"] - a["grain"] / 2
-              + snow * (a["snow"] - a["dry"]) + grain_noise * a["grain"])
-    rough = (wet * (k["rut"] - k["dry"]) + k["dry"] - k["grain"] / 2
-             + snow * (k["snow"] - k["dry"]) + grain_noise * k["grain"])
-    return dict(wet=wet, snow=snow, albedo=albedo, roughness=min(1.0, max(0.0, rough)))
+    water, rim, inside = (0.0, 0.0, 0.0) if x is None else _road_patches(x, y, edge_noise, grain_noise, r)
+    packed = wet * inside
+
+    def layered(c):
+        v = wet * (c["rut"] - c["dry"]) + c["dry"]
+        v = snow * (c["snow"] - c["dry"]) + v
+        for mask, key in ((packed, "packed"), (water, "water"), (rim, "rim")):
+            v = mask * (c[key] - v) + v
+        return (grain_noise * c["grain"] + v) + -c["grain"] / 2
+
+    albedo, rough = layered(r["albedo"]), layered(r["roughness"])
+    return dict(wet=wet, snow=snow, packed=packed, water=water, rim=rim, albedo=albedo,
+                roughness=min(1.0, max(0.0, rough)))
 
 
 # ------------------------------------------------------------------------- geometry
@@ -541,19 +585,20 @@ def _noise(tree, vector, scale, detail, label):
 
 def _asphalt(bpy, p):
     """Wet carriageway: road_fields() as nodes. World position, so the pattern is fixed in
-    metres whatever the pivot; darker glossy ruts, ragged slush at the curbs, aggregate
-    bump that a grazing beam picks out."""
-    r, a, k = ROAD, ROAD["albedo"], ROAD["roughness"]
+    metres whatever the pivot; darker glossy ruts, ragged slush at the curbs, a puddle with
+    a rough rim, a stretch of packed-snow ruts, aggregate bump that a grazing beam picks
+    out and that standing water smooths away."""
+    r = ROAD
     road_lo, road_hi = p["road_y"]
     lane = (road_hi - road_lo) / 4
-    mat, tree, bsdf = _principled(bpy, PREFIX + "asphalt", (a["dry"],) * 3, k["dry"])
+    mat, tree, bsdf = _principled(bpy, PREFIX + "asphalt", (r["albedo"]["dry"],) * 3, r["roughness"]["dry"])
     _set_input(bsdf, ("IOR",), r["ior"])
     geo = tree.nodes.new("ShaderNodeNewGeometry")
     xyz = tree.nodes.new("ShaderNodeSeparateXYZ")
     tree.links.new(geo.outputs["Position"], xyz.inputs["Vector"])
     edge = _noise(tree, geo.outputs["Position"], r["edge_scale"], 2.0, "04 edge noise")
     grain = _noise(tree, geo.outputs["Position"], r["grain_scale"], 6.0, "04 grain noise")
-    y = xyz.outputs["Y"]
+    x, y = xyz.outputs["X"], xyz.outputs["Y"]
     from_lo = _math(tree, "SUBTRACT", y, road_lo)
     centre = _math(tree, "SUBTRACT", _math(tree, "MODULO", from_lo, lane), lane / 2)
     d = _math(tree, "ABSOLUTE", _math(tree, "SUBTRACT", _math(tree, "ABSOLUTE", centre), WHEEL_LOCAL[0][1]))
@@ -564,16 +609,33 @@ def _asphalt(bpy, p):
     margin = _math(tree, "MULTIPLY_ADD", edge, r["snow_jitter"], r["snow_margin"] - r["snow_jitter"] / 2)
     snow = _fall(tree, _math(tree, "MULTIPLY_ADD", _math(tree, "SUBTRACT", curb, margin),
                              1.0 / (2 * r["snow_soft"]), 0.5))
-    albedo = _math(tree, "MULTIPLY_ADD", wet, a["rut"] - a["dry"], a["dry"] - a["grain"] / 2)
-    albedo = _math(tree, "MULTIPLY_ADD", snow, a["snow"] - a["dry"], albedo)
-    albedo = _math(tree, "MULTIPLY_ADD", grain, a["grain"], albedo)
-    rough = _math(tree, "MULTIPLY_ADD", wet, k["rut"] - k["dry"], k["dry"] - k["grain"] / 2)
-    rough = _math(tree, "MULTIPLY_ADD", snow, k["snow"] - k["dry"], rough)
-    rough = _math(tree, "MULTIPLY_ADD", grain, k["grain"], rough, clamp=True)
-    tree.links.new(albedo, bsdf.inputs["Base Color"])
-    tree.links.new(rough, bsdf.inputs["Roughness"])
+    pud, st = r["puddle"], r["packed"]
+    dx = _math(tree, "MULTIPLY", _math(tree, "SUBTRACT", x, pud["x"]), 1.0 / pud["ax"])
+    dy = _math(tree, "MULTIPLY", _math(tree, "SUBTRACT", y, pud["y"]), 1.0 / pud["ay"])
+    q = _math(tree, "SQRT", _math(tree, "ADD", _math(tree, "MULTIPLY", dx, dx), _math(tree, "MULTIPLY", dy, dy)))
+    q = _math(tree, "ADD", q, _math(tree, "MULTIPLY_ADD", grain, pud["jitter"], -pud["jitter"] / 2))
+    s = 1.0 / (2 * pud["soft"])
+    water = _fall(tree, _math(tree, "MULTIPLY_ADD", q, s, 0.5 - s))
+    rim_q = 1.0 + pud["rim"] / min(pud["ax"], pud["ay"])
+    rim = _math(tree, "SUBTRACT", _fall(tree, _math(tree, "MULTIPLY_ADD", q, s, 0.5 - rim_q * s)), water)
+    jit = _math(tree, "MULTIPLY_ADD", edge, st["jitter"], -st["jitter"] / 2)
+    s2 = 1.0 / (2 * st["soft"])
+    inside = _math(tree, "MULTIPLY",
+                   _fall(tree, _math(tree, "MULTIPLY_ADD", _math(tree, "SUBTRACT", jit, x), s2, st["x0"] * s2 + 0.5)),
+                   _fall(tree, _math(tree, "MULTIPLY_ADD", _math(tree, "SUBTRACT", x, jit), s2, 0.5 - st["x1"] * s2)))
+    packed = _math(tree, "MULTIPLY", wet, inside)
+
+    def layered(c, clamp):
+        v = _math(tree, "MULTIPLY_ADD", wet, c["rut"] - c["dry"], c["dry"])
+        v = _math(tree, "MULTIPLY_ADD", snow, c["snow"] - c["dry"], v)
+        for mask, key in ((packed, "packed"), (water, "water"), (rim, "rim")):
+            v = _math(tree, "MULTIPLY_ADD", mask, _math(tree, "SUBTRACT", c[key], v), v)
+        return _math(tree, "ADD", _math(tree, "MULTIPLY_ADD", grain, c["grain"], v), -c["grain"] / 2, clamp=clamp)
+
+    tree.links.new(layered(r["albedo"], False), bsdf.inputs["Base Color"])
+    tree.links.new(layered(r["roughness"], True), bsdf.inputs["Roughness"])
     bump = tree.nodes.new("ShaderNodeBump")
-    bump.inputs["Strength"].default_value = 0.15
+    tree.links.new(_math(tree, "MULTIPLY_ADD", water, -r["bump"], r["bump"]), bump.inputs["Strength"])
     bump.inputs["Distance"].default_value = 0.004
     tree.links.new(grain, bump.inputs["Height"])
     tree.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
