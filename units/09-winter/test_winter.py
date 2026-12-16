@@ -132,7 +132,7 @@ NODE_SPECS = {
                                   ("Alpha", V), ("Normal", VEC), ("Weight", V), ("Subsurface Weight", V),
                                   ("Specular IOR Level", V), ("Transmission Weight", V),
                                   ("Coat Weight", V), ("Sheen Weight", V), ("Emission Color", COL),
-                                  ("Emission Strength", V)], [("BSDF", SH)]),
+                                  ("Emission Strength", V), ("Specular Tint", COL)], [("BSDF", SH)]),
     "ShaderNodeBsdfTranslucent": ([("Color", COL), ("Normal", VEC), ("Weight", V)], [("BSDF", SH)]),
     "ShaderNodeMixShader": ([("Fac", V), ("Shader", SH, "Shader"), ("Shader", SH, "Shader_001")],
                             [("Shader", SH)]),
@@ -160,7 +160,7 @@ SHADER_ONLY = {"ShaderNodeOutputMaterial", "ShaderNodeBsdfPrincipled", "ShaderNo
                "ShaderNodeMixShader", "ShaderNodeAttribute", "ShaderNodeValToRGB", "ShaderNodeValue",
                "ShaderNodeBlackbody", "ShaderNodeEmission", "ShaderNodeTexCoord", "ShaderNodeNewGeometry",
                "ShaderNodeLayerWeight", "ShaderNodeBsdfTransparent"}
-MATH_OPS = {"ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "MULTIPLY_ADD", "SINE", "COSINE", "FRACT",
+MATH_OPS = {"ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "MULTIPLY_ADD", "SINE", "COSINE", "FRACT", "EXPONENT",
             "SQRT", "GREATER_THAN", "LESS_THAN", "MINIMUM", "MAXIMUM", "WRAP", "FLOOR"}
 VECTOR_OPS = {"ADD", "SUBTRACT", "MULTIPLY", "SCALE", "NORMALIZE", "LENGTH", "DOT_PRODUCT", "CROSS_PRODUCT"}
 NAMED_TYPES = {"FLOAT": V, "INT": I, "FLOAT_VECTOR": VEC, "FLOAT_COLOR": COL, "BOOLEAN": B}
@@ -559,8 +559,25 @@ def _math(op, a, b, c, clamp):
          "SINE": lambda: math.sin(a), "COSINE": lambda: math.cos(a), "FRACT": lambda: a - math.floor(a),
          "SQRT": lambda: math.sqrt(a) if a > 0 else 0.0, "GREATER_THAN": lambda: 1.0 if a > b else 0.0,
          "LESS_THAN": lambda: 1.0 if a < b else 0.0, "MINIMUM": lambda: min(a, b),
-         "MAXIMUM": lambda: max(a, b), "FLOOR": lambda: math.floor(a)}[op]()
+         "MAXIMUM": lambda: max(a, b), "FLOOR": lambda: math.floor(a), "EXPONENT": lambda: math.exp(a)}[op]()
     return min(1.0, max(0.0, r)) if clamp else r
+
+
+def point_free(out):
+    """True when an output does not read per-point data (only the frame).
+
+    The flag lives on the socket object itself: id() keys would be reused by
+    the sockets of a later graph once an earlier graph is freed.
+    """
+    flag = out.__dict__.get("_point_free")
+    if flag is None:
+        kind = out.node.bl_idname
+        if kind in ("GeometryNodeInputPosition", "GeometryNodeInputNamedAttribute"):
+            flag = False
+        else:
+            flag = all(point_free(s.link) for s in out.node.inputs if s.link is not None)
+        out._point_free = flag
+    return flag
 
 
 class FieldEval:
@@ -568,6 +585,7 @@ class FieldEval:
 
     def __init__(self, geometry, frame):
         self.geo, self.frame = geometry, frame
+        self.once = {}
 
     def value(self, sock, i):
         v = sock.default_value if sock.link is None else self.output(sock.link, i)
@@ -578,6 +596,14 @@ class FieldEval:
         return v
 
     def output(self, out, i):
+        if point_free(out):
+            key = id(out)
+            if key not in self.once:
+                self.once[key] = self._output(out, i)
+            return self.once[key]
+        return self._output(out, i)
+
+    def _output(self, out, i):
         node, kind = out.node, out.node.bl_idname
         if kind == "ShaderNodeMath":
             a, b, c = (self.value(node.inputs[k], i) for k in range(3))
@@ -692,6 +718,30 @@ def signed_volume(verts, faces):
 # Tests
 # --------------------------------------------------------------------------
 REVIEW_FRAMES = (1, 81, 144, 207, 288)
+CLOSEUP_FRAMES = (279, 288, 289, 320, 342, 343, 352, 372, 408, 432)
+LAST = W.continuity(SPEC)["marks"]["closeup_last"]
+
+
+def eye_at(frame):
+    return W.camera_at(frame, SPEC, CONTRACT.pose)[0]
+
+
+class Viewer:
+    """Camera of one frame for fast in-frame tests (same maths as project_uv)."""
+
+    def __init__(self, frame):
+        self.eye, self.fwd, self.shift, lens, _ = W.camera_at(frame, SPEC, CONTRACT.pose)
+        self.right, self.up = W.camera_axes(self.fwd)
+        self.k = lens / SPEC["camera"]["sensor"]
+
+    def sees(self, p):
+        d = (p[0] - self.eye[0], p[1] - self.eye[1], p[2] - self.eye[2])
+        depth = W._dot(d, self.fwd)
+        if depth <= 0.0:
+            return False
+        u = 0.5 - self.shift + W._dot(d, self.right) * self.k / depth
+        v = 0.5 - W._dot(d, self.up) * self.k * 16.0 / 9.0 / depth
+        return 0.0 <= u <= 1.0 and 0.0 <= v <= 1.0
 
 
 def old_spec():
@@ -728,6 +778,25 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn("mod[", src)                 # no modifier id properties (5.2.5)
         self.assertNotIn("driver_add('modifiers", src)
         self.assertNotIn('driver_add(\'modifiers', src)
+
+    def test_closeup_camera_mirror(self):
+        for f in (1, 100, 288):
+            self.assertEqual(eye_at(f), CONTRACT.pose(f)[:3])
+        want = {279: (0.57699, 0.53509), 288: (0.56547, 0.53354), 352: (0.52440, 0.51641), 432: (0.5, 0.5)}
+        hero = W.hero_ball(SPEC)[0]
+        for f, uv in want.items():
+            got = W.project_uv(f, hero, SPEC, CONTRACT.pose)
+            self.assertAlmostEqual(got[0], uv[0], delta=6e-6)
+            self.assertAlmostEqual(got[1], uv[1], delta=6e-6)
+        ext = ROOT / "core" / "extension.py"
+        if ext.exists():                                  # new base: compare with the shared module
+            sys.path.insert(0, str(ROOT / "core"))
+            import extension
+            worst = max(max(abs(a - b) for a, b in zip(extension.camera_at(f)[0] + extension.camera_at(f)[1],
+                                                       eye_at(f) + W.camera_at(f, SPEC, CONTRACT.pose)[1]))
+                        for f in range(1, LAST + 1))
+            REPORT["camera_vs_extension"] = worst
+            self.assertLess(worst, 1e-9)
 
     def test_stream_is_keyed_and_repeatable(self):
         a = [W.Stream(1729, "k", 1).random() for _ in range(3)]
@@ -767,10 +836,12 @@ class SnowTests(unittest.TestCase):
         self.assertLess(worst_t, lim)
 
     def test_loop_and_endpoint(self):
+        # Round 3: frame 289 is the first close-up frame, the eye is elsewhere
+        # than at frame 1, so only the positions loop; the size fade follows the eye.
         a = W.snow_at(self.flakes, self.layout, 1)
         b = W.snow_at(self.flakes, self.layout, 1 + SPEC["frames"])
         last = W.snow_at(self.flakes, self.layout, SPEC["frames"])
-        err = max(max(abs(p[k] - q[k]) for k in (1, 2, 3, 4)) for p, q in zip(a, b))
+        err = max(max(abs(p[k] - q[k]) for k in (1, 2, 3)) for p, q in zip(a, b))
         moved = max(math.dist(p[1:4], q[1:4]) for p, q in zip(a, last))
         REPORT["snow_loop_error_m"] = err
         self.assertLess(err, 1e-9)
@@ -804,30 +875,61 @@ class SnowTests(unittest.TestCase):
             prev = cur
 
     def test_camera_clearance_and_soft_growth(self):
+        # Round 3: the clearance follows the eye on the rail and on the close-up
+        # (the camera now flies through the snow), so it is checked to 432.
         radius = {f[0]: f[5] for f in self.flakes}
         worst_full = worst_any = 9.0
-        jumps = []
+        jumps, hidden_jumps = [], []
         prev = None
-        for frame in range(1, SPEC["frames"] + 1):
-            cam = CONTRACT.pose(frame)[:3]
+        for frame in range(1, LAST + 1):
+            view = Viewer(frame)
             cur = {}
             for fid, x, y, z, scale, kept in W.snow_at(self.flakes, self.layout, frame):
                 if not kept:
                     continue
-                d = math.dist((x, y, z), cam)
+                d = math.dist((x, y, z), view.eye)
                 worst_any = min(worst_any, d)
                 if scale > 0.999 * radius[fid]:
                     worst_full = min(worst_full, d)
                 cur[fid] = scale
-                if prev is not None and fid not in prev and y - cam[1] < 1.0:
-                    jumps.append(scale / radius[fid])      # near flake appearing this frame
+                if prev is not None and fid not in prev and d < 1.0:
+                    (jumps if view.sees((x, y, z)) else hidden_jumps).append(scale / radius[fid])
             prev = cur
         REPORT.update(snow_min_distance_to_lens=round(worst_any, 3),
                       snow_full_size_min_distance=round(worst_full, 3),
-                      snow_near_appear_max_share=round(max(jumps or [0.0]), 3))
-        self.assertGreater(worst_any, 0.24)
-        self.assertGreater(worst_full, 0.5)
-        self.assertLess(max(jumps or [0.0]), 0.1)         # no sudden full-size pop
+                      snow_near_appear_max_share_in_view=round(max(jumps or [0.0]), 3),
+                      snow_near_appear_max_share_off_view=round(max(hidden_jumps or [0.0]), 3))
+        self.assertGreater(worst_any, W.SNOW_CLEAR[0])
+        self.assertGreater(worst_full, W.SNOW_CLEAR[1] - 0.05)
+        self.assertLess(max(jumps or [0.0]), 0.1)         # no sudden pop inside the frame
+
+    def test_no_flakes_in_front_after_glass(self):
+        glass = max(SPEC.get("continuity", {}).get("glass_y", [0.012]))
+        inside = [f for f in range(SPEC["frames"] + 1, LAST + 1) if eye_at(f)[1] > glass]
+        self.assertEqual(inside[0], 343)
+        seen = 0
+        for frame in inside:
+            view = Viewer(frame)
+            seen += sum(1 for fid, x, y, z, scale, kept in W.snow_at(self.flakes, self.layout, frame)
+                        if kept and view.sees((x, y, z)))
+        REPORT["snow_in_view_after_glass"] = seen
+        self.assertEqual(seen, 0)
+
+    def test_seams_and_reverse(self):
+        frames = list(range(280, 300)) + list(range(336, 350))
+        step = {}
+        for f in frames:
+            a = W.snow_at(self.flakes[::7], self.layout, f)
+            b = W.snow_at(self.flakes[::7], self.layout, f + 1)
+            step[f] = max(math.dist(p[1:4], q[1:4]) for p, q in zip(a, b) if p[5] and q[5])
+        typical = max(v for f, v in step.items() if f not in (288, 342))
+        REPORT["snow_seam_steps_m"] = {"288_289": round(step[288], 4), "342_343": round(step[342], 4),
+                                       "typical_max": round(typical, 4)}
+        self.assertLessEqual(step[288], typical * 1.05)
+        self.assertLessEqual(step[342], typical * 1.05)
+        forward = [W.snow_at(self.flakes[::11], self.layout, f) for f in (287, 288, 289, 342, 343)]
+        backward = [W.snow_at(self.flakes[::11], self.layout, f) for f in (343, 342, 289, 288, 287)][::-1]
+        self.assertEqual(forward, backward)
 
     def test_size_follows_depth_and_near_layer_is_thin(self):
         cy = self.layout["axis"][0]
@@ -1011,6 +1113,39 @@ class SpruceTests(unittest.TestCase):
                 self.assertGreater(W._seg_dist(c, a, b), r + rr, item["key"])
         REPORT["hero_cord_length_m"] = W.CORD[0]
 
+    def test_hero_close_up_detail(self):
+        h = self.hero
+        c, r = h["center"], h["radius"]
+        buf = self.bufs["09_ornament_polished"]
+        ball = {i for f, m in zip(buf.faces, buf.mats) if m == 0 for i in f}
+        self.assertEqual(len(ball), W.HERO_SEGMENTS[0] * (W.HERO_SEGMENTS[1] - 1) + 2)
+        # fluted skirt: radial distance varies around the cap at mid height
+        zt = c[2] + r
+        skirt = [buf.verts[i] for f, m in zip(buf.faces, buf.mats) if m == 1 for i in f
+                 if abs(buf.verts[i][2] - (zt + 0.004)) < 1e-9]
+        radii = [math.hypot(p[0] - c[0], p[1] - c[1]) for p in skirt]
+        self.assertGreater((max(radii) - min(radii)) / (sum(radii) / len(radii)), 1.5 * W.CAP_FLUTES[1])
+        # rolled rim sits on the ball: its ring is outside the ball at the seat height
+        seat = h["cap"][0]
+        self.assertAlmostEqual(math.hypot(W.CAP_RIM[0], seat - c[2]), r, places=9)
+        # the cord touches the carrier: its loop top lies CONTACT into the 12-sided bark
+        inner = W.TWIG_AT_HANG * math.cos(math.pi / W.CARRIER_SIDES)
+        gap = h["contact"][2] - h["hang"][2] * self.scale["scale_z"] - W.CORD[1] - inner
+        REPORT["cord_contact_mm"] = round(gap * 1000, 3)
+        REPORT["cord_contact_point_world"] = tuple(round(a + b, 4) for a, b in zip(h["contact"], self.center))
+        self.assertAlmostEqual(gap, -W.CONTACT, places=9)
+        # no needle reaches the gold shell
+        needles = self.bufs["09_spruce_needles"]
+        close = min(math.dist(v, c) for v in needles.verts if abs(v[2] - c[2]) < 0.2) - r
+        REPORT["needle_clearance_mm"] = round(close * 1000, 2)
+        self.assertGreater(close, 0.002)
+        # nearest tufts: single needles with sharp tips and their own roll
+        near = self.model["near_tufts"]
+        REPORT.update(near_tufts=len(near), window_pruned_tufts=self.model["window_pruned"])
+        self.assertTrue(20 <= len(near) <= 150, len(near))
+        rows = sum(len(t[-1]) for t in near)
+        self.assertGreater(rows, 0)
+
     def test_hero_front_is_clear(self):
         g = self.guard()
         blocked = [t for t in self.model["tufts"] if g.blocks(t[0], t[4])]
@@ -1052,7 +1187,7 @@ class SpruceTests(unittest.TestCase):
 
     def test_no_common_pulse(self):
         bulbs = self.model["bulbs"]
-        frames = range(1, SPEC["frames"] + 1)
+        frames = range(1, LAST + 1)
         series = [[W.bulb_level(b, W.frame_time(f, SPEC["fps"])) for f in frames] for b in bulbs]
 
         def corr(a, b):
@@ -1070,6 +1205,30 @@ class SpruceTests(unittest.TestCase):
         self.assertLess(synced, 0.05)
         self.assertLess(swing, 1e-9)
 
+    def test_lead_groups_guide_the_eye(self):
+        bulbs = self.model["bulbs"]
+        a = [b for b in bulbs if b["team"] == 1]
+        bb = [b for b in bulbs if b["team"] == 2]
+        self.assertEqual((len(a), len(bb)), W.LEAD_COUNTS)
+        h = self.hero["center"]
+        self.assertLess(max(math.dist(b["center"], h) for b in a), min(math.dist(b["center"], h) for b in bb) + 0.12)
+
+        def ratio(f):
+            t = W.frame_time(f, SPEC["fps"])
+            return (sum(W.bulb_level(x, t) for x in a) / len(a)) / (sum(W.bulb_level(x, t) for x in bb) / len(bb))
+        r = {f: ratio(f) for f in (200, 249, 250, 269, 288, 289, 342, 343, 432)}
+        REPORT["lead_ratio_A_to_B"] = {f: round(v, 3) for f, v in r.items()}
+        self.assertLess(abs(r[200] - r[249]), 1e-12)
+        self.assertGreater(r[288], 1.7 * r[249])
+        self.assertAlmostEqual(r[288], r[432], places=9)
+        for team in (a, bb):                               # no synchronous flashes inside a team
+            phases = sorted(b["phase"] % W.TAU for b in team)
+            gaps = [q - p for p, q in zip(phases, phases[1:])] + [phases[0] + W.TAU - phases[-1]]
+            self.assertLess(max(gaps) - min(gaps), 1e-9)
+            self.assertEqual(len({b["omega"] for b in team}), 1)
+        steps = [abs(sum(W.bulb_level(x, W.frame_time(f + 1, 60)) for x in a)
+                     - sum(W.bulb_level(x, W.frame_time(f, 60)) for x in a)) for f in range(240, 300)]
+        self.assertLess(max(steps), 0.2 * sum(x["base"] for x in a))
 
 class FakeBlenderTests(unittest.TestCase):
     def build(self, stage, spec=None, exposure=-1.05):
@@ -1139,7 +1298,7 @@ class FakeBlenderTests(unittest.TestCase):
         d = shared()
         worst = 0.0
         results = {}
-        for frame in list(REVIEW_FRAMES) + list(reversed(REVIEW_FRAMES)) + [61.5]:
+        for frame in list(REVIEW_FRAMES) + list(reversed(REVIEW_FRAMES)) + [61.5, 289, 342, 343, 432, 288]:
             got = snow_instances(snow, frame)
             proto = got["prototype"]
             self.assertEqual((proto["mesh"], proto["subdivisions"], proto["radius"]), ("ico", W.SNOW_SUBDIV, 1.0))
@@ -1154,7 +1313,7 @@ class FakeBlenderTests(unittest.TestCase):
                 self.assertEqual(results[frame], got["instances"])
             results[frame] = got["instances"]
         REPORT.update(graph_vs_reference_max_error=worst,
-                      snow_instances_kept={f: len(results[f]) for f in REVIEW_FRAMES})
+                      snow_instances_kept={f: len(results[f]) for f in REVIEW_FRAMES + (289, 343, 432)})
         self.assertLess(worst, 1e-12)
 
     def test_bulb_shader_matches_reference(self):
@@ -1192,7 +1351,10 @@ class FakeBlenderTests(unittest.TestCase):
         self.assertEqual([m.name for m in pol.materials], ["09_gold", "09_brass"])
         gold = next(n for n in pol.materials[0].node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
         self.assertEqual(gold.inputs["Metallic"].default_value, 1.0)
-        self.assertLessEqual(gold.inputs["Roughness"].default_value, 0.1)
+        self.assertEqual(gold.inputs["Roughness"].default_value, W.HERO_ROUGHNESS)   # round 3: 0.07 -> 0.025
+        self.assertEqual(gold.inputs["Specular Tint"].default_value, W.HERO_EDGE + (1.0,))
+        self.assertEqual(gold.inputs["Emission Strength"].default_value, 0.0)          # no self glow
+        self.assertIsNone(gold.inputs["Base Color"].link)                             # no image in the sphere
         color = gold.inputs["Base Color"].default_value
         self.assertTrue(color[0] > color[1] > color[2])
         mt = matte.materials[0].node_tree
@@ -1283,7 +1445,7 @@ class RealBlenderTests(unittest.TestCase):
                     out.append((tuple(m.translation), m.to_scale()[0]))
             return sorted(out)
         seen = {}
-        for f in list(REVIEW_FRAMES) + list(reversed(REVIEW_FRAMES)):
+        for f in list(REVIEW_FRAMES) + list(reversed(REVIEW_FRAMES)) + [289, 342, 343, 432, 343, 342, 289]:
             scene.frame_set(f)
             got = grab()
             ref = sorted(((x, y, z), s) for _, x, y, z, s, kept in W.snow_at(d["flakes"], d["layout"], f) if kept)
@@ -1294,6 +1456,10 @@ class RealBlenderTests(unittest.TestCase):
                 self.assertEqual(seen[f], got, f)
             seen[f] = got
             self.assertLess(max(p[1] + s for p, s in got), W.SNOW_Y_LIMIT)
+            if f >= 343:
+                for p, s in got:
+                    uvd = W.project_uv(f, p, SPEC, CONTRACT.pose)
+                    self.assertFalse(uvd and 0 <= uvd[0] <= 1 and 0 <= uvd[1] <= 1, (f, p))
         scene.collection.children.unlink(coll)
 
 
@@ -1304,6 +1470,141 @@ class ToolTests(unittest.TestCase):
                              capture_output=True, text=True, cwd=str(ROOT))
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn("FOUND 09-winter/build.py", out.stdout)
+
+
+class RoughPairTests(unittest.TestCase):
+    """rough_pair.py against a tiny fake bpy: only 09_gold roughness changes, then restored."""
+
+    @unittest.skipIf(_real_bpy(), "would render in a real Blender")
+    def test_only_gold_roughness_changes(self):
+        import tempfile
+        import types
+
+        class Node:
+            def __init__(self, kind, value):
+                self.type = kind
+                self.inputs = {"Roughness": types.SimpleNamespace(default_value=value)}
+
+        gold, brass = Node("BSDF_PRINCIPLED", 0.03), Node("BSDF_PRINCIPLED", 0.26)
+        mats = [types.SimpleNamespace(name="09_gold", users=1, node_tree=types.SimpleNamespace(
+                    nodes=[gold, Node("OUTPUT_MATERIAL", 0.0)])),
+                types.SimpleNamespace(name="09_brass", users=1, node_tree=types.SimpleNamespace(nodes=[brass]))]
+        scene = types.SimpleNamespace(frame=1, render=types.SimpleNamespace(filepath=""))
+        scene.frame_set = lambda f: setattr(scene, "frame", f)
+        shots = []
+
+        def render(write_still=False):
+            self.assertTrue(write_still)
+            shots.append((scene.frame, Path(scene.render.filepath).relative_to(out).as_posix(),
+                          gold.inputs["Roughness"].default_value, brass.inputs["Roughness"].default_value))
+        fake = types.ModuleType("bpy")
+        fake.data = types.SimpleNamespace(materials=mats)
+        fake.context = types.SimpleNamespace(scene=scene)
+        fake.ops = types.SimpleNamespace(render=types.SimpleNamespace(render=render))
+        saved = sys.modules.get("bpy")
+        sys.modules["bpy"] = fake
+        try:
+            R = _load("winter_rough_pair_09", HERE / "rough_pair.py")
+            with tempfile.TemporaryDirectory() as folder:
+                out = Path(folder)
+                code = R.main(["--frames", "352", "432", "--out", folder])
+        finally:
+            if saved is None:
+                del sys.modules["bpy"]
+            else:
+                sys.modules["bpy"] = saved
+        self.assertEqual(code, 0)
+        self.assertEqual(shots, [(352, "0.014/0352.png", 0.014, 0.26), (432, "0.014/0432.png", 0.014, 0.26),
+                                 (352, "0.025/0352.png", 0.025, 0.26), (432, "0.025/0432.png", 0.025, 0.26)])
+        self.assertEqual(gold.inputs["Roughness"].default_value, 0.03)      # restored
+
+
+def _png_bytes(rows, width, channels, depth=8):
+    """Encode a PNG with filter y % 5 on row y so the reader meets every filter."""
+    import zlib
+    step = depth // 8
+    bpp = channels * step
+    prev = bytes(width * bpp)
+    data = bytearray()
+    for y, row in enumerate(rows):
+        raw = b"".join(int(v).to_bytes(step, "big") for v in row)
+        kind = y % 5
+        data.append(kind)
+        for i in range(len(raw)):
+            a = raw[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if kind == 4:
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                pred = a if pa <= pb and pa <= pc else b if pb <= pc else c
+            else:
+                pred = (0, a, b, (a + b) // 2)[kind]
+            data.append((raw[i] - pred) & 255)
+        prev = raw
+
+    def chunk(kind, body):
+        return len(body).to_bytes(4, "big") + kind + body + zlib.crc32(kind + body).to_bytes(4, "big")
+    head = (width.to_bytes(4, "big") + len(rows).to_bytes(4, "big")
+            + bytes([depth, {1: 0, 2: 4, 3: 2, 4: 6}[channels], 0, 0, 0]))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(bytes(data)))
+            + chunk(b"IEND", b""))
+
+
+class MeasureImageTests(unittest.TestCase):
+    """measure.py --image: the PNG reader and the region medians on known pixels."""
+
+    def setUp(self):
+        try:
+            import numpy
+        except ImportError:
+            self.skipTest("numpy is not available")
+        self.np = numpy
+        self.M = _load("winter_measure_09", HERE / "measure.py")
+
+    def _write(self, folder, name, rows, width, channels, depth=8):
+        path = Path(folder) / name
+        path.write_bytes(_png_bytes(rows, width, channels, depth))
+        return path
+
+    def test_png_reader_all_filters(self):
+        import tempfile
+        rnd = W.Stream(SPEC["seed"], "png")
+        with tempfile.TemporaryDirectory() as folder:
+            for channels, depth in ((3, 8), (4, 8), (1, 16), (2, 8)):
+                width, height = 23, 17
+                top = 255 if depth == 8 else 65535
+                rows = [[int(rnd.uniform(0, top + 1)) for _ in range(width * channels)] for _ in range(height)]
+                path = self._write(folder, "c%d_%d.png" % (channels, depth), rows, width, channels, depth)
+                got = self.M.read_png(self.np, path)
+                want = self.np.array(rows, float).reshape(height, width, channels)
+                if depth == 16:
+                    want = want / 257.0
+                self.assertEqual(got.shape, want.shape)
+                self.assertLess(float(abs(got - want).max()), 1e-9, (channels, depth))
+
+    def test_region_medians(self):
+        import tempfile
+        width, height = 96, 54
+        rnd = W.Stream(SPEC["seed"], "region")
+        pixels = [[(int(rnd.uniform(0, 256)), int(rnd.uniform(0, 256)), int(rnd.uniform(0, 256)))
+                   for _ in range(width)] for _ in range(height)]
+        rows = [[v for px in line for v in px] for line in pixels]
+        with tempfile.TemporaryDirectory() as folder:
+            path = self._write(folder, "frame.png", rows, width, 3)
+            got = self.M.region_stats(self.np, path)            # default region scaled to 96 px
+            k = width / 960.0
+            cx, cy, r = 554 * k, 289 * k, 14 * k
+            inside = [pixels[y][x] for y in range(height) for x in range(width)
+                      if (x - cx) ** 2 + (y - cy) ** 2 <= r * r]
+            luma = sorted((299 * a + 587 * b + 114 * c) / 1000.0 for a, b, c in inside)
+            n = len(luma)
+            median = luma[n // 2] if n % 2 else 0.5 * (luma[n // 2 - 1] + luma[n // 2])
+            self.assertEqual(got["pixels"], n)
+            self.assertAlmostEqual(got["median_luma"], median, places=9)
+            self.assertEqual(got["at"], [55.4, 28.9, 1.4])
+            report = self.M.main(["--image", str(path), "--at", "10", "12", "3"], quiet=True)
+            self.assertEqual(report["pixels"], sum(1 for y in range(height) for x in range(width)
+                                                   if (x - 10) ** 2 + (y - 12) ** 2 <= 9))
 
 
 def tearDownModule():

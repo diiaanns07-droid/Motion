@@ -6,11 +6,16 @@ Builds every stage into its own collection of one scene (the collection of the
 previous stage is unlinked first), evaluates the dependency graph and checks:
 
 * snow instances equal the pure-Python reference (float32 tolerance) on frames
-  1, 81, 144, 207, 288 stepped forward and then backward with frame_set, are
-  identical between stages, stay at y + radius < -0.12, and frame 1 equals
-  frame 1 + 288 while frame 288 differs (no duplicated endpoint);
+  1, 81, 144, 207, 250, 279, 288 and the close-up frames 289, 320, 342, 343,
+  352, 372, 408, 432, stepped forward and then backward with frame_set; they
+  are identical between stages, stay at y + radius < -0.12, keep more than
+  SNOW_CLEAR[0] from the eye of the frame (contract rail, then the close-up
+  path of core/extension.py), none is inside the picture from frame 343 on,
+  and frame 1 + 288 repeats the positions of frame 1 (flakes the eye zone hides
+  in only one of the two frames excepted) while frame 288 differs;
 * the snow modifier has no inputs (time comes from Scene Time) and the bulb
-  shader driver gives t = (frame - 1) / 60;
+  shader driver gives t = (frame - 1) / 60; bulbs carry the 09_lead weights;
+* no camera object is created and scene.camera is left as it was;
 * tree objects exist only in home; the gold ball sits at spec.continuity.hero
   with the spec radius; evaluated triangle and instance counts;
 * process memory before and after each stage (Linux /proc, approximate).
@@ -43,8 +48,10 @@ W = _load("winter_build_09", HERE / "build.py")
 CONTRACT = W.load_contract(ROOT)
 SPEC = CONTRACT.SPEC
 LAST = SPEC["frames"]
-REVIEW = (1, 81, 144, 207, LAST)
-FRAMES = REVIEW + tuple(reversed(REVIEW)) + (2, LAST + 1)
+REVIEW = (1, 81, 144, 207, 250, 279, LAST)
+CLOSEUP = (LAST + 1, 320, 342, 343, 352, 372, 408, 432)
+FRAMES = REVIEW + CLOSEUP + tuple(reversed(REVIEW + CLOSEUP)) + (2,)
+INSIDE = 343                    # first frame with the eye behind the glass
 TREE = {"09_spruce_wood", "09_spruce_needles", "09_spruce_stand", "09_garland_wire",
         "09_garland_bulbs", "09_ornaments_matte", "09_ornament_polished"}
 
@@ -86,6 +93,40 @@ def worst_error(reference, got):
     return worst
 
 
+def loop_error(first, again, eye_a, eye_b, clear):
+    """Positions of frame 1 against frame 1 + 288 (the size fade follows the eye).
+
+    A flake hidden by the eye zone in one of the frames has no partner; it
+    must then be within the zone of that frame's eye.
+    """
+    worst, orphans = 0.0, 0
+    for got, other, eye in ((again, first, eye_a), (first, again, eye_b)):
+        tree = kdtree.KDTree(len(other))
+        for i, (q, _) in enumerate(other):
+            tree.insert(q, i)
+        tree.balance()
+        for q, _ in got:
+            _, _, d = tree.find(q)
+            if d > 1e-4:
+                orphans += 1
+                hidden = sum((a - b) ** 2 for a, b in zip(q, eye)) ** 0.5 <= clear
+                if not hidden:
+                    worst = max(worst, d)
+            else:
+                worst = max(worst, d)
+    return worst, orphans
+
+
+def in_picture(frame, points):
+    count, near = 0, 9.0
+    eye = W.camera_at(frame, SPEC, CONTRACT.pose)[0]
+    for p, _ in points:
+        near = min(near, sum((a - b) ** 2 for a, b in zip(p, eye)) ** 0.5)
+        uvd = W.project_uv(frame, p, SPEC, CONTRACT.pose)
+        count += bool(uvd and 0.0 <= uvd[0] <= 1.0 and 0.0 <= uvd[1] <= 1.0)
+    return count, near
+
+
 def hero_check(ob, failures, stage):
     me = ob.data
     ball = [v.co for p in me.polygons if p.material_index == 0 for v in (me.vertices[i] for i in p.vertices)]
@@ -110,6 +151,8 @@ def main():
     failures = []
     stage_frames = {}
     previous = None
+    camera_before = scene.camera
+    cameras_before = sum(1 for o in bpy.data.objects if o.type == "CAMERA")
     for stage in SPEC["panes"]["states"]:
         if previous is not None:
             scene.collection.children.unlink(previous)
@@ -130,7 +173,16 @@ def main():
                   and i.socket_type != "NodeSocketGeometry"]
         if inputs or (snow.animation_data and snow.animation_data.drivers):
             failures.append("%s: snow has modifier inputs or drivers" % stage)
+        if scene.camera != camera_before or any(o.type == "CAMERA" for o in coll.objects) \
+                or sum(1 for o in bpy.data.objects if o.type == "CAMERA") != cameras_before:
+            failures.append("%s: the module touched the camera" % stage)
         bulbs = next((o for o in coll.objects if base_name(o.name) == "09_garland_bulbs"), None)
+        if bulbs is not None:
+            lead = bulbs.data.attributes.get("09_lead")
+            values = sorted({round(d.value, 4) for d in lead.data}) if lead is not None else []
+            info["lead_values"] = values
+            if len(values) < 3:
+                failures.append("%s: bulb lead weights missing %s" % (stage, values))
         hero = next((o for o in coll.objects if base_name(o.name) == "09_ornament_polished"), None)
         if hero is not None:
             info["hero"] = hero_check(hero, failures, stage)
@@ -151,13 +203,24 @@ def main():
             top = max((p[1] + s for p, s in got), default=-1.0)
             if top >= W.SNOW_Y_LIMIT:
                 failures.append("%s: snow reaches y=%r at frame %d" % (stage, top, f))
+            seen, near = in_picture(f, got)
+            info.setdefault("in_picture", {})[f] = seen
+            info.setdefault("nearest_to_eye_m", {})[f] = round(near, 4)
+            if near <= W.SNOW_CLEAR[0] or (f >= INSIDE and seen):
+                failures.append("%s: frame %d flake %.3f m from the eye, %d in the picture"
+                                % (stage, f, near, seen))
             if bulbs is not None:
                 mat = bulbs.data.materials[0].evaluated_get(dg)
                 tb = mat.node_tree.nodes["09_time"].outputs[0].default_value
                 if abs(tb - (f - 1) / SPEC["fps"]) > 1e-6:
                     failures.append("%s: bulb time %r at frame %d" % (stage, tb, f))
         info["frame_order"] = order
-        loop = worst_error(frames[1], frames[LAST + 1])
+        # Round 3: the eye of frame 289 is not the eye of frame 1, so the size
+        # fade near the eye differs; only the positions loop.
+        eye_a = W.camera_at(1, SPEC, CONTRACT.pose)[0]
+        eye_b = W.camera_at(LAST + 1, SPEC, CONTRACT.pose)[0]
+        loop, orphans = loop_error(frames[1], frames[LAST + 1], eye_a, eye_b, W.SNOW_CLEAR[1])
+        info["loop"] = {"max_error_m": loop, "eye_zone_orphans": orphans}
         if loop > 1e-5 or worst_error(frames[1], frames[LAST]) < 1e-3:
             failures.append("%s: loop %r or duplicated endpoint" % (stage, loop))
         dg = bpy.context.evaluated_depsgraph_get()

@@ -1,14 +1,32 @@
-"""Silhouette measurements of unit 09 through the contract camera (no Blender).
+"""Geometry measurements of unit 09 through the shot camera (no Blender, needs numpy).
 
-    python units/09-winter/measure.py [--frames 235 250 279 288] [--module path/to/build.py]
+    python units/09-winter/measure.py [--frames 279 288 320 342 352 372 408 432]
+                                      [--module path/to/build.py] [--variant fat]
+                                      [--width 960] [--png DIR]
+    python units/09-winter/measure.py --image build/round3-09/home/0279.png
+                                      [--at 554 289 14]
 
-Rasterises the tree meshes with 3x3 samples per pixel at 1920x1080 and
-reports, per frame: the projected centre and diameter of the polished ball,
-the share of its disc hidden by other geometry (depth tested), and the share
-of crown gaps (background seen through the crown inside the silhouette).
-Everything is measured on geometry only: no light, material, transparency or
-anti-aliasing of a real render.  Needs numpy; ``--png DIR`` writes coverage
-masks for local viewing (keep them in build/, never in the repository).
+The camera is the contract camera up to the hold (288) and the documented
+close-up after it (camera_at in build.py, a mirror of core/extension.py).
+The tree meshes are rasterised with 3x3 samples per pixel.  Per frame:
+
+* ball: projected centre, disc diameter, share of the disc hidden by other
+  geometry (depth tested) and visible share of the cap;
+* reflection: share of the disc whose mirror ray reaches the window plane
+  (y = 0, panes x -4.8..4.8, z 0..3.1) and the share of those rays that tree
+  geometry blocks within 1.2 m of the ball;
+* glints: bulbs whose mirror image falls on the visible disc (count, how
+  many inside 0.7 of the radius, strongest relative weight);
+* frames up to 288 also report crown gaps and the visible trunk share.
+
+Everything is geometry only: no light, material, noise or denoising of a real
+render.  ``--image`` is the one exception: it reads a rendered 8 or 16 bit PNG
+(zlib and numpy only) and prints the medians of the pixels within the given
+radius of the given point (defaults: the ball on frame 279 at 960x540, scaled
+to the width of the image): per channel, luma L = (299 R + 587 G + 114 B) / 1000
+and the channel mean, all on the 0..255 scale.  ``--module`` measures another version of build.py (for example the
+previous commit) with the camera of the current one.  ``--png DIR`` writes
+coverage masks for local viewing (keep them in build/, never in the repo).
 """
 import argparse
 import importlib.util
@@ -16,11 +34,15 @@ import inspect
 import json
 import math
 import sys
+import zlib
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+ACCEPT = [279, 288, 320, 342, 352, 372, 408, 432]
+REGION = (554.0, 289.0, 14.0, 960)   # x, y, radius in px of a 960 px wide frame 279
+WINDOW = {"x": (-4.8, 4.8), "z": (0.0, 3.1)}
 
 
 def load(path):
@@ -37,37 +59,47 @@ def call(fn, *args, **kwargs):
 
 
 class Camera:
-    def __init__(self, contract, spec, frame, width, height):
-        self.x, self.y, self.z, self.shift = contract.pose(frame)
-        self.k = spec["camera"]["lens"] / spec["camera"]["sensor"]
+    """Pinhole camera of the shot at one frame, image rows from the top."""
+
+    def __init__(self, rig, spec, contract, frame, width, height):
+        self.eye, self.fwd, self.shift, self.lens, _ = rig.camera_at(frame, spec, contract.pose)
+        self.right, self.up = rig.camera_axes(self.fwd)
+        self.k = self.lens / spec["camera"]["sensor"]
         self.aspect = width / height
         self.w, self.h = width, height
+        self.x, self.y, self.z = self.eye
 
     def project(self, np, pts):
-        d = pts[:, 1] - self.y
-        u = 0.5 - self.shift + (pts[:, 0] - self.x) * self.k / d
-        v = 0.5 - (pts[:, 2] - self.z) * self.k * self.aspect / d
-        return u * self.w, v * self.h, d
+        d = pts - np.asarray(self.eye)
+        depth = d @ np.asarray(self.fwd)
+        u = 0.5 - self.shift + (d @ np.asarray(self.right)) * self.k / depth
+        v = 0.5 - (d @ np.asarray(self.up)) * self.k * self.aspect / depth
+        return u * self.w, v * self.h, depth
 
     def ray(self, np, px, py):
+        """Directions whose forward component is 1, so the ray parameter is depth."""
         u, v = px / self.w, py / self.h
-        return np.stack([(u - 0.5 + self.shift) / self.k, np.ones_like(u),
-                         -(v - 0.5) / (self.k * self.aspect)], axis=-1)
+        a = (u - 0.5 + self.shift) / self.k
+        b = (0.5 - v) / (self.k * self.aspect)
+        return (np.asarray(self.fwd) + a[..., None] * np.asarray(self.right)
+                + b[..., None] * np.asarray(self.up))
 
 
-def triangles(np, bufs, center, skip=()):
+def triangles(np, bufs, center, skip=(), keep=None):
     verts, tris = [], []
     base = 0
     for name, buf in bufs.items():
         if name in skip:
             continue
         v = np.asarray(buf.verts, dtype=np.float64) + np.asarray(center)
-        for f in buf.faces:
+        for f, m in zip(buf.faces, buf.mats):
+            if keep is not None and not keep(name, f, m, buf):
+                continue
             for i in range(1, len(f) - 1):
                 tris.append((base + f[0], base + f[i], base + f[i + 1]))
         verts.append(v)
         base += len(v)
-    return np.concatenate(verts), np.asarray(tris, dtype=np.int64)
+    return np.concatenate(verts), np.asarray(tris, dtype=np.int64).reshape(-1, 3)
 
 
 def raster(np, cam, verts, tris, box, ss, depth=False):
@@ -76,23 +108,27 @@ def raster(np, cam, verts, tris, box, ss, depth=False):
     gw, gh = (x1 - x0) * ss, (y1 - y0) * ss
     cover = np.zeros(gh * gw, dtype=bool)
     zbuf = np.full(gh * gw, np.inf) if depth else None
+    if len(tris) == 0 or gw <= 0 or gh <= 0:
+        return cover.reshape(max(gh, 0), max(gw, 0)), (zbuf.reshape(max(gh, 0), max(gw, 0)) if depth else None)
     px, py, d = cam.project(np, verts)
-    ok = (d[tris] > 0.05).all(axis=1)
+    ok = (d[tris] > 0.01).all(axis=1)
     tx = (px[tris] - x0) * ss
     ty = (py[tris] - y0) * ss
-    tz = 1.0 / d[tris]
+    tz = 1.0 / np.where(d[tris] > 0.01, d[tris], 1.0)
     lo_x, hi_x = np.floor(tx.min(1)), np.ceil(tx.max(1))
     lo_y, hi_y = np.floor(ty.min(1)), np.ceil(ty.max(1))
     ok &= (hi_x >= 0) & (lo_x < gw) & (hi_y >= 0) & (lo_y < gh)
     area = (tx[:, 1] - tx[:, 0]) * (ty[:, 2] - ty[:, 0]) - (tx[:, 2] - tx[:, 0]) * (ty[:, 1] - ty[:, 0])
     ok &= np.abs(area) > 1e-12
+    lo_x, lo_y = np.maximum(lo_x, 0), np.maximum(lo_y, 0)
+    hi_x, hi_y = np.minimum(hi_x, gw), np.minimum(hi_y, gh)
     size = np.maximum(hi_x - lo_x, hi_y - lo_y)
-    for limit in (8, 24, 64, 256, 4096):
+    for limit in (8, 24, 64, 256, 1024, 8192):
         sel = np.nonzero(ok & (size <= limit))[0]
         ok[sel] = False
-        if limit == 4096:
-            sel = np.concatenate([sel, np.nonzero(ok)[0]])
-        n = int(min(limit, max(1, size[sel].max() if len(sel) else 1))) + 1
+        if not len(sel):
+            continue
+        n = int(min(limit, size[sel].max())) + 1
         oy, ox = np.mgrid[0:n, 0:n]
         ox, oy = ox.ravel(), oy.ravel()
         step = max(1, 4_000_000 // (n * n))
@@ -120,35 +156,117 @@ def raster(np, cam, verts, tris, box, ss, depth=False):
     return cover.reshape(gh, gw), (zbuf.reshape(gh, gw) if depth else None)
 
 
-def ball_metrics(np, cam, ball_center, radius, verts, tris, ss):
-    c = np.asarray(ball_center, dtype=np.float64)
+def disc_samples(np, cam, center, radius, ss, margin=1.3):
+    """Supersampled pixels around the ball with the ray depth of the sphere."""
+    c = np.asarray(center, dtype=np.float64)
     px, py, d = cam.project(np, c[None, :])
-    ang = math.asin(min(1.0, radius / math.dist(c, (cam.x, cam.y, cam.z))))
-    # silhouette extent: sample the rim from the camera
-    rim_r = d[0] * math.tan(ang) * cam.k * cam.w / max(d[0], 1e-9)
-    half = int(rim_r * 1.3) + 3
+    rim = math.tan(math.asin(min(1.0, radius / math.dist(center, cam.eye)))) * cam.k * cam.w
+    half = int(rim * margin) + 3
     box = (int(px[0]) - half, int(py[0]) - half, int(px[0]) + half + 1, int(py[0]) + half + 1)
     x0, y0, x1, y1 = box
     gy, gx = np.mgrid[0:(y1 - y0) * ss, 0:(x1 - x0) * ss]
-    spx = x0 + (gx + 0.5) / ss
-    spy = y0 + (gy + 0.5) / ss
+    spx, spy = x0 + (gx + 0.5) / ss, y0 + (gy + 0.5) / ss
     ray = cam.ray(np, spx, spy)
-    o = np.array([cam.x, cam.y, cam.z])
-    oc = o - c
+    oc = np.asarray(cam.eye) - c
     a = (ray * ray).sum(-1)
-    b = 2.0 * (ray * oc).sum(-1)
-    q = (oc * oc).sum() - radius * radius
+    b = 2.0 * (ray @ oc)
+    q = oc @ oc - radius * radius
     disc = b * b - 4 * a * q >= 0
     t = (-b - np.sqrt(np.maximum(b * b - 4 * a * q, 0.0))) / (2 * a)
-    _, zbuf = raster(np, cam, verts, tris, box, ss, depth=True)
+    return box, (px[0], py[0]), ray, disc, t
+
+
+def ball_metrics(np, cam, ball_center, radius, occ_v, occ_t, cap_v, cap_t, ss):
+    box, (cx, cy), ray, disc, t = disc_samples(np, cam, ball_center, radius, ss)
+    _, zbuf = raster(np, cam, occ_v, occ_t, box, ss, depth=True)
     hidden = disc & (zbuf < t)
     cols = np.nonzero(disc.any(axis=0))[0]
-    diameter_px = (cols.max() - cols.min() + 1) / ss if len(cols) else 0.0
-    return {"center_uv": [round(float(px[0] / cam.w), 4), round(float(py[0] / cam.h), 4)],
-            "center_px": [round(float(px[0]), 1), round(float(py[0]), 1)],
-            "diameter_px": round(float(diameter_px), 1),
-            "diameter_u": round(float(diameter_px / cam.w), 4),
-            "hidden_share": round(float(hidden.sum() / max(1, disc.sum())), 4)}
+    diameter = (cols.max() - cols.min() + 1) / ss if len(cols) else 0.0
+    cap_cov, cap_z = raster(np, cam, cap_v, cap_t, box, ss, depth=True)
+    cap_seen = cap_cov & (zbuf >= cap_z - 1e-5)
+    return {"center_uv": [round(float(cx / cam.w), 5), round(float(cy / cam.h), 5)],
+            "center_px": [round(float(cx), 1), round(float(cy), 1)],
+            "diameter_px": round(float(diameter), 1),
+            "hidden_share": round(float(hidden.sum() / max(1, disc.sum())), 4),
+            "cap_visible_share": round(float(cap_seen.sum() / max(1, cap_cov.sum())), 4)}
+
+
+def window_reflection(np, cam, ball_center, radius, verts, tris, grid=28, reach=1.2):
+    """Mirror rays from the visible disc: share reaching the window, share blocked by the tree."""
+    c = np.asarray(ball_center, dtype=np.float64)
+    tri = verts[tris]
+    cen = tri.mean(axis=1)
+    size = np.linalg.norm(tri - cen[:, None, :], axis=2).max(axis=1)
+    near = np.linalg.norm(cen - c, axis=1) < reach + radius
+    tri, cen, size = tri[near], cen[near], size[near]
+    e1, e2 = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
+    box, _, ray, disc, t = disc_samples(np, cam, ball_center, radius, 1, margin=1.0)
+    ys, xs = np.nonzero(disc)
+    if len(ys) > grid * grid:
+        pick = np.linspace(0, len(ys) - 1, grid * grid).astype(int)
+        ys, xs = ys[pick], xs[pick]
+    window = blocked = 0
+    for yy, xx in zip(ys, xs):
+        inc = ray[yy, xx] / np.linalg.norm(ray[yy, xx])
+        hit = np.asarray(cam.eye) + ray[yy, xx] * t[yy, xx]
+        n = (hit - c) / radius
+        out = inc - 2.0 * (inc @ n) * n
+        if out[1] >= -1e-6:
+            continue
+        k = -hit[1] / out[1]
+        wp = hit + out * k
+        if not (WINDOW["x"][0] <= wp[0] <= WINDOW["x"][1] and WINDOW["z"][0] <= wp[2] <= WINDOW["z"][1]):
+            continue
+        window += 1
+        rel = cen - hit
+        along = rel @ out
+        perp = np.linalg.norm(rel - along[:, None] * out, axis=1)
+        cand = np.nonzero((along > 0) & (along < min(k, reach)) & (perp < size + 1e-4))[0]
+        if not len(cand):
+            continue
+        p = np.cross(out, e2[cand])
+        det = (e1[cand] * p).sum(1)
+        ok = np.abs(det) > 1e-14
+        inv = np.where(ok, 1.0 / np.where(ok, det, 1.0), 0.0)
+        s = hit - tri[cand, 0]
+        uu = (s * p).sum(1) * inv
+        q = np.cross(s, e1[cand])
+        vv = (out * q).sum(1) * inv
+        tt = (e2[cand] * q).sum(1) * inv
+        if np.any(ok & (uu >= 0) & (vv >= 0) & (uu + vv <= 1) & (tt > 1e-6) & (tt < min(k, reach))):
+            blocked += 1
+    total = len(ys)
+    return {"window_share": round(window / max(1, total), 4),
+            "window_blocked_share": round(blocked / max(1, window), 4)}
+
+
+def glints(np, cam, ball_center, radius, bulbs):
+    """Mirror images of the bulbs on the visible disc of the ball."""
+    c = np.asarray(ball_center, dtype=np.float64)
+    e = np.asarray(cam.eye)
+    cpx, cpy, _ = cam.project(np, c[None, :])
+    rim = math.tan(math.asin(min(1.0, radius / math.dist(ball_center, cam.eye)))) * cam.k * cam.w
+    out = []
+    for b in bulbs:
+        L = np.asarray(b["center"], dtype=np.float64)
+        n = (e - c) / np.linalg.norm(e - c) + (L - c) / np.linalg.norm(L - c)
+        n /= np.linalg.norm(n)
+        for _ in range(30):
+            p = c + radius * n
+            m = (e - p) / np.linalg.norm(e - p) + (L - p) / np.linalg.norm(L - p)
+            n = m / np.linalg.norm(m)
+        p = c + radius * n
+        if n @ (e - p) <= 0 or n @ (L - p) <= 0:
+            continue
+        px, py, d = cam.project(np, p[None, :])
+        r = math.hypot(px[0] - cpx[0], py[0] - cpy[0]) / rim
+        weight = b.get("weight", 1.0) / max(1e-6, float(np.linalg.norm(L - p)) ** 2)
+        out.append((r, weight))
+    out.sort(key=lambda x: -x[1])
+    top = out[0][1] if out else 0.0
+    return {"glints": len(out), "glints_central": sum(1 for r, _ in out if r < 0.7),
+            "glint_top_radius": round(out[0][0], 3) if out else None,
+            "glint_second_to_first": round(out[1][1] / top, 3) if len(out) > 1 else 0.0}
 
 
 def crown_gaps(np, cam, verts, tris, center, height, ss, png=None, frame=0):
@@ -160,7 +278,6 @@ def crown_gaps(np, cam, verts, tris, center, height, ss, png=None, frame=0):
     cover, _ = raster(np, cam, verts, tris, (x0, y0, x1, y1), ss)
     h, w = cover.shape[0] // ss, cover.shape[1] // ss
     pix = cover.reshape(h, ss, w, ss).mean(axis=(1, 3))
-    # crown rows: 0.45 m up to 90 % of the height, at the depth of the trunk
     depth = center[1] - cam.y
     row = lambda z: (0.5 - (z - cam.z) * cam.k * cam.aspect / depth) * cam.h - y0
     r_top, r_bot = int(max(0, row(0.9 * height))), int(min(h, row(0.45)))
@@ -182,11 +299,10 @@ def crown_gaps(np, cam, verts, tris, center, height, ss, png=None, frame=0):
             Image.fromarray(((1.0 - pix) * 255).astype("uint8")).save(Path(png) / ("coverage_%04d.png" % frame))
         except ImportError:
             pass
-    return {"crown_gap_inner": round(inner / max(1, inner_n), 4), "crown_gap_full": round(full / max(1, full_n), 4),
-            "crown_bbox_px": [x0, y0, x1, y1]}
+    return {"crown_gap_inner": round(inner / max(1, inner_n), 4), "crown_gap_full": round(full / max(1, full_n), 4)}
 
 
-def trunk_exposure(np, w, cam, model, scale, center, occ_v, occ_t, ss, png=None, frame=0):
+def trunk_exposure(np, w, cam, model, scale, center, occ_v, occ_t, ss):
     """Share of the trunk inside the crown rows that the camera still sees."""
     kz, kr = scale["scale_z"], scale["scale_r"]
     tb = w.Buf("trunk")
@@ -201,63 +317,209 @@ def trunk_exposure(np, w, cam, model, scale, center, occ_v, occ_t, ss, png=None,
     trunk_cov, trunk_z = raster(np, cam, tv, tt, box, ss, depth=True)
     _, occ_z = raster(np, cam, occ_v, occ_t, box, ss, depth=True)
     seen = trunk_cov & (occ_z >= trunk_z - 1e-4)
-    if png:
-        try:
-            from PIL import Image
-            img = np.full(seen.shape + (3,), 255, dtype="uint8")
-            img[np.isfinite(occ_z)] = (90, 110, 90)
-            img[seen] = (220, 40, 40)
-            Image.fromarray(img).save(Path(png) / ("trunk_%04d.png" % frame))
-        except ImportError:
-            pass
     return round(float(seen.sum() / max(1, trunk_cov.sum())), 4)
+
+
+def needle_clearance(np, bufs, center, ball_center, radius, prefix):
+    """Smallest distance from a needle triangle to the ball surface, metres."""
+    v, f = triangles(np, {prefix + "spruce_needles": bufs[prefix + "spruce_needles"]}, center)
+    c = np.asarray(ball_center)
+    tri = v[f]
+    close = np.linalg.norm(tri.mean(axis=1) - c, axis=1) < radius + 0.1
+    best = np.inf
+    for a, b, cc in tri[close]:
+        best = min(best, _point_triangle(np, c, a, b, cc))
+    return float(best - radius)
+
+
+def _point_triangle(np, p, a, b, c):
+    ab, ac, ap = b - a, c - a, p - a
+    d1, d2 = ab @ ap, ac @ ap
+    if d1 <= 0 and d2 <= 0:
+        return float(np.linalg.norm(ap))
+    bp = p - b
+    d3, d4 = ab @ bp, ac @ bp
+    if d3 >= 0 and d4 <= d3:
+        return float(np.linalg.norm(bp))
+    cp = p - c
+    d5, d6 = ab @ cp, ac @ cp
+    if d6 >= 0 and d5 <= d6:
+        return float(np.linalg.norm(cp))
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0 and d1 >= 0 and d3 <= 0:
+        return float(np.linalg.norm(p - (a + ab * d1 / (d1 - d3))))
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0 and d2 >= 0 and d6 <= 0:
+        return float(np.linalg.norm(p - (a + ac * d2 / (d2 - d6))))
+    va = d3 * d6 - d5 * d4
+    if va <= 0 and (d4 - d3) >= 0 and (d5 - d6) >= 0:
+        return float(np.linalg.norm(p - (b + (c - b) * (d4 - d3) / ((d4 - d3) + (d5 - d6)))))
+    den = 1.0 / (va + vb + vc)
+    return float(np.linalg.norm(p - (a + ab * vb * den + ac * vc * den)))
+
+
+def read_png(np, path, rows=None):
+    """Pixels of a non-interlaced 8/16 bit grey, grey+alpha, RGB or RGBA PNG.
+
+    Returns an array (rows, width, channels) on the 0..255 scale; ``rows``
+    stops decoding after that many rows (the filters only look upward).
+    """
+    data = Path(path).read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("%s is not a PNG" % path)
+    pos, head, idat = 8, None, []
+    while pos + 8 <= len(data):
+        size = int.from_bytes(data[pos:pos + 4], "big")
+        kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + size]
+        pos += size + 12
+        if kind == b"IHDR":
+            head = body
+        elif kind == b"IDAT":
+            idat.append(body)
+        elif kind == b"IEND":
+            break
+    width, height = int.from_bytes(head[0:4], "big"), int.from_bytes(head[4:8], "big")
+    depth, ctype, interlace = head[8], head[9], head[12]
+    if interlace or depth not in (8, 16) or ctype not in (0, 2, 4, 6):
+        raise ValueError("unsupported PNG: depth %d, colour type %d, interlace %d" % (depth, ctype, interlace))
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}[ctype]
+    bpp = channels * depth // 8
+    stride = width * bpp
+    raw = zlib.decompress(b"".join(idat))
+    rows = height if rows is None else min(height, rows)
+    out = np.zeros((rows, stride), np.int64)
+    prev = np.zeros(stride, np.int64)
+    for y in range(rows):
+        start = y * (stride + 1)
+        kind = raw[start]
+        line = np.frombuffer(raw, np.uint8, stride, start + 1).astype(np.int64)
+        if kind == 0:
+            cur = line
+        elif kind == 1:                  # Sub: running sum per byte lane
+            cur = np.empty_like(line)
+            for lane in range(bpp):
+                cur[lane::bpp] = np.cumsum(line[lane::bpp]) & 255
+        elif kind == 2:                  # Up
+            cur = (line + prev) & 255
+        elif kind in (3, 4):             # Average, Paeth: sequential
+            cur = line.tolist()
+            up = prev.tolist()
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = up[i]
+                if kind == 3:
+                    cur[i] = (cur[i] + (a + b) // 2) & 255
+                else:
+                    c = up[i - bpp] if i >= bpp else 0
+                    pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                    cur[i] = (cur[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+            cur = np.array(cur, np.int64)
+        else:
+            raise ValueError("bad PNG filter %d in row %d" % (kind, y))
+        out[y] = cur
+        prev = cur
+    if depth == 16:
+        out = (out[:, 0::2] * 256 + out[:, 1::2]) / 257.0
+    return out.reshape(rows, width, channels).astype(np.float64)
+
+
+def region_stats(np, path, at=None):
+    """Medians of the pixels within the radius around the point (see --image)."""
+    head = Path(path).read_bytes()[16:24]
+    width, height = int.from_bytes(head[0:4], "big"), int.from_bytes(head[4:8], "big")
+    if at is None:
+        k = width / REGION[3]
+        at = (REGION[0] * k, REGION[1] * k, REGION[2] * k)
+    cx, cy, r = at
+    img = read_png(np, path, rows=int(math.floor(cy + r)) + 1)
+    ys, xs = np.mgrid[0:img.shape[0], 0:width]
+    pick = img[(xs - cx) ** 2 + (ys - cy) ** 2 <= r * r]
+    if pick.shape[-1] in (1, 2):
+        rgb = np.repeat(pick[:, :1], 3, axis=1)
+    else:
+        rgb = pick[:, :3]
+    luma = (299 * rgb[:, 0] + 587 * rgb[:, 1] + 114 * rgb[:, 2]) / 1000.0
+    return {"image": str(path), "size": [width, height], "at": [round(v, 2) for v in at],
+            "pixels": int(len(rgb)),
+            "median_rgb": [float(np.median(rgb[:, i])) for i in range(3)],
+            "median_luma": float(np.median(luma)), "median_mean": float(np.median(rgb.mean(axis=1))),
+            "mean_luma": round(float(luma.mean()), 2)}
 
 
 def main(argv=None, module=None, density=None, quiet=False):
     import numpy as np
     ap = argparse.ArgumentParser()
-    ap.add_argument("--frames", type=int, nargs="+", default=[235, 250, 279, 288])
+    ap.add_argument("--frames", type=int, nargs="+", default=ACCEPT)
     ap.add_argument("--module", type=Path, default=HERE / "build.py")
+    ap.add_argument("--width", type=int, default=960)
     ap.add_argument("--ss", type=int, default=3)
     ap.add_argument("--png", type=Path)
     ap.add_argument("--variant", help="density preset of build.VARIANTS, e.g. fat or shoots")
+    ap.add_argument("--image", type=Path, help="rendered PNG: medians of the region (see --at)")
+    ap.add_argument("--at", type=float, nargs=3, metavar=("X", "Y", "R"),
+                    help="region centre and radius in px of the image (default: frame 279 ball)")
     opt = ap.parse_args(argv)
+    if opt.image:
+        report = region_stats(np, opt.image, tuple(opt.at) if opt.at else None)
+        if not quiet:
+            print(json.dumps(report, indent=1))
+        return report
     w = module or load(opt.module.resolve())
+    rig = load(HERE / "build.py")
     spec = json.loads((ROOT / "spec" / "shot.json").read_text(encoding="utf8"))
-    contract = w.load_contract(ROOT)
+    contract = rig.load_contract(ROOT)
     front = w.front_azimuth(spec, contract)
     period = spec["frames"] / spec["fps"]
     density = density or (w.VARIANTS[opt.variant] if opt.variant else None)
-    model = call(w.tree_model, spec["seed"], front=front, period=period, spec=spec, density=density)
+    cams = w.hero_cameras(spec, contract) if hasattr(w, "hero_cameras") else None
+    model = call(w.tree_model, spec["seed"], front=front, period=period, spec=spec, density=density,
+                 pose=contract.pose, cams=cams)
     bufs, scale = call(w.tree_buffers, model, spec["seed"], spec=spec)
     center = getattr(w, "tree_center", lambda s: w.TREE_CENTER)(spec)
     height = getattr(w, "tree_height", lambda s: w.TREE_HEIGHT)(spec)
     ball = model["ornaments"]["polished"]
     ball_c = tuple(ball["center"][i] + center[i] for i in range(3))
     stats = {k: w.mesh_stats(b) for k, b in bufs.items()}
-    report = {"module": str(opt.module.name), "variant": opt.variant or "default", "ball_center_world": [round(v, 4) for v in ball_c],
-              "ball_radius": ball["radius"],
+    hero_name = w.PREFIX + "ornament_polished"
+    top = ball["center"][2] + ball["radius"]
+    report = {"module": str(opt.module.name), "variant": opt.variant or "default",
+              "ball_center_world": [round(v, 4) for v in ball_c], "ball_radius": ball["radius"],
               "tris": sum(s["tris"] for s in stats.values()),
+              "tris_by_object": {k: s["tris"] for k, s in stats.items()},
               "mesh_mb": round(sum(s["data_bytes"] + s["cache_bytes"] for s in stats.values()) / 1e6, 2),
+              "needle_clearance_mm": round(1000 * needle_clearance(np, bufs, center, ball_c, ball["radius"],
+                                                                   w.PREFIX), 2),
               "frames": {}}
     if opt.png:
         opt.png.mkdir(parents=True, exist_ok=True)
+    kz, kr = scale["scale_z"], scale["scale_r"]
+    bulbs = [{"center": (b["center"][0] * kr + center[0], b["center"][1] * kr + center[1],
+                         b["center"][2] * kz + center[2])} for b in model["bulbs"]]
     all_v, all_t = triangles(np, bufs, center)
-    occ_v, occ_t = triangles(np, bufs, center, skip={w.PREFIX + "ornament_polished"})
+    occ_v, occ_t = triangles(np, bufs, center, skip={hero_name})
+
+    def is_cap(name, f, m, buf):
+        if name != hero_name or m != 1:
+            return False
+        pts = [buf.verts[i] for i in f]
+        return all(math.hypot(p[0] - ball["center"][0], p[1] - ball["center"][1]) < 0.022
+                   and top - 0.01 < p[2] < top + 0.0125 for p in pts)
+    cap_v, cap_t = triangles(np, bufs, center, keep=is_cap)
     limbs = w.Buf(w.PREFIX + "limbs")
     for item in model["branches"] + model["twigs"]:
         w.tube(limbs, item["line"].points, item["line"].radii, {1: 6, 2: 4}.get(item["order"], 3))
-    kz, kr = scale["scale_z"], scale["scale_r"]
     limbs.verts = [(x * kr, y * kr, z * kz) for x, y, z in limbs.verts]
     parts = {k: b for k, b in bufs.items() if k != w.PREFIX + "spruce_wood"}
     parts[limbs.name] = limbs
     cover_v, cover_t = triangles(np, parts, center)
     for f in opt.frames:
-        cam = Camera(contract, spec, f, 1920, 1080)
-        row = ball_metrics(np, cam, ball_c, ball["radius"], occ_v, occ_t, opt.ss)
-        row.update(crown_gaps(np, cam, all_v, all_t, center, height, opt.ss, opt.png, f))
-        row["trunk_seen"] = trunk_exposure(np, w, cam, model, scale, center, cover_v, cover_t, opt.ss,
-                                           opt.png, f)
+        cam = Camera(rig, spec, contract, f, opt.width, opt.width * 9 // 16)
+        row = ball_metrics(np, cam, ball_c, ball["radius"], occ_v, occ_t, cap_v, cap_t, opt.ss)
+        row.update(window_reflection(np, cam, ball_c, ball["radius"], occ_v, occ_t))
+        row.update(glints(np, cam, ball_c, ball["radius"], bulbs))
+        if f <= spec["frames"]:
+            row.update(crown_gaps(np, cam, all_v, all_t, center, height, opt.ss, opt.png, f))
+            row["trunk_seen"] = trunk_exposure(np, w, cam, model, scale, center, cover_v, cover_t, opt.ss)
         report["frames"][f] = row
     if not quiet:
         print(json.dumps(report, indent=1))
