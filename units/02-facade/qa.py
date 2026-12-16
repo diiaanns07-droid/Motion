@@ -1,0 +1,501 @@
+"""Offline QA for unit 02 without Blender.
+
+Mesh checks, contact distances, the contract camera, a small ray tracer with
+refraction through the glass panes, and a minimal bpy stand-in for build(ctx).
+Standard library only. None of this is a substitute for a render review.
+"""
+import importlib.util
+import math
+import sys
+from collections import Counter
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT / "core"))
+import contract  # noqa: E402
+
+SPEC = contract.SPEC
+SENSOR, LENS = SPEC["camera"]["sensor"], SPEC["camera"]["lens"]
+INF = float("inf")
+
+
+def load_build():
+    loader = importlib.util.spec_from_file_location("unit_02_build", HERE / "build.py")
+    module = importlib.util.module_from_spec(loader)
+    loader.loader.exec_module(module)
+    return module
+
+
+def sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def unit(a):
+    d = math.sqrt(dot(a, a))
+    return (a[0] / d, a[1] / d, a[2] / d)
+
+
+def newell(pts):
+    n = [0.0, 0.0, 0.0]
+    for (x0, y0, z0), (x1, y1, z1) in zip(pts, pts[1:] + pts[:1]):
+        n[0] += (y0 - y1) * (z0 + z1)
+        n[1] += (z0 - z1) * (x0 + x1)
+        n[2] += (x0 - x1) * (y0 + y1)
+    return tuple(n)
+
+
+def _axes(n):
+    k = max(range(3), key=lambda i: abs(n[i]))
+    return ((1, 2), (2, 0), (0, 1))[k]
+
+
+def triangulate(pts):
+    """Ear clipping of a planar polygon; triangles keep the polygon orientation."""
+    if len(pts) == 3:
+        return [(0, 1, 2)]
+    a, b = _axes(newell(pts))
+    p2 = [(p[a], p[b]) for p in pts]
+    area = sum(x0 * y1 - x1 * y0 for (x0, y0), (x1, y1) in zip(p2, p2[1:] + p2[:1]))
+    s = 1.0 if area > 0 else -1.0
+
+    def turn(i, j, k):
+        (x0, y0), (x1, y1), (x2, y2) = p2[i], p2[j], p2[k]
+        return s * ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0))
+
+    idx, tris = list(range(len(pts))), []
+    while len(idx) > 3:
+        m = len(idx)
+        for i in range(m):
+            i0, i1, i2 = idx[i - 1], idx[i], idx[(i + 1) % m]
+            if turn(i0, i1, i2) <= 1e-18:
+                continue
+            if any(turn(i0, i1, j) >= 0 and turn(i1, i2, j) >= 0 and turn(i2, i0, j) >= 0
+                   for j in idx if j not in (i0, i1, i2)):
+                continue
+            tris.append((i0, i1, i2))
+            idx.pop(i)
+            break
+        else:
+            raise ValueError("ear clipping failed")
+    tris.append(tuple(idx))
+    return tris
+
+
+def mesh_report(verts, faces):
+    """Closed, consistently wound, outward, planar, no degenerate faces, no loose or doubled vertices."""
+    directed = Counter((a, b) for f in faces for a, b in zip(f, f[1:] + f[:1]))
+    bad = sum(1 for (a, b), c in directed.items() if c != 1 or directed.get((b, a)) != 1)
+    used = {k for f in faces for k in f}
+    volume, planarity, min_area = 0.0, 0.0, INF
+    for f in faces:
+        pts = [verts[k] for k in f]
+        n = newell(pts)
+        area = math.sqrt(dot(n, n)) / 2
+        min_area = min(min_area, area)
+        nu = unit(n)
+        d = dot(nu, pts[0])
+        planarity = max(planarity, max(abs(dot(nu, p) - d) for p in pts))
+        for i, j, k in triangulate(pts):
+            volume += dot(pts[i], cross(pts[j], pts[k])) / 6
+    doubled = len(verts) - len({tuple(round(c, 9) for c in v) for v in verts})
+    return {"bad_edges": bad, "loose": len(verts) - len(used), "volume": volume,
+            "planarity": planarity, "min_area": min_area, "doubled": doubled,
+            "tris": sum(len(f) - 2 for f in faces)}
+
+
+class Solid:
+    def __init__(self, part):
+        self.part, self.name, self.role = part, part["name"], part["role"]
+        v = part["verts"]
+        self.verts = v
+        self.lo = tuple(min(p[i] for p in v) for i in range(3))
+        self.hi = tuple(max(p[i] for p in v) for i in range(3))
+        self.faces, self.tris = [], []
+        edges = set()
+        for f in part["faces"]:
+            pts = [v[k] for k in f]
+            n = unit(newell(pts))
+            tri = [(pts[i], pts[j], pts[k]) for i, j, k in triangulate(pts)]
+            self.faces.append((n, dot(n, pts[0]), tri))
+            for a, b, c in tri:
+                self.tris.append((a, sub(b, a), sub(c, a), n))
+            edges.update((min(a, b), max(a, b)) for a, b in zip(f, f[1:] + f[:1]))
+        self.edges = [(v[a], v[b]) for a, b in sorted(edges)]
+
+
+def boxes_near(a, b, gap):
+    return all(a.lo[i] - gap <= b.hi[i] and b.lo[i] - gap <= a.hi[i] for i in range(3))
+
+
+def _tri2d_overlap(t1, t2, eps=1e-12):
+    for tri in (t1, t2):
+        for k in range(3):
+            (x0, y0), (x1, y1) = tri[k], tri[(k + 1) % 3]
+            nx, ny = y0 - y1, x1 - x0
+            p1 = [nx * x + ny * y for x, y in t1]
+            p2 = [nx * x + ny * y for x, y in t2]
+            if max(p1) <= min(p2) + eps or max(p2) <= min(p1) + eps:
+                return False
+    return True
+
+
+def coincident_faces(A, B, tol=1e-7):
+    """Coplanar faces of two solids that overlap with positive area."""
+    found = 0
+    for na, da, ta in A.faces:
+        for nb, db, tb in B.faces:
+            c = dot(na, nb)
+            if abs(c) < 1 - 1e-9 or abs(da - (db if c > 0 else -db)) > tol:
+                continue
+            a, b = _axes(na)
+            pa = [[(p[a], p[b]) for p in t] for t in ta]
+            pb = [[(p[a], p[b]) for p in t] for t in tb]
+            found += any(_tri2d_overlap(x, y) for x in pa for y in pb)
+    return found
+
+
+def _segment_hits(p, q, tri, eps=1e-12):
+    a, e1, e2, _ = tri
+    d = sub(q, p)
+    h = cross(d, e2)
+    det = dot(e1, h)
+    if abs(det) < 1e-20:
+        return False
+    f = 1.0 / det
+    s = sub(p, a)
+    u = f * dot(s, h)
+    if u <= eps or u >= 1 - eps:
+        return False
+    qv = cross(s, e1)
+    v = f * dot(d, qv)
+    if v <= eps or u + v >= 1 - eps:
+        return False
+    t = f * dot(e2, qv)
+    return eps < t < 1 - eps
+
+
+def inside(point, S):
+    d = unit((0.2672612, 0.5345225, 0.8017837))
+    far = (point[0] + 50 * d[0], point[1] + 50 * d[1], point[2] + 50 * d[2])
+    return sum(_segment_hits(point, far, t) for t in S.tris) % 2 == 1
+
+
+def intersecting(A, B):
+    """Edge-through-face or containment between two closed solids."""
+    for X, Y in ((A, B), (B, A)):
+        for p, q in X.edges:
+            if any(_segment_hits(p, q, t) for t in Y.tris):
+                return True
+    return inside(A.verts[0], B) or inside(B.verts[0], A)
+
+
+def _point_tri(p, a, b, c):
+    """Distance from p to triangle abc (Ericson, Real-Time Collision Detection 5.1.5)."""
+    ab, ac, ap = sub(b, a), sub(c, a), sub(p, a)
+    d1, d2 = dot(ab, ap), dot(ac, ap)
+    if d1 <= 0 and d2 <= 0:
+        return math.dist(p, a)
+    bp = sub(p, b)
+    d3, d4 = dot(ab, bp), dot(ac, bp)
+    if d3 >= 0 and d4 <= d3:
+        return math.dist(p, b)
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0 and d1 >= 0 and d3 <= 0:
+        v = d1 / (d1 - d3)
+        return math.dist(p, (a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]))
+    cp = sub(p, c)
+    d5, d6 = dot(ab, cp), dot(ac, cp)
+    if d6 >= 0 and d5 <= d6:
+        return math.dist(p, c)
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0 and d2 >= 0 and d6 <= 0:
+        w = d2 / (d2 - d6)
+        return math.dist(p, (a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]))
+    va = d3 * d6 - d5 * d4
+    if va <= 0 and (d4 - d3) >= 0 and (d5 - d6) >= 0:
+        w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return math.dist(p, (b[0] + w * (c[0] - b[0]), b[1] + w * (c[1] - b[1]), b[2] + w * (c[2] - b[2])))
+    den = 1.0 / (va + vb + vc)
+    v, w = vb * den, vc * den
+    return math.dist(p, (a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w,
+                         a[2] + ab[2] * v + ac[2] * w))
+
+
+def _seg_seg(p1, q1, p2, q2):
+    d1, d2, r = sub(q1, p1), sub(q2, p2), sub(p1, p2)
+    a, e, f = dot(d1, d1), dot(d2, d2), dot(d2, r)
+    c, b = dot(d1, r), dot(d1, d2)
+    den = a * e - b * b
+    s = min(1.0, max(0.0, (b * f - c * e) / den)) if den > 1e-24 else 0.0
+    t = (b * s + f) / e
+    if t < 0:
+        t, s = 0.0, min(1.0, max(0.0, -c / a))
+    elif t > 1:
+        t, s = 1.0, min(1.0, max(0.0, (b - c) / a))
+    x = (p1[0] + d1[0] * s, p1[1] + d1[1] * s, p1[2] + d1[2] * s)
+    y = (p2[0] + d2[0] * t, p2[1] + d2[1] * t, p2[2] + d2[2] * t)
+    return math.dist(x, y)
+
+
+def clearance(A, B, near=0.002):
+    """Exact gap between two disjoint solids, or `near` when it is at least that."""
+    lo = tuple(max(A.lo[i], B.lo[i]) - near for i in range(3))
+    hi = tuple(min(A.hi[i], B.hi[i]) + near for i in range(3))
+
+    def keep(points):
+        return all(min(p[i] for p in points) <= hi[i] and max(p[i] for p in points) >= lo[i]
+                   for i in range(3))
+    best = near
+    for X, Y in ((A, B), (B, A)):
+        tris = [(a, (a[0] + e1[0], a[1] + e1[1], a[2] + e1[2]), (a[0] + e2[0], a[1] + e2[1], a[2] + e2[2]))
+                for a, e1, e2, _ in Y.tris]
+        tris = [t for t in tris if keep(t)]
+        for p in X.verts:
+            if keep([p]):
+                for t in tris:
+                    best = min(best, _point_tri(p, *t))
+    ea = [e for e in A.edges if keep(e)]
+    eb = [e for e in B.edges if keep(e)]
+    for p, q in ea:
+        for r, s in eb:
+            best = min(best, _seg_seg(p, q, r, s))
+    return best
+
+
+def project(frame, p, aspect):
+    """Normalised image position (x right, y down) of a world point, and its depth."""
+    x, y, z, shift = contract.pose(frame)
+    depth = p[1] - y
+    return (0.5 - shift + (p[0] - x) / depth * LENS / SENSOR,
+            0.5 - (p[2] - z) / depth * LENS * aspect / SENSOR, depth)
+
+
+def camera_ray(frame, sx, sy, aspect):
+    x, y, z, shift = contract.pose(frame)
+    return (x, y, z), unit(((sx - 0.5 + shift) * SENSOR / LENS, 1.0, (0.5 - sy) * SENSOR / (aspect * LENS)))
+
+
+def fresnel(cos_i, n=1.52):
+    """Unpolarised reflectance of a dielectric interface entered from air."""
+    sin_t = math.sqrt(max(0.0, 1 - cos_i * cos_i)) / n
+    cos_t = math.sqrt(1 - sin_t * sin_t)
+    rs = ((cos_i - n * cos_t) / (cos_i + n * cos_t)) ** 2
+    rp = ((n * cos_i - cos_t) / (n * cos_i + cos_t)) ** 2
+    return (rs + rp) / 2
+
+
+class Scene:
+    def __init__(self, solids):
+        self.solids = solids
+
+    def first(self, o, d, tmin=1e-9):
+        inv = tuple(1.0 / c if c else INF for c in d)
+        best = None
+        for s in self.solids:
+            t0, t1 = 0.0, INF
+            for i in range(3):
+                if d[i] == 0:
+                    if not s.lo[i] <= o[i] <= s.hi[i]:
+                        break
+                    continue
+                a, b = (s.lo[i] - o[i]) * inv[i], (s.hi[i] - o[i]) * inv[i]
+                t0, t1 = max(t0, min(a, b)), min(t1, max(a, b))
+                if t1 < t0:
+                    break
+            else:
+                for a, e1, e2, n in s.tris:
+                    h = cross(d, e2)
+                    det = dot(e1, h)
+                    if abs(det) < 1e-20:
+                        continue
+                    f = 1.0 / det
+                    sv = sub(o, a)
+                    u = f * dot(sv, h)
+                    if u < 0 or u > 1:
+                        continue
+                    q = cross(sv, e1)
+                    v = f * dot(d, q)
+                    if v < 0 or u + v > 1:
+                        continue
+                    t = f * dot(e2, q)
+                    if t > tmin and (best is None or t < best[0]):
+                        best = (t, s, n)
+        return best
+
+    def trace(self, o, d, ior=1.52, limit=16):
+        """Follow the refracted ray through glass. Returns (end, events, final direction)."""
+        events = []
+        for _ in range(limit):
+            hit = self.first(o, d)
+            if hit is None:
+                return "miss", events, d
+            t, s, n = hit
+            p = (o[0] + t * d[0], o[1] + t * d[1], o[2] + t * d[2])
+            if s.role != "glass":
+                return s.role, events, d
+            entering = dot(d, n) < 0
+            eta = 1 / ior if entering else ior
+            nn = n if entering else (-n[0], -n[1], -n[2])
+            cos_i = -dot(d, nn)
+            k = 1 - eta * eta * (1 - cos_i * cos_i)
+            if k < 0:
+                return "tir", events, d
+            events.append((s.name, entering, cos_i))
+            c = eta * cos_i - math.sqrt(k)
+            d = unit((eta * d[0] + c * nn[0], eta * d[1] + c * nn[1], eta * d[2] + c * nn[2]))
+            o = (p[0] + 1e-7 * d[0], p[1] + 1e-7 * d[1], p[2] + 1e-7 * d[2])
+        return "limit", events, d
+
+
+# Minimal bpy stand-in: only bpy.data exists, so any bpy.ops or context use fails.
+
+class _Socket:
+    def __init__(self):
+        self.default_value = None
+
+
+class _Sockets(dict):
+    def __missing__(self, key):
+        self[key] = _Socket()
+        return self[key]
+
+
+class _Node:
+    def __init__(self, kind):
+        self.type, self.inputs, self.outputs = kind, _Sockets(), _Sockets()
+        if kind == "BSDF_PRINCIPLED":
+            for key in ("Base Color", "Roughness", "IOR"):
+                self.inputs[key]
+
+
+class _Nodes(list):
+    def new(self, idname):
+        node = _Node({"ShaderNodeBsdfPrincipled": "BSDF_PRINCIPLED",
+                      "ShaderNodeOutputMaterial": "OUTPUT_MATERIAL"}[idname])
+        self.append(node)
+        return node
+
+
+class _Links(list):
+    def new(self, a, b):
+        self.append((a, b))
+
+
+class _Tree:
+    def __init__(self, nodes):
+        self.nodes, self.links = _Nodes(nodes), _Links()
+
+
+class _Material:
+    def __init__(self, name, default_tree):
+        self.name, self.diffuse_color, self.roughness = name, None, None
+        self.node_tree = None
+        self._default = default_tree
+
+    @property
+    def use_nodes(self):
+        return self.node_tree is not None
+
+    @use_nodes.setter
+    def use_nodes(self, value):
+        if value and self.node_tree is None:
+            self.node_tree = _Tree([] if self._default == "empty"
+                                   else [_Node("BSDF_PRINCIPLED"), _Node("OUTPUT_MATERIAL")])
+
+
+class _Polygons:
+    def __init__(self, n):
+        self.n, self.values = n, {}
+
+    def __len__(self):
+        return self.n
+
+    def foreach_set(self, key, values):
+        assert len(values) == self.n
+        self.values[key] = list(values)
+
+
+class _Flat:
+    def __init__(self):
+        self.values = None
+
+    def foreach_set(self, key, values):
+        self.values = (key, list(values))
+
+
+class _UVLayer:
+    def __init__(self, name):
+        self.name, self.uv = name, _Flat()
+
+
+class _UVLayers(list):
+    def new(self, name):
+        layer = _UVLayer(name)
+        self.append(layer)
+        return layer
+
+
+class _Mesh:
+    def __init__(self, name):
+        self.name, self.materials, self.uv_layers, self.updated = name, [], _UVLayers(), False
+
+    def from_pydata(self, verts, edges, faces):
+        self.verts, self.faces = [tuple(v) for v in verts], [tuple(f) for f in faces]
+        self.polygons = _Polygons(len(faces))
+
+    def update(self):
+        self.updated = True
+
+
+class _Object(dict):
+    def __init__(self, name, data):
+        super().__init__()
+        self.name, self.data, self.location = name, data, None
+
+
+class _Store(dict):
+    def __init__(self, factory):
+        super().__init__()
+        self.factory = factory
+
+    def new(self, name, *args):
+        item = self.factory(name, *args)
+        self[name] = item
+        return item
+
+
+class _Data:
+    def __init__(self, default_tree):
+        self.meshes = _Store(_Mesh)
+        self.objects = _Store(_Object)
+        self.materials = _Store(lambda name: _Material(name, default_tree))
+
+
+class FakeBpy:
+    """bpy with only `data`; `default_tree` mimics an empty or a default node tree."""
+    def __init__(self, default_tree="principled"):
+        self.data = _Data(default_tree)
+
+
+class FakeCollection:
+    def __init__(self):
+        self.objects = self
+
+    def link(self, obj):
+        self.linked = getattr(self, "linked", []) + [obj]
+
+
+class Untouchable:
+    """Stands in for ctx['scene']: any use raises."""
+    def __getattr__(self, name):
+        raise AssertionError("build(ctx) must not touch the scene: " + name)
