@@ -37,7 +37,7 @@ measure = _load("measure_03", HERE / "measure.py")
 SPEC = contract.SPEC
 VIEW = sky.view_range(SPEC, ROOT)
 VIEWER = sky.make_viewer(SPEC, ROOT)
-OPEN_ROLES = ("glass", "curtain")      # free quads inside an opening, not part of a shell
+OPEN_ROLES = ("glass", "curtain", "partition")   # free quads inside an opening, not part of a shell
 wide_layout = measure.wide_layout
 STATES = SPEC["panes"]["states"]
 
@@ -234,9 +234,39 @@ def plan(lots, seed=SPEC["seed"]):
     return sky.plan_city(lots, seed, VIEW, viewer=VIEWER)
 
 
+def window_light(w):
+    return (w.state, w.style, w.kelvin, w.tint, w.power, w.share, w.depth)
+
+
 def building_digest(b):
     m = sky.building_mesh(b)
     return hashlib.sha256(repr((b.family, b.origin, m.verts, m.faces, m.mats, m.light, b.roof)).encode()).hexdigest()
+
+
+def ray_reaches(eye, p, vols, own, frame, half_post):
+    """Segment from the mirrored camera to p misses every other volume and every post."""
+    u = (measure.project(frame, p, True)[0]) / measure.WIDTH
+    k = SPEC["camera"]["lens"] / SPEC["camera"]["sensor"]
+    post = half_post * k / eye[1]           # eye is the camera mirrored to y > 0
+    if not 0.0 <= u <= 1.0 or any(abs(u - contract.screen_x(frame, e)) < post for e in SPEC["panes"]["edges"]):
+        return False
+    d = tuple(q - e for q, e in zip(p, eye))
+    for b, vi, lo, hi in vols:
+        if (b, vi) == own:
+            continue
+        t0, t1 = 0.0, 1.0 - 1e-6
+        for i in range(3):
+            if abs(d[i]) < 1e-12:
+                if not lo[i] <= eye[i] <= hi[i]:
+                    break
+                continue
+            ta, tb = sorted(((lo[i] - eye[i]) / d[i], (hi[i] - eye[i]) / d[i]))
+            t0, t1 = max(t0, ta), min(t1, tb)
+            if t0 > t1:
+                break
+        else:
+            return False
+    return True
 
 
 def directed_edges(faces):
@@ -311,7 +341,7 @@ def floor_masks(b, colour=False):
             lit = w.state != "dark"
             if colour and lit:
                 lit = 1 if w.kelvin <= 3300 else 2 if w.kelvin < 4600 else 3
-            floors.setdefault(w.floor, []).append(lit)
+            floors.setdefault(w.floor, []).extend([lit] * w.count)      # a merged cell: its run
     return floors
 
 
@@ -364,11 +394,24 @@ class Contract(unittest.TestCase):
         self.assertEqual(a, b)
 
     def test_stable_ids(self):
-        full = {b.id: building_digest(b) for b in plan(TEN).buildings}
-        part = {b.id: building_digest(b) for b in plan(TEN[::3]).buildings}
+        """A lot planned alone equals the same lot in the full city (base plan, ids and seed).
+
+        Round 3: the camera passes read occlusion by other lots, so with the camera a window
+        may differ only in light and only where a pass touched it; the geometry stays."""
+        base = lambda lots, seed=SPEC["seed"]: sky.plan_city(lots, seed, VIEW)
+        full = {b.id: building_digest(b) for b in base(TEN).buildings}
+        part = {b.id: building_digest(b) for b in base(TEN[::3]).buildings}
         self.assertTrue(part and all(full[i] == d for i, d in part.items()))
-        other = {b.id: building_digest(b) for b in plan(TEN, seed=SPEC["seed"] + 1).buildings}
+        other = {b.id: building_digest(b) for b in base(TEN, seed=SPEC["seed"] + 1).buildings}
         self.assertTrue(any(full[i] != d for i, d in other.items()), "seed must matter")
+        full = {b.id: b for b in plan(TEN).buildings}
+        for b in plan(TEN[::3]).buildings:
+            a = full[b.id]
+            ma, mb = sky.building_mesh(a), sky.building_mesh(b)
+            self.assertEqual((ma.verts, ma.faces, a.roof), (mb.verts, mb.faces, b.roof))
+            for wa, wb in zip(a.windows, b.windows):
+                if not (wa.rule or wb.rule):
+                    self.assertEqual(window_light(wa), window_light(wb))
 
     def test_example_lots_standalone(self):
         bpy, objs, result = run_build([])        # empty lots fall back to spec.example_lots
@@ -472,9 +515,10 @@ class Massing(unittest.TestCase):
 
 class Windows(unittest.TestCase):
     def test_one_window_scale_per_building(self):
+        """Merged cells of round 3 stand for runs of windows and are checked in Round3."""
         scales = set()
         for b in CITY.buildings:
-            sizes = {(round(w.s1 - w.s0, 6), round(w.z1 - w.z0, 6)) for w in b.windows}
+            sizes = {(round(w.s1 - w.s0, 6), round(w.z1 - w.z0, 6)) for w in b.windows if w.energy is None}
             self.assertEqual(sizes, {(round(b.win_w, 6), round(b.win_h, 6))})
             scales.add(sizes.pop())
         self.assertGreater(len(scales), 3)
@@ -507,6 +551,8 @@ class Windows(unittest.TestCase):
     def test_rooms_wider_than_openings(self):
         for b in CITY.buildings:
             for w in b.windows:
+                if w.energy is not None:         # a merged flat cell has no room
+                    continue
                 self.assertTrue(w.rs0 < w.s0 and w.s1 < w.rs1 and w.rz0 < w.z0 and w.z1 < w.rz1)
 
 
@@ -568,7 +614,10 @@ class Light(unittest.TestCase):
         warm = sum(k <= 3300 for k in kelvin) / len(kelvin)
         cool = sum(k >= 4600 for k in kelvin) / len(kelvin)
         self.assertTrue(0.3 <= warm <= 0.75 and 0.1 <= cool <= 0.4, (warm, cool))
-        self.assertTrue(all(0.1 <= w.power <= 1.8 for w in lit))
+        self.assertTrue(all(0.1 <= w.power <= 1.8 for w in lit if not w.rule and w.energy is None))
+        for w in lit:                          # round 3: reduced groups keep a share of that range
+            limit = {"hero": sky.CALM, "drawing": sky.QUIET}.get(w.rule, 1.0) * 1.8
+            self.assertLessEqual(w.power, limit + 1e-9, w.rule)
         home = [w for w in lit if w.kind == "home"]
         self.assertLessEqual(sum(w.kelvin >= 4600 for w in home) / len(home), 0.12)    # rare cool kitchens
         for k in (2300, 2700, 4000, 6500, 7000):
@@ -727,34 +776,53 @@ class Round2(unittest.TestCase):
         self.assertLessEqual(max(v[1] for v in self.ground.verts), limit + 1e-9)
 
     def test_hero_background_dark(self):
-        """Independent check with the contract projection: no lit opening in the dark disk."""
+        """Independent check with the contract projection and an exact ray test.
+
+        Round 3 changed the requirement (tasks/third-03-skyline.md): instead of darkening
+        every opening projected into the disk, only openings really seen there (not behind a
+        post or another volume) are reduced. Every lit opening inside the disk on an odd frame
+        that a ray from the mirrored camera reaches carries the hero rule (CALM of its light)
+        or the free-spot rule (dark)."""
         hero, radius = measure.HERO["center"], measure.HERO["radius"]
+        half = 0.5 * SPEC["panes"]["post_width"]
         for city in (CITY, plan(SPEC["example_lots"]), plan(wide_layout())):
-            boxes = []
+            vols = [(b, vi, tuple(o + c for o, c in zip(b.origin, (v.x0, v.y0, v.z0))),
+                     tuple(o + c for o, c in zip(b.origin, (v.x1, v.y1, v.z1))))
+                    for b in city.buildings for vi, v in enumerate(b.volumes)]
+            openings = []
             for b in city.buildings:
                 for w in b.windows:
                     if w.state == "dark":
                         continue
                     v = b.volumes[w.vol]
-                    boxes.append([sky._world(b, v, w.side, s, z) for s, z in
-                                  ((w.s0, w.z0), (w.s1, w.z0), (w.s1, w.z1), (w.s0, w.z1))])
-            for f in range(1, SPEC["frames"] + 1):
+                    openings.append((b, w, [sky._world(b, v, w.side, s, z) for s, z in
+                                            ((w.s0, w.z0), (w.s1, w.z0), (w.s1, w.z1), (w.s0, w.z1))]))
+            for f in range(1, SPEC["frames"] + 1, 2):
                 cx, cy = measure.project(f, hero)
-                depth = hero[1] - contract.pose(f)[1]
+                x, y, z, _ = contract.pose(f)
+                depth = hero[1] - y
                 r = sky.HERO_HALO * radius * SPEC["camera"]["lens"] / (depth * SPEC["camera"]["sensor"]) * measure.WIDTH
                 if not -r < cx < measure.WIDTH + r:
                     continue
-                for corners in boxes:
+                for b, w, corners in openings:
                     pts = [measure.project(f, c, True) for c in corners]
                     dx = max(min(p[0] for p in pts) - cx, 0.0, cx - max(p[0] for p in pts))
                     dy = max(min(p[1] for p in pts) - cy, 0.0, cy - max(p[1] for p in pts))
-                    self.assertGreater(dx * dx + dy * dy, r * r, f)
+                    if dx * dx + dy * dy > r * r:
+                        continue
+                    centre = tuple(sum(c[i] for c in corners) / 4 for i in range(3))
+                    if not any(ray_reaches((x, -y, z), p, vols, (b, w.vol), f, half) for p in corners + [centre]):
+                        continue
+                    self.assertIn(w.rule, ("hero", "spot", "drawing"), (b.id, w.kind, w.floor, f))
+                    self.assertLessEqual(w.power, sky.CALM * 1.8 + 1e-9)
 
     def test_far_line(self):
         wide = plan(wide_layout())
         rows = []
         for b in wide.buildings:
             for w in b.windows:
+                if w.energy is not None:         # a merged cell carries fade and haze in its light
+                    continue
                 y = sky._world(b, b.volumes[w.vol], w.side, 0.5 * (w.s0 + w.s1), 0.5 * (w.z0 + w.z1))[1]
                 rows.append((sky._depth(y), w.fade, w.desat))
         rows.sort()
@@ -865,15 +933,320 @@ class Round2(unittest.TestCase):
         self.assertTrue(all(abs(v[2] - sky.GROUND_Z) < 1e-6 for v in ground.verts))
 
     def test_screen_estimate(self):
-        """Estimate without glass or Blender (measure.py): centre calm, hero disk dark, top alive."""
+        """Estimate without glass or Blender (measure.py): centre calm, hero disk dark, top alive.
+
+        Round 3: calmed groups may still glow faintly in the disk (lit pixels), none reads
+        as a light rectangle (bright pixels); posts are blanked as in the glazing."""
         city = plan(wide_layout())
         for f in (115, 250, 279):
-            row = measure.measure_frame(sky, city, f, sky.WINDOW_RADIANCE)
+            row = measure.measure_frame(sky, city, f, sky.WINDOW_RADIANCE, posts=True)
             self.assertLessEqual(row["centre_band_share"], 0.07, row)
             self.assertLessEqual(row["bright_run_px"], 120, row)
             self.assertGreaterEqual(row["top15_lit_windows"], 60, row)
-            if row["halo_lit_px"] is not None:
-                self.assertEqual(row["halo_lit_px"], 0, row)
+            if row["halo_bright_px"] is not None:
+                self.assertEqual(row["halo_bright_px"], 0, row)
+
+
+class Round3(unittest.TestCase):
+    """Third round (tasks/third-03-skyline.md): two views of one city, selective reduction
+    behind the ornament, a free spot at 432, staged apartments, energy merge, drawing guard."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wide = plan(wide_layout())
+        cls.example = plan(SPEC["example_lots"])
+
+    def test_closeup_camera_matches_the_brief(self):
+        """Fallback formulas of round-three.md and the published centre of the ornament."""
+        A, B, H = (3.98, -1.86, 1.43), (3.465, 1.842, 1.36), (3.40, 2.38, 1.34)
+        unit = lambda v: tuple(c / math.sqrt(sum(x * x for x in v)) for c in v)
+        for f in (289, 300, 342, 343, 352, 372, 408, 432):
+            t = (f - 288) / 144
+            u = t ** 3 * (10 - 15 * t + 6 * t * t)
+            d0, d1 = math.dist(A, H), math.dist(B, H)
+            p = (d0 - d0 * (d1 / d0) ** u) / (d0 - d1)
+            bend = math.sin(math.pi * p) ** 2
+            eye = tuple(a + (b - a) * p + c * bend for a, b, c in zip(A, B, (-0.30, 0.0, 0.09)))
+            k = 1 - (1 - u) ** 4
+            look = unit(tuple(h - e for h, e in zip(H, eye)))
+            forward = unit(tuple(a + (b - a) * k for a, b in zip((0.0, 1.0, 0.0), look)))
+            got = VIEWER.camera_at(f)
+            for a, b in zip(got[0] + got[1], eye + forward):
+                self.assertAlmostEqual(a, b, places=6)
+            self.assertAlmostEqual(got[2], -0.18706 * (1 - k), places=5)
+            self.assertAlmostEqual(got[3], 32 + 19 * u, places=9)
+        self.assertLess(VIEWER.camera_at(342)[0][1], 0.0)          # the eye crosses the pane
+        self.assertGreater(VIEWER.camera_at(343)[0][1], 0.0)        # between 342 and 343
+        for f, ref in ((279, (0.57699, 0.53509)), (288, (0.56547, 0.53354))):
+            for a, b in zip(VIEWER.project(f, H, mirror=False), ref):
+                self.assertAlmostEqual(a, b, delta=5e-5)
+        for f, ref in ((352, (0.52440, 0.51641)), (432, (0.5, 0.5))):
+            for a, b in zip(sky._ball_uv(VIEWER, f, H), ref):
+                self.assertAlmostEqual(a, b, delta=5e-5)
+
+    def test_closeup_matches_core_extension(self):
+        path = ROOT / "core" / "extension.py"
+        if not path.exists():
+            self.skipTest("first-round base: core/extension.py is absent (checked against the brief above)")
+        sys.path.insert(0, str(path.parent))         # extension.py imports its sibling contract
+        try:
+            ext = _load("extension_03", path)
+        finally:
+            sys.path.remove(str(path.parent))
+        for f in (289, 342, 343, 352, 372, 408, 432):
+            mine, theirs = VIEWER.camera_at(f), ext.camera_at(f)
+            for a, b in zip(mine[0] + mine[1] + (mine[2], mine[3]), theirs[0] + theirs[1] + (theirs[2], theirs[3])):
+                self.assertAlmostEqual(a, b, places=9)
+            for u, v in ((0.5, 0.5), (0.47, 0.47), (0.45, 0.55), (0.52, 0.49)):
+                a, b = VIEWER.ray(f, u, v), ext.reflection_ray(f, u, v)
+                self.assertEqual(a is None, b is None)
+                if a:
+                    for x, y in zip(a[0] + a[1], b[0] + b[1]):
+                        self.assertAlmostEqual(x, y, places=9)
+
+    def test_reflection_ray_is_a_mirror(self):
+        ray = VIEWER.ray(432, 0.47, 0.47)
+        hit, out = ray
+        self.assertAlmostEqual(math.dist(hit, VIEWER.hero), VIEWER.hero_r, places=9)
+        eye = VIEWER.camera_at(432)[0]
+        n = tuple((h - c) / VIEWER.hero_r for h, c in zip(hit, VIEWER.hero))
+        inc = tuple((h - e) / math.dist(hit, eye) for h, e in zip(hit, eye))
+        self.assertAlmostEqual(-sum(a * b for a, b in zip(inc, n)), sum(a * b for a, b in zip(out, n)), places=9)
+        for a, b in zip(hit + out, (3.4004, 2.2954, 1.3486, -0.1305, -0.9761, 0.1740)):
+            self.assertAlmostEqual(a, b, delta=2e-4)
+        self.assertTrue(VIEWER.through_glass(hit, out))
+        self.assertIsNone(VIEWER.ray(432, 0.1, 0.1))                   # off the ornament
+
+    def test_exact_occlusion_and_posts(self):
+        """A window right behind a nearer block is hidden, one above its roof is seen, and a
+        point behind an opaque post is hidden in the flat reflection."""
+        lots = [dict(id=1, x=-3.0, y=-70.0, width=24, depth=12, height=15),
+                dict(id=2, x=-3.0, y=-120.0, width=30, depth=14, height=60)]
+        city = sky.plan_city(lots, SPEC["seed"], VIEW)
+        boxes = sky._boxes(city.buildings)
+        back = next(b for b in city.buildings if b.id == 2)
+        frame = 145
+        hidden = seen = 0
+        for w in back.windows:
+            if w.side != "front":
+                continue
+            c = sky._window_corners(back, w)[4]
+            if not 0.0 < VIEWER.project(frame, c)[0] < 1.0:
+                continue
+            ok = sky._seen_flat(VIEWER, frame, c, boxes, (id(back), w.vol))
+            eye = contract.pose(frame)
+            z_roof = 15 - 0.3 + 0.0           # top of lot 1 above its ground, plus the ground
+            top = eye[2] + (z_roof + back.origin[2] - eye[2]) * (-c[1] + eye[1]) / (64.0 + eye[1])
+            if c[2] < top - 1.0:
+                hidden += 1
+                self.assertFalse(ok, (w.floor, c))
+            elif c[2] > top + 1.0:
+                seen += 1
+        self.assertGreater(hidden, 10)
+        self.assertGreater(seen, 10)
+        front = next(b for b in city.buildings if b.id == 1)
+        x, y, z, _ = contract.pose(frame)
+        half = 0.5 * SPEC["panes"]["post_width"]
+        for edge in SPEC["panes"]["edges"]:
+            u = contract.screen_x(frame, edge)
+            if not 0.02 < u < 0.98:
+                continue
+            depth = -front.origin[1] - front.volumes[0].y1 - y
+            px = x + (u - 0.5 + contract.pose(frame)[3]) * depth * SPEC["camera"]["sensor"] / SPEC["camera"]["lens"]
+            point = (px, front.origin[1] + front.volumes[0].y1, 6.0)
+            self.assertFalse(sky._seen_flat(VIEWER, frame, point, boxes, None))
+            post_px = 2 * half * SPEC["camera"]["lens"] / (-y * SPEC["camera"]["sensor"])    # post width / frame
+            shifted = (px + 2.0 * post_px * depth * SPEC["camera"]["sensor"] / SPEC["camera"]["lens"], point[1], 6.0)
+            self.assertTrue(sky._seen_flat(VIEWER, frame, shifted, boxes, None))
+
+    def test_selective_reduction_behind_the_hero(self):
+        """Far plane of the halo set keeps only cold stairs and rare warm kitchens; the rest of
+        the set keeps CALM of its light instead of going black (round two: all dark)."""
+        city = self.wide
+        report = " ".join(city.report)
+        self.assertIn("thinned to cold stairs and warm kitchens", report)
+        far = [(b, w) for b in city.buildings for w in b.windows if w.rule == "far"]
+        self.assertGreater(len(far), 100)
+        lit = [(b, w) for b, w in far if w.state != "dark"]
+        self.assertTrue(lit)
+        units = {}
+        for b, w in lit:
+            if w.kind == "stair":
+                self.assertTrue(4300 <= w.kelvin <= 5000 and w.tint == sky.FLUO_TINT)
+            else:
+                self.assertEqual(w.kind, "home")
+                self.assertTrue(2700 <= w.kelvin <= 3100)
+                units[(id(b), w.floor, w.unit)] = units.get((id(b), w.floor, w.unit), 0) + 1
+        self.assertTrue(units and max(units.values()) == 1)              # one kitchen per apartment
+        self.assertLess(len(lit), 0.2 * len(far))                        # rare
+        hero = [w for b in city.buildings for w in b.windows if w.rule == "hero"]
+        calm = [w for w in hero if w.state != "dark"]
+        self.assertTrue(calm and all(w.power <= sky.CALM * 1.8 + 1e-9 for w in calm))
+        self.assertTrue(all(w.kind in ("shop", "lobby") for w in hero if w.state == "dark"))
+        halo = int(report.split("hero: ")[1].split()[0])
+        dark = sum(w.state == "dark" for _, w in far) + len(hero) - len(calm)
+        self.assertLess(dark + len(calm), 1.6 * halo)
+        self.assertGreater(len(calm) + len(lit), 0.1 * halo)             # light stays in the set
+
+    def test_free_spot_through_the_meshes(self):
+        """Rays of the ornament around (0.47, 0.47) at 432, traced through the real meshes of
+        this module (same tracer as --preview): the first lit thing they meet is never a window."""
+        for city in (CITY, self.example):
+            tris = _triangles(city)
+            root, order = _bvh(tris)
+            n, hits = 31, 0
+            for i in range(n):
+                for j in range(n):
+                    du, dv = 2 * i / (n - 1) - 1, 2 * j / (n - 1) - 1
+                    if du * du + dv * dv > 1:
+                        continue
+                    ray = VIEWER.ray(432, sky.SPOT_UV[0] + du * sky.SPOT_R, sky.SPOT_UV[1] + dv * sky.SPOT_R * 16 / 9)
+                    if not ray or not VIEWER.through_glass(*ray):
+                        continue
+                    hit = _cast(root, order, tris, ray[0], ray[1])
+                    if hit is None:
+                        continue
+                    hits += 1
+                    kind, light = tris[hit[0]][3]
+                    if kind == "emit" and city is not None:
+                        lum = max(0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] for c in light)
+                        facade_haze = lum <= sky.HAZE_MAX * 1.01
+                        self.assertTrue(facade_haze, (i, j, lum))
+            self.assertGreater(hits, 50)
+
+    def test_staged_apartments(self):
+        """One drawn curtain, one side partition under a lit ceiling and two calm gradients,
+        in near apartments above the eye line that both views show."""
+        for city in (self.wide, self.example):
+            staged = [line for line in city.report if line.startswith("stage:")]
+            styles = [line.split()[3] for line in staged]
+            self.assertEqual(sorted(styles), ["curtain", "gradient", "gradient", "side"], staged)
+            flat = (115, 173, 250, 279)
+            ball = (372, 408, 432)
+            boxes = sky._boxes(city.buildings)
+            for b in city.buildings:
+                ws = [w for w in b.windows if w.rule == "stage"]
+                for w in ws:
+                    self.assertGreaterEqual(w.z0 + b.origin[2], sky.EYE_CLEAR)
+                    self.assertEqual(b.lod, 2)
+                    c = sky._window_corners(b, w)[4]
+                    own = (id(b), w.vol)
+                    if w.style in ("curtain", "side"):
+                        self.assertTrue(any(sky._seen_flat(VIEWER, f, c, boxes, own) for f in flat))
+                        self.assertTrue(any(sky._seen_ball(VIEWER, f, c, boxes, own) for f in ball))
+                side = [w for w in ws if w.style == "side"]
+                if side:
+                    w = side[0]
+                    self.assertTrue(0.3 <= abs(w.share) <= 0.5)
+                    m = sky.building_mesh(b)
+                    parts = [f for f, r in zip(m.faces, m.roles) if r == "partition"]
+                    self.assertEqual(len(parts), 1)
+                    self.assertEqual(len(m.faces), sky.estimate_faces(b))
+                    light = [l for l, r in zip(m.light, m.roles) if r == "partition"][0]
+                    self.assertTrue(all(sum(c) > 0 for c in light))
+                curtains = [w for w in ws if w.style == "curtain"]
+                for w in curtains:
+                    self.assertEqual(w.state, "curtain")
+                rows = {}
+                for w in ws:
+                    if w.style == "lamp":
+                        rows.setdefault((w.floor, w.vol, w.side, w.unit), []).append(w)
+                for row in rows.values():
+                    row.sort(key=lambda w: w.s0)
+                    top = max(range(len(row)), key=lambda i: row[i].power)
+                    for i in range(len(row) - 1):           # a calm slope away from the main room
+                        if i < top:
+                            self.assertLessEqual(row[i].power, row[i + 1].power + 1e-12)
+                        else:
+                            self.assertGreaterEqual(row[i].power, row[i + 1].power - 1e-12)
+
+    def test_energy_merge(self):
+        """A facade that no film camera shows flat and that is below a pixel in the ornament
+        merges runs of lit windows into one cell with the same emitted light."""
+        lots = [dict(id=7, x=-420.0, y=-300.0, width=40, depth=20, height=36)]
+        merged = sky.plan_city(lots, SPEC["seed"], VIEW, viewer=VIEWER)
+        saved = sky.MERGE_PX
+        try:
+            sky.MERGE_PX = 0.0
+            whole = sky.plan_city(lots, SPEC["seed"], VIEW, viewer=VIEWER)
+        finally:
+            sky.MERGE_PX = saved
+        cells = [w for b in merged.buildings for w in b.windows if w.energy is not None]
+        self.assertTrue(cells)
+        self.assertTrue(any("merge:" in line for line in merged.report))
+
+        def light(ws):
+            total = [0.0, 0.0, 0.0]
+            for w in ws:
+                if w.state == "dark":
+                    continue
+                area = (w.s1 - w.s0) * (w.z1 - w.z0)
+                g = 1.0 if w.energy is not None else sky._flat_mean(w.style)
+                for i, c in enumerate(sky.window_rgb(w)):
+                    total[i] += c * g * area
+            return total
+        for b0, b1 in zip(whole.buildings, merged.buildings):
+            for a, c in zip(light(b0.windows), light(b1.windows)):
+                self.assertAlmostEqual(a, c, delta=1e-9 * max(1.0, a))
+            self.assertLess(len(b1.windows), len(b0.windows))
+            m = sky.building_mesh(b1)
+            self.assertEqual(len(m.faces), sky.estimate_faces(b1))
+            shell = [f for f, r in zip(m.faces, m.roles) if r not in OPEN_ROLES]
+            edges = directed_edges(shell)
+            self.assertTrue(all(n == 1 and (e[1], e[0]) in edges for e, n in edges.items()))
+        for w in cells:
+            self.assertGreater(w.s1 - w.s0, merged.buildings[0].win_w)
+        for b in self.wide.buildings:                   # in the film: only facades it never shows flat
+            for w in b.windows:
+                if w.energy is not None:
+                    v = b.volumes[w.vol]
+                    fr = sky._frame(v, w.side)
+                    corners = [sky._world(b, v, w.side, s, z) for s in (0.0, fr[3]) for z in (v.z0, v.z1)]
+                    self.assertFalse(sky._in_flat_view(VIEWER, corners))
+
+    def test_drawing_guard(self):
+        """While the drawing is read (110...122) every lit opening that the flat reflection
+        shows on the island outline or the stone cheek inside the drawing pane is quieted,
+        a group calmed behind the hero included (lot 10003 lobby, see NOTES)."""
+        city = self.wide
+        lines = sky.drawing_lines(VIEWER)
+        half = 0.5 * SPEC["panes"]["post_width"]
+        vols = [(b, vi, tuple(o + c for o, c in zip(b.origin, (v.x0, v.y0, v.z0))),
+                 tuple(o + c for o, c in zip(b.origin, (v.x1, v.y1, v.z1))))
+                for b in city.buildings for vi, v in enumerate(b.volumes)]
+        quieted = 0
+        for f in range(sky.DRAWING_READ[0], sky.DRAWING_READ[1] + 1):
+            span = contract.spans(f).get("drawing")
+            if not span:
+                continue
+            segs = [(VIEWER.project(f, p, False), VIEWER.project(f, q, False)) for p, q in lines]
+            x, y, z, _ = contract.pose(f)
+            for b in city.buildings:
+                for w in b.windows:
+                    if w.state == "dark":
+                        continue
+                    corners = sky._window_corners(b, w)
+                    uv = [VIEWER.project(f, p) for p in corners[:4]]
+                    box = (max(min(p[0] for p in uv) - 2 / 960, span[0]), min(p[1] for p in uv) - 2 / 540,
+                           min(max(p[0] for p in uv) + 2 / 960, span[1]), max(p[1] for p in uv) + 2 / 540)
+                    if box[0] >= box[2] or not any(sky._segment_box(p, q, box) for p, q in segs):
+                        continue
+                    if not any(ray_reaches((x, -y, z), p, vols, (b, w.vol), f, half) for p in corners):
+                        continue
+                    self.assertIn(w.rule, ("drawing", "spot"), (b.id, w.kind, w.floor, f))
+                    quieted += w.rule == "drawing"
+        self.assertGreater(quieted, 0)                  # the wide layout has a real conflict
+
+    def test_objects_and_build_time(self):
+        """Limit of 200 objects per ten buildings on the layout at 01 scale; build time."""
+        import time
+        t0 = time.perf_counter()
+        bpy, objs, result = run_build(wide_layout())
+        seconds = time.perf_counter() - t0
+        self.assertLessEqual(len(objs), 20 * result["buildings"])
+        self.assertLess(seconds, 60.0)
+        print("\n  wide layout: %d buildings, %d objects, %d faces, build %.1f s (fake bpy)"
+              % (result["buildings"], len(objs), result.get("faces", -1), seconds), file=sys.stderr)
 
 
 # ------------------------------------------------------------------ reflection preview
@@ -1101,12 +1474,13 @@ def fuzz(trials=40):
                 bump(hard, "inward shell")
             if len(m.faces) != sky.estimate_faces(b):
                 bump(hard, "estimate")
-            if len({(round(w.s1 - w.s0, 6), round(w.z1 - w.z0, 6)) for w in b.windows}) > 1:
+            openings = [w for w in b.windows if w.energy is None]          # merged cells: no room
+            if len({(round(w.s1 - w.s0, 6), round(w.z1 - w.z0, 6)) for w in openings}) > 1:
                 bump(hard, "window scale")
             if abs(b.volumes[-1].z1 - b.height) > 1e-6 or 1 + len(b.roof) > 20:
                 bump(hard, "height or objects")
             for vi, v in enumerate(b.volumes):
-                boxes = sorted(room_box(v, w) for w in b.windows if w.vol == vi)
+                boxes = sorted(room_box(v, w) for w in openings if w.vol == vi)
                 if any(not (v.x0 < q[0] and q[3] < v.x1 and v.y0 < q[1] and q[4] < v.y1 and v.z0 < q[2]
                             and q[5] < v.deck) for q in boxes):
                     bump(hard, "room outside volume")

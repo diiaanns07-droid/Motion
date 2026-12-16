@@ -14,6 +14,16 @@ spec.continuity.hero stay dark, one ground surface runs from the street edge int
 the blocks and the level of detail follows the window size on screen. Values come
 from spec.continuity when present, with compact fallbacks for the first-round base.
 
+Round 3 adds the second view: the gold ornament of the close-up (frames 289-432) sees the
+city through the window. Only groups really seen behind the ornament in the flat reflection
+(not hidden by a post or another block) are reduced, and selectively: they keep a quarter
+of their light; in the far plane only cold stairwells and rare warm kitchens stay, in the
+near plane one apartment shows a drawn curtain, another a side partition under a lit
+ceiling and two a calm gradient. Groups that would cut the island outline or the stone
+cheek while the drawing is read are quieted, a free spot is kept dark for the coordinator
+at frame 432, and windows that are below a pixel in every view that shows them merge by
+energy into one flat cell per run. The rest of the city is lit exactly as in round two.
+
 Local frame of a building: origin at the lot centre on the ground level,
 +X along the facade, +Y towards the camera, +Z up, metres, unit scale.
 """
@@ -60,6 +70,19 @@ REF_CAM = (0.0, -1.8, 1.45)    # camera reference when the contract cannot be lo
 LENS_K = 32.0 / 36.0           # lens / sensor fallback
 HERO_FALLBACK = {"center": (3.40, 2.38, 1.34), "radius": 0.085}
 STREET_FALLBACK = {"street_end_y": -55.0, "road_z": -0.45, "curb": 0.15, "first_front_y": -58.0}
+CALM = 0.25              # light kept by a group really seen behind the ornament (round 3)
+DRAWING_READ = (110, 122)  # the calm reading moment of the drawing of unit 10
+QUIET = 0.3              # light kept by a group that would cross a line of the drawing stage
+EYE_CLEAR = 3.0          # staged apartments start above this height (the eye-level band)
+FAR_PLANE = 160.0        # mirrored depth of the far plane: cold stairs and rare warm kitchens
+MERGE_PX = 1.0           # windows narrower than this in the ornament at 432 merge by energy
+SPOT_UV = (0.47, 0.47)   # free spot on the ornament at the last close-up frame
+SPOT_R = 0.012           # its radius in frame widths (11.5 px at 960, 23 px at 1920)
+GLASS_TOP = 2.80         # top of the glazing seen from the room (spec.continuity.soffit_z)
+MARKS_FALLBACK = {"hold": 288, "closeup_last": 432}
+CLOSEUP_FALLBACK = {"end_xyz": (3.465, 1.842, 1.36), "end_lens_mm": 51.0, "arc_xz": (-0.30, 0.09)}
+DRAWING_FALLBACK = {"soffit_z": 2.80, "cove_yz": (5.40, 2.94), "cove_start_y": 5.20,
+                    "stone_x": (-6.0, -0.72), "island": {"x": (-3.5, -0.9), "y": (3.0, 4.3), "top_z": 0.92}}
 
 FACADE, INTERIOR, GLASS, BEACON = range(4)
 FAMILIES = ("loft", "slab", "tower")
@@ -142,6 +165,19 @@ def _k(v):
 
 def _mul(c, s):
     return (c[0] * s, c[1] * s, c[2] * s)
+
+
+def _dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _unit(v):
+    n = math.sqrt(_dot(v, v))
+    return (v[0] / n, v[1] / n, v[2] / n)
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 
 
 def kelvin_rgb(kelvin, tint=0.0):
@@ -279,6 +315,9 @@ class Window:
     fade: float = 1.0      # far line: radiance factor by distance
     desat: float = 0.0     # far line: blend towards the dusk haze
     room_max: float = 0.0  # deepest room that stays inside its zone
+    energy: tuple = None   # merged cell: energy-preserving light of the windows it replaces
+    rule: str = ""         # camera pass that changed the light: hero, far, spot, stage or drawing
+    count: int = 1         # windows this opening stands for (a merged cell: the run length)
 
 
 @dataclass
@@ -304,6 +343,7 @@ class Building:
     lod: int = 2           # 2 rooms, 1 shallow pockets, 0 flat lit cells
     lod_px: float = 0.0    # window width on a 1920 px frame at the closest approach
     far: bool = False      # facade takes the haze material of the far line
+    merge: bool = False    # lit windows below a pixel in the ornament merge by energy
 
 
 @dataclass
@@ -575,6 +615,7 @@ def _limit_depths(v, wins):
 
 # ------------------------------------------------------------------ light
 def _lit(w, kelvin, power, style, tint=0.0, curtain=False, share=0.0):
+    """Light a window; share is a partly drawn curtain, or for "side" the partition place."""
     w.state = "curtain" if curtain else "open"
     w.style = "curtain" if curtain else style
     w.kelvin = _clamp(kelvin, 1900.0, 7000.0)
@@ -856,15 +897,74 @@ def _screen_lod(b, viewer):
     b.lod = 2 if b.lod_px >= LOD_PX[0] else 1 if b.lod_px >= LOD_PX[1] else 0
 
 
-def _darken_groups(b, marked):
-    """Darken whole facade groups (apartment, shop, office zone, landing), never single holes."""
+def _boxes(buildings):
+    """World box of every volume: the occluders of both views."""
+    out = []
+    for b in buildings:
+        ox, oy, oz = b.origin
+        for vi, v in enumerate(b.volumes):
+            out.append(((id(b), vi), (ox + v.x0, oy + v.y0, oz + v.z0), (ox + v.x1, oy + v.y1, oz + v.z1)))
+    return out
+
+
+def _hit(a, d, lo, hi, t_max):
+    """Entry parameter of the ray a + t d into the box (slab test), or None."""
+    t0, t1 = 0.0, t_max
+    for k in range(3):
+        if -1e-12 < d[k] < 1e-12:
+            if a[k] < lo[k] or a[k] > hi[k]:
+                return None
+            continue
+        ta, tb = (lo[k] - a[k]) / d[k], (hi[k] - a[k]) / d[k]
+        if ta > tb:
+            ta, tb = tb, ta
+        if ta > t0:
+            t0 = ta
+        if tb < t1:
+            t1 = tb
+        if t0 > t1:
+            return None
+    return t0
+
+
+def _seen_flat(viewer, frame, point, boxes, own):
+    """True when a city point shows in the flat reflection: inside the frame, not behind a
+    post of the glazing and not behind another volume (exact segment-box test from the
+    camera mirrored in the pane)."""
+    u, v = viewer.project(frame, point)
+    if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+        return False
+    x, y, z, _ = viewer.poses[frame - 1]
+    half = viewer.post * viewer.k / -y
+    if any(abs(u - viewer.screen_x(frame, e)) < half for e in viewer.edges):
+        return False
+    eye = (x, -y, z)
+    d = (point[0] - x, point[1] + y, point[2] - z)
+    lo_x, hi_x = min(x, point[0]), max(x, point[0])
+    for key, lo, hi in boxes:
+        if key == own or hi[1] <= point[1] or hi[0] < lo_x or lo[0] > hi_x:
+            continue
+        if _hit(eye, d, lo, hi, 1.0 - 1e-6) is not None:
+            return False
+    return True
+
+
+def _rows(b):
+    """Windows of each floor (landings apart) in facade order."""
     rows = {}
     for w in b.windows:
         rows.setdefault((w.floor, w.kind == "stair"), []).append(w)
     for row in rows.values():
         row.sort(key=lambda w: (w.vol, SIDE_RANK[w.side], w.s0))
-    done = set()
-    for w in marked:
+    return rows
+
+
+def _group_lists(b, marked, span=2):
+    """Whole facade groups around marked windows, each window in one group, in a stable
+    facade order: an apartment, a shop, a landing, and for offices and lobbies the window
+    with span neighbours on each side (a zone)."""
+    rows, out, seen = _rows(b), [], set()
+    for w in sorted(marked, key=lambda w: (w.floor, w.vol, SIDE_RANK[w.side], w.s0)):
         row = rows[(w.floor, w.kind == "stair")]
         if w.kind in ("home", "shop"):
             group = [x for x in row if x.unit == w.unit]
@@ -872,21 +972,40 @@ def _darken_groups(b, marked):
             group = [w]
         else:
             i = next(i for i, x in enumerate(row) if x is w)
-            group = row[max(0, i - 2):i + 3]
-        for x in group:
-            if x.state != "dark":
-                done.add(id(x))
-            _dark(x)
-    return len(done)
+            group = row[max(0, i - span):i + span + 1]
+        group = [x for x in group if id(x) not in seen]
+        seen.update(id(x) for x in group)
+        if group:
+            out.append(group)
+    return out
 
 
-def _hero_shadow(buildings, viewer):
-    """Keep dark every facade group whose reflection passes behind spec.continuity.hero.
+def _groups(b, marked, span=2):
+    """The windows of _group_lists in one list."""
+    return [w for group in _group_lists(b, marked, span) for w in group]
 
-    The selection is made once in world space from the contract camera, so it is the
-    same in every state and no screen mask is involved."""
+
+def _window_corners(b, w):
+    v = b.volumes[w.vol]
+    return [_world(b, v, w.side, s, z) for s, z in ((w.s0, w.z0), (w.s1, w.z0), (w.s1, w.z1), (w.s0, w.z1))] + \
+        [_world(b, v, w.side, 0.5 * (w.s0 + w.s1), 0.5 * (w.z0 + w.z1))]
+
+
+def _hero_calm(buildings, viewer, seed=0):
+    """Selective reduction behind spec.continuity.hero; round two darkened all of it.
+
+    The halo set holds the lit windows projected inside the halo disk on a frame of
+    1...288, as in round two; seen in the ornament, it lies around the centre and along the
+    eye line. Its far plane keeps only cold stairwells and rare warm kitchens, a sparse
+    texture. In its near plane shop fronts and lobbies stay dark as in round two: the
+    ornament shows any light on a black facade, and they would draw a belt along the eye
+    line. Apartments, offices and landings of the near plane, and every window of the set
+    really seen in the flat reflection (not hidden by a post or by another volume), keep
+    CALM of their light: too faint for the flat reflection (two layers of about 4 %), still
+    alive in the ornament (about 80 %). Chosen once in world space by stable facade groups,
+    in every state. Returns the calmed windows and the size of the set."""
     if viewer is None:
-        return 0
+        return 0, 0
     aspect = 16.0 / 9.0
     samples = []
     for f in range(1, viewer.frames + 1):
@@ -896,37 +1015,410 @@ def _hero_shadow(buildings, viewer):
         if -rad < u < 1.0 + rad:
             samples.append((f, u, v, rad))
     if not samples:
-        return 0
-    v_lo = min(v - rad * aspect for _, _, v, rad in samples) - 0.01
-    v_hi = max(v + rad * aspect for _, _, v, rad in samples) + 0.01
-    darkened = 0
+        return 0, 0
+    v_lo = min(v - rad * aspect for _, _, v, rad in samples) - 0.02
+    v_hi = max(v + rad * aspect for _, _, v, rad in samples) + 0.02
+    boxes, calmed, total = _boxes(buildings), 0, 0
     for b in buildings:
-        marked = []
+        halo, seen = [], []
         for w in b.windows:
             if w.state == "dark":
                 continue
-            vol = b.volumes[w.vol]
-            corners = [_world(b, vol, w.side, s, z) for s, z in ((w.s0, w.z0), (w.s1, w.z0), (w.s1, w.z1), (w.s0, w.z1))]
-            vs = [viewer.project(samples[0][0], c)[1] for c in corners]
-            if max(vs) < v_lo or min(vs) > v_hi:
+            points = _window_corners(b, w)
+            c = points[4]
+            if not v_lo < viewer.project(samples[0][0], c)[1] < v_hi:
                 continue
+            reach = 0.75 * max(w.s1 - w.s0, w.z1 - w.z0) * viewer.k / (-c[1] - viewer.y_max)   # > half diagonal
+            inside = False
             for f, u, v, rad in samples:
-                uv = [viewer.project(f, c) for c in corners]
+                cu, cv = viewer.project(f, c)
+                if (cu - u) ** 2 + ((cv - v) / aspect) ** 2 > (rad + reach) ** 2:
+                    continue
+                uv = [viewer.project(f, p) for p in points[:4]]
                 us, vs = [p[0] for p in uv], [p[1] for p in uv]
                 du = max(min(us) - u, 0.0, u - max(us))
                 dv = max(min(vs) - v, 0.0, v - max(vs)) / aspect
-                if du * du + dv * dv <= rad * rad:
+                if du * du + dv * dv > rad * rad:
+                    continue
+                inside = True
+                if any(_seen_flat(viewer, f, p, boxes, (id(b), w.vol)) for p in points):
+                    seen.append(w)
+                    break
+            if inside:
+                halo.append(w)
+        total += len(halo)
+        far = [w for w in halo if _depth(_window_corners(b, w)[4][1]) > FAR_PLANE]
+        near = [w for w in halo if _depth(_window_corners(b, w)[4][1]) <= FAR_PLANE]
+        for group in _group_lists(b, far):
+            _far_texture(b, group, seed)
+        street = [w for w in near if w.kind in ("shop", "lobby")]
+        for x in _groups(b, street):          # shop fronts on the eye line stay dark: no belt
+            if x.kind in ("shop", "lobby"):
+                _dark(x)
+                x.rule = "hero"
+        for x in _groups(b, [w for w in near + seen if w.kind not in ("shop", "lobby")]):
+            if x.state != "dark" and x.rule != "hero":
+                x.power *= CALM
+                x.rule = "hero"
+                calmed += 1
+    return calmed, total
+
+
+def _far_texture(b, group, seed):
+    """Far plane of the halo set: a stairwell turns cold, an apartment keeps at most one warm
+    kitchen (two in five do), offices, shops and lobbies go dark."""
+    w0 = group[0]
+    r = _rng(seed, b.key, "far", w0.floor, w0.vol, w0.side, w0.col)
+    lit = [w for w in group if w.state != "dark"]
+    if w0.kind == "stair":
+        for w in lit:
+            _lit(w, _uni(r, 4300, 5000), w.power, "ceiling", FLUO_TINT)
+    elif w0.kind == "home" and lit and r.random() < 0.4:
+        keep = lit[int(r.random() * len(lit))]
+        for w in lit:
+            if w is keep:
+                _lit(w, _uni(r, 2700, 3100), _uni(r, 0.8, 1.1), "ceiling")
+            else:
+                _dark(w)
+    else:
+        for w in lit:
+            _dark(w)
+    for w in group:
+        w.rule = "far"
+
+
+def _seen_ball(viewer, frame, point, boxes, own):
+    """True when the ornament shows a city point on this close-up frame: the mirror point on
+    the sphere (three fixed-point steps), facing the camera, a clear path through the
+    glazing and no other volume between."""
+    eye = viewer.camera_at(frame)[0]
+    h = viewer.hero
+    out = _unit(tuple(p - c for p, c in zip(point, h)))
+    hit = h
+    for _ in range(3):
+        inc = _unit(tuple(a - e for a, e in zip(hit, eye)))
+        n = _unit(tuple(o - i for o, i in zip(out, inc)))
+        hit = tuple(c + viewer.hero_r * x for c, x in zip(h, n))
+        out = _unit(tuple(p - q for p, q in zip(point, hit)))
+    if _dot(n, tuple(e - q for e, q in zip(eye, hit))) <= 0 or not viewer.through_glass(hit, out):
+        return False
+    u, v = _ball_uv(viewer, frame, hit)
+    if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+        return False
+    d = tuple(p - q for p, q in zip(point, hit))
+    lo_x, hi_x = min(hit[0], point[0]), max(hit[0], point[0])
+    for key, lo, hi in boxes:
+        if key == own or hi[1] <= point[1] or hi[0] < lo_x or lo[0] > hi_x:
+            continue
+        if _hit(hit, d, lo, hi, 1.0 - 1e-6) is not None:
+            return False
+    return True
+
+
+def _ball_uv(viewer, frame, point):
+    """Image position of a room point on a close-up frame (inverse of Viewer.ray's camera)."""
+    eye, forward, shift, lens = viewer.camera_at(frame)
+    right = _unit(_cross(forward, (0.0, 0.0, 1.0)))
+    up = _cross(right, forward)
+    d = tuple(p - e for p, e in zip(point, eye))
+    depth = _dot(d, forward)
+    k = lens / viewer.sensor
+    return 0.5 - shift + _dot(d, right) / depth * k, 0.5 - _dot(d, up) / depth * k * 16.0 / 9.0
+
+
+def _stage_near(buildings, viewer, seed=0):
+    """Life in a few near apartments that both views show: one drawn curtain, one side
+    partition under a lit ceiling, two calm gradients through the rooms.
+
+    Candidates are lit apartments with rooms (level of detail 2), untouched by the other
+    passes, nearest first; an apartment qualifies when the flat reflection shows it on 115,
+    173, 250 or 279 and the ornament on 372, 408 or 432. Returns the staged apartments."""
+    if viewer is None:
+        return []
+    last = viewer.marks["closeup_last"]
+    flat = [f for f in (115, 173, 250, 279) if f <= viewer.frames]
+    ball = [f for f in (last - 60, last - 24, last) if f > viewer.marks["hold"]]
+    boxes, units = _boxes(buildings), []
+    for b in buildings:
+        if b.lod < 2:
+            continue
+        rows = {}
+        for w in b.windows:
+            if w.kind == "home":
+                rows.setdefault((w.floor, w.vol, w.side, w.unit), []).append(w)
+        for key, ws in rows.items():
+            if ws[0].z0 + b.origin[2] < EYE_CLEAR:
+                continue                     # no staged light in the eye-level band
+            if any(w.state != "dark" for w in ws) and not any(w.rule for w in ws):
+                ws.sort(key=lambda w: w.s0)
+                y = _window_corners(b, ws[0])[4][1]
+                units.append((round(_depth(y), 1), b.key, str(b.id), key[0], key[1], SIDE_RANK[key[2]], ws[0].s0, b, ws))
+    units.sort(key=lambda item: item[:7])
+    wanted = ["curtain", "side", "gradient", "gradient"]
+    staged = []
+    for *_, b, ws in units:
+        if not wanted:
+            break
+        style = wanted[0]
+        if style == "gradient" and len(ws) < 2:
+            continue
+        lit = [w for w in ws if w.state != "dark"]
+        own = (id(b), ws[0].vol)
+        if not any(_seen_flat(viewer, f, _window_corners(b, w)[4], boxes, own) for f in flat for w in lit):
+            continue
+        if not any(_seen_ball(viewer, f, _window_corners(b, w)[4], boxes, own) for f in ball for w in lit):
+            continue
+        wanted.pop(0)
+        r = _rng(seed, b.key, "stage", ws[0].floor, ws[0].vol, ws[0].side, ws[0].col)
+        main = max(lit, key=lambda w: w.power)
+        if style == "curtain":
+            _lit(main, _uni(r, 2600, 3000), main.power, "curtain", curtain=True)
+            touched = [main]
+        elif style == "side":
+            _lit(main, main.kelvin, main.power, "side",
+                 share=_uni(r, 0.3, 0.5) * (1.0 if r.random() < 0.5 else -1.0))
+            touched = [main]
+        else:
+            i0 = ws.index(main)
+            for i, w in enumerate(ws):
+                _lit(w, main.kelvin + 30.0 * abs(i - i0), main.power * max(0.35, 0.6 ** abs(i - i0)), "lamp")
+            touched = list(ws)
+        for w in touched:
+            w.rule = "stage"
+        staged.append((b.id, style, ws[0].floor, ws[0].side, len(touched)))
+    return staged
+
+
+def _segment_box(p, q, box):
+    """Liang-Barsky: does the segment pq cross the box (u0, v0, u1, v1)?"""
+    t0, t1 = 0.0, 1.0
+    du, dv = q[0] - p[0], q[1] - p[1]
+    for pk, qk in ((-du, p[0] - box[0]), (du, box[2] - p[0]), (-dv, p[1] - box[1]), (dv, box[3] - p[1])):
+        if pk == 0:
+            if qk < 0:
+                return False
+            continue
+        t = qk / pk
+        if pk < 0:
+            t0 = max(t0, t)
+        else:
+            t1 = min(t1, t)
+        if t0 > t1:
+            return False
+    return True
+
+
+def drawing_lines(viewer):
+    """Lines the drawing of unit 10 builds and holds for reading: the island outline at
+    its 0.92 m top and the stone cheek, both from spec.continuity."""
+    d = viewer.drawing
+    soffit, stone, isl = d["soffit_z"], d["stone_x"][1], d["island"]
+    lines = [((stone, viewer.room_y, 0.0), (stone, viewer.room_y, soffit))]
+    corners = [(x, y, z) for x in isl["x"] for y in isl["y"] for z in (0.0, isl["top_z"])]
+    lines += [(a, c) for a in corners for c in corners if a < c and sum(p != q for p, q in zip(a, c)) == 1]
+    return lines
+
+
+def _drawing_guard(buildings, viewer):
+    """Quiet the groups whose reflection would cut a drawing line while the drawing is read.
+
+    Checked on every frame of DRAWING_READ inside the drawing pane, with 2 px of margin at
+    960 px and the visibility of the hero pass. An apartment or a shop is quieted whole, an
+    office or lobby window alone (offices show single dark windows anyway); a quieted
+    window keeps QUIET of its light, a group already calmed behind the hero included."""
+    if viewer is None or viewer.contract is None:
+        return 0
+    tol_u, tol_v = 2.0 / 960, 2.0 / 540
+    lines = drawing_lines(viewer)
+    frames = []
+    for f in range(DRAWING_READ[0], min(DRAWING_READ[1], viewer.frames) + 1):
+        span = viewer.contract.spans(f).get("drawing")
+        if span:
+            segs = [(viewer.project(f, p, mirror=False), viewer.project(f, q, mirror=False)) for p, q in lines]
+            frames.append((f, span, segs, viewer.poses[f - 1]))
+    boxes, quieted = _boxes(buildings), 0
+    k, aspect = viewer.k, 16.0 / 9.0
+    for b in buildings:
+        marked = []
+        for w in b.windows:
+            if w.state == "dark" or w.rule in ("spot", "drawing"):
+                continue
+            points = _window_corners(b, w)
+            for f, (a, c), segs, (x, y, z, shift) in frames:
+                us, vs = [], []
+                for px, py, pz in points[:4]:
+                    scale = k / (-py - y)
+                    us.append(0.5 - shift + (px - x) * scale)
+                    vs.append(0.5 - (pz - z) * scale * aspect)
+                box = (max(min(us) - tol_u, a), min(vs) - tol_v, min(max(us) + tol_u, c), max(vs) + tol_v)
+                if box[0] >= box[2] or box[1] > 1.0 or box[3] < 0.0:
+                    continue
+                if not any(_segment_box(p, q, box) for p, q in segs):
+                    continue
+                if any(_seen_flat(viewer, f, p, boxes, (id(b), w.vol)) for p in points):
                     marked.append(w)
                     break
-        darkened += _darken_groups(b, marked)
-    return darkened
+        for x in _groups(b, marked, span=0):
+            if x.state != "dark" and x.rule not in ("spot", "drawing"):
+                x.power *= QUIET              # a calmed group behind the hero gets quieter still
+                x.rule = "drawing"
+                quieted += 1
+    return quieted
+
+
+def _free_spot(buildings, viewer):
+    """Keep dark the groups the ornament shows around SPOT_UV on the last close-up frame.
+
+    Rays of core.extension.reflection_ray (same formulas) over a disk of radius SPOT_R leave
+    through clear glazing; the first volume each ray meets marks the windows near its hit,
+    within the diagonal of the sample grid. Apartments and shops go dark whole, office
+    windows alone, in every state."""
+    if viewer is None:
+        return 0
+    frame, n = viewer.marks["closeup_last"], 41           # about two samples per pixel at 960
+    du_step = 2.0 * SPOT_R / (n - 1)
+    a = viewer.ray(frame, SPOT_UV[0], SPOT_UV[1])
+    c = viewer.ray(frame, SPOT_UV[0] + du_step, SPOT_UV[1])
+    if a is None or c is None:
+        return 0
+    step = math.acos(max(-1.0, min(1.0, _dot(a[1], c[1]))))
+    rays, reach = [], 1.0 + 2.0 / (n - 1)      # one sample step beyond the rim
+    for i in range(-1, n + 1):
+        for j in range(-1, n + 1):
+            du, dv = 2.0 * i / (n - 1) - 1.0, 2.0 * j / (n - 1) - 1.0
+            if du * du + dv * dv > reach * reach + 1e-9:
+                continue
+            ray = viewer.ray(frame, SPOT_UV[0] + du * SPOT_R, SPOT_UV[1] + dv * SPOT_R * 16.0 / 9.0)
+            if ray and viewer.through_glass(*ray):
+                rays.append(ray)
+    by_key = {(id(b), vi): b for b in buildings for vi in range(len(b.volumes))}
+    boxes = _boxes(buildings)
+    marked = {}
+    for hit, d in rays:
+        best = None
+        for key, lo, hi in boxes:
+            t = _hit(hit, d, lo, hi, 1e9)
+            if t is not None and (best is None or t < best[0]):
+                best = (t, key)
+        if best is None:
+            continue
+        t, key = best
+        b, vi = by_key[key], key[1]
+        p = tuple(h + t * e for h, e in zip(hit, d))
+        lo, hi = next((lo, hi) for k_, lo, hi in boxes if k_ == key)
+        face = min(range(3), key=lambda k: min(abs(p[k] - lo[k]), abs(p[k] - hi[k])))
+        # the diagonal between samples, stretched along the face when the ray grazes it
+        tol = 0.75 * step * t / max(0.2, abs(d[face])) + 0.05
+        for w in b.windows:
+            if w.vol != vi:
+                continue
+            q = _window_corners(b, w)
+            if all(min(e[k] for e in q) - tol <= p[k] <= max(e[k] for e in q) + tol for k in range(3)):
+                marked.setdefault(id(b), (b, []))[1].append(w)
+    count = 0
+    for b, ws in marked.values():
+        for x in _groups(b, ws, span=0):
+            if x.state != "dark":
+                count += 1
+            _dark(x)
+            x.rule = "spot"
+    return count
+
+
+def _flat_mean(style):
+    """Mean of the flat glow over the opening height."""
+    return sum(_flat_glow(style, h) for h in (0.0, 0.25, 0.5, 0.75, 1.0)) / 5.0
+
+
+def _merge_far(b, viewer):
+    """Lit windows below MERGE_PX in every view that shows them merge by energy.
+
+    A facade qualifies when no camera of the film shows it in the flat reflection (it stays
+    outside the frame on every frame of 1...288; the close-up turns inside that cone) and
+    its windows are narrower than MERGE_PX in the ornament on the last close-up frame,
+    measured at the centre of the ornament where it magnifies most. A run of lit windows of
+    one floor and kind becomes one flat cell over the same rectangle of facade with the same
+    emitted light; dark windows stay. Returns the number of windows merged."""
+    if viewer is None:
+        return 0
+    magnify = 0.5 * viewer.ball_radius_px(viewer.marks["closeup_last"])   # px per radian
+    merged, out = 0, []
+    faces = {}
+    for w in b.windows:
+        faces.setdefault((w.vol, w.side), []).append(w)
+    for (vi, side), ws in sorted(faces.items(), key=lambda item: (item[0][0], SIDE_RANK[item[0][1]])):
+        v = b.volumes[vi]
+        fr = _frame(v, side)
+        corners = [_world(b, v, side, s, z) for s in (0.0, fr[3]) for z in (v.z0, v.z1)]
+        near = min(math.dist(viewer.hero, p) for p in corners)
+        if b.win_w / near * magnify >= MERGE_PX or _in_flat_view(viewer, corners):
+            out += ws
+            continue
+        rows = {}
+        for w in ws:
+            rows.setdefault(w.floor if w.kind != "stair" else None, []).append(w)
+        out += rows.pop(None, [])            # landings stay single, one per stairwell
+        for key in sorted(rows):
+            run = []
+            for w in sorted(rows[key], key=lambda w: w.s0) + [None]:
+                if w is not None and w.state != "dark" and (
+                        not run or ((run[-1].z0, run[-1].z1, run[-1].kind) == (w.z0, w.z1, w.kind)
+                                    and _gap_free(ws, run[-1].s1, w.s0, w.z0, w.z1))):
+                    run.append(w)
+                    continue
+                if len(run) > 1:
+                    out.append(_merged_cell(run))
+                    merged += len(run)
+                else:
+                    out += run
+                run = []
+                if w is not None:
+                    if w.state == "dark":
+                        out.append(w)
+                    else:
+                        run = [w]
+    if merged:                                   # untouched buildings keep their window order
+        b.windows = out
+    return merged
+
+
+def _gap_free(ws, s0, s1, z0, z1):
+    """No other opening of the facade lies in the wall between two windows of a run."""
+    return not any(w.s0 < s1 and w.s1 > s0 and w.z0 < z1 and w.z1 > z0 for w in ws)
+
+
+def _in_flat_view(viewer, corners):
+    """True when a facade can enter the flat reflection on some frame of 1...288."""
+    for f in range(1, viewer.frames + 1, 4):
+        uv = [viewer.project(f, p) for p in corners]
+        if min(u for u, _ in uv) < 1.02 and max(u for u, _ in uv) > -0.02 and \
+                min(v for _, v in uv) < 1.02 and max(v for _, v in uv) > -0.02:
+            return True
+    return False
+
+
+def _merged_cell(run):
+    """One flat cell for a run of lit windows: the same rectangle sum of emitted light."""
+    first, last = run[0], run[-1]
+    area = (last.s1 - first.s0) * (first.z1 - first.z0)
+    energy = [0.0, 0.0, 0.0]
+    for w in run:
+        g = _flat_mean(w.style) * (w.s1 - w.s0) * (w.z1 - w.z0) / area
+        for i, c in enumerate(window_rgb(w)):
+            energy[i] += c * g
+    lum = 0.2126 * energy[0] + 0.7152 * energy[1] + 0.0722 * energy[2]
+    top = max(run, key=lambda w: w.power)
+    return Window(first.vol, first.side, first.floor, first.col, first.kind, first.unit, first.s0, last.s1,
+                  first.z0, first.z1, first.s0, last.s1, first.z0, first.z1, first.reveal, 0.01,
+                  state="open", style="merged", kelvin=top.kelvin, tint=top.tint, power=lum,
+                  energy=tuple(energy), room_max=0.01, count=sum(w.count for w in run))
 
 
 def plan_city(lots, seed, view_x=(-7.0, 7.0), viewer=None, ground_z=GROUND_Z, street_end=STREET_FAR_Y):
     """Plan all lots; output order and every building depend on ids, not on list order.
 
     Without a viewer (first-round call) the camera reference REF_CAM stands in and the
-    dark disk behind the hero is skipped."""
+    passes that need the camera (hero, drawing, free spot, merging) are skipped."""
     report, buildings, seen = [], [], {}
     for lot in sorted(lots, key=lambda lot: (_key(lot["id"]), str(lot["id"]))):
         key = _key(lot["id"])
@@ -939,9 +1431,23 @@ def plan_city(lots, seed, view_x=(-7.0, 7.0), viewer=None, ground_z=GROUND_Z, st
             _far_line(b)
             _screen_lod(b, viewer)
             buildings.append(b)
-    dark = _hero_shadow(buildings, viewer)
-    if dark:
-        report.append("hero: %d windows kept dark behind spec.continuity.hero" % dark)
+    calm, halo = _hero_calm(buildings, viewer, seed)
+    if halo:
+        report.append("hero: %d lit windows projected behind spec.continuity.hero; far plane thinned "
+                      "to cold stairs and warm kitchens, shop fronts dark, %d windows of near or really seen "
+                      "groups calmed"
+                      % (halo, calm))
+    spot = _free_spot(buildings, viewer)
+    if spot:
+        report.append("spot: %d windows kept dark at the free spot of the ornament" % spot)
+    for staged in _stage_near(buildings, viewer, seed):
+        report.append("stage: lot %s %s on floor %d, %s facade (%d windows)" % staged)
+    quiet = _drawing_guard(buildings, viewer)
+    if quiet:
+        report.append("drawing: %d windows quieted under the drawing lines" % quiet)
+    merged = sum(_merge_far(b, viewer) for b in buildings)
+    if merged:
+        report.append("merge: %d sub-pixel windows merged by energy into flat cells" % merged)
     faces = {id(b): estimate_faces(b) for b in buildings}
     total = sum(faces.values())
     for b in sorted(buildings, key=lambda b: -(b.origin[0] ** 2 + b.origin[1] ** 2)):
@@ -1006,6 +1512,9 @@ def _glow(style, face, t, h):
         return {"back": 0.05, "ceil": 0.95 - 0.45 * t, "side": 0.08 + 0.22 * h, "floor": 0.04}.get(face, 0.1)
     if style == "partition":   # a dark partition right behind the glass, light spills over it
         return {"back": 0.03, "ceil": 0.6, "side": 0.1 * h, "floor": 0.03}.get(face, 0.06)
+    if style == "side":        # a side partition across the room, its ceiling lit on the open side
+        return {"back": 0.3 + 0.3 * h, "ceil": 0.95 - 0.35 * t, "side": 0.18 + 0.25 * h,
+                "floor": 0.12 + 0.1 * t, "partition": 0.4 + 0.3 * h - 0.15 * t}.get(face, 0.15)
     if style == "lamp":
         return {"back": 0.9 - 0.35 * h, "ceil": 0.2 + 0.3 * t, "side": 0.2 + 0.35 * t - 0.1 * h,
                 "floor": 0.25 + 0.35 * t}.get(face, 0.2)
@@ -1026,7 +1535,9 @@ def _haze_rgb():
 
 def window_rgb(w):
     """Scene-linear colour of a lit window before the room glow: lamp colour, power,
-    and the far line pulled towards the dusk haze."""
+    and the far line pulled towards the dusk haze. A merged cell carries its own light."""
+    if w.energy is not None:
+        return w.energy
     base, haze, m = kelvin_rgb(w.kelvin, w.tint), _haze_rgb(), w.desat
     scale = w.power * w.fade
     return tuple(((1.0 - m) * c + m * h) * scale for c, h in zip(base, haze))
@@ -1034,7 +1545,9 @@ def window_rgb(w):
 
 def _flat_glow(style, h):
     """Glow of an opening without a room: strips and partitions keep a lit head."""
-    if style in ("strip", "partition"):
+    if style == "merged":
+        return 1.0
+    if style in ("strip", "partition", "side"):
         return _glow(style, "back", 0.5, h) * (1.0 - h) + _glow(style, "ceil", 0.0, h) * h
     return _glow(style, "back", 0.5, 0.5)
 
@@ -1046,6 +1559,8 @@ def _cavity(m, fr, w, s_pts, z_pts, lod, haze=None):
     nu, nn = (-u[0], -u[1], 0.0), (-n[0], -n[1], 0.0)
     lit = w.state != "dark"
     rgb = window_rgb(w) if lit else ZERO
+    if w.energy is not None:
+        lod = 0
     if lod <= 0:
         pts = ([(s, z0) for s in s_pts] + [(s1, z) for z in z_pts[1:-1]] + [(s, z1) for s in reversed(s_pts)]
                + [(s0, z) for z in reversed(z_pts[1:-1])])
@@ -1077,8 +1592,12 @@ def _cavity(m, fr, w, s_pts, z_pts, lod, haze=None):
         m.face([_pt(fr, *outer[i], r), _pt(fr, *outer[j], r), _pt(fr, *inner[j], r), _pt(fr, *inner[i], r)],
                INTERIOR, "frame", nn, frame)
 
+    side = w.style == "side" and w.share and lit
+    dim_s = (a0 if w.share > 0 else a1) if side else None
+
     def room(kind, pts, normal):
-        light = [_mul(rgb, _glow(w.style, kind, (dd - r) / d, (z - b0) / (b1 - b0))) for _, z, dd in pts]
+        light = [_mul(rgb, _glow(w.style, kind, (dd - r) / d, (z - b0) / (b1 - b0)) * (0.2 if s == dim_s else 1.0))
+                 for s, z, dd in pts]
         m.face([_pt(fr, s, z, dd) for s, z, dd in pts], INTERIOR, "room", normal, light)
 
     room("floor", [(a0, b0, r), (a1, b0, r), (a1, b0, e), (a0, b0, e)], UP)
@@ -1086,7 +1605,14 @@ def _cavity(m, fr, w, s_pts, z_pts, lod, haze=None):
     room("side", [(a0, b0, r), (a0, b1, r), (a0, b1, e), (a0, b0, e)], u)
     room("side", [(a1, b0, r), (a1, b1, r), (a1, b1, e), (a1, b0, e)], nu)
     room("back", [(a0, b0, e), (a1, b0, e), (a1, b1, e), (a0, b1, e)], n)
-    if w.share and lit and w.state != "curtain":
+    if side:                   # the partition: one quad across the depth, lit from the open side
+        cut = s0 + abs(w.share) * (s1 - s0) if w.share > 0 else s1 - abs(w.share) * (s1 - s0)
+        g = r + min(0.3, 0.4 * d)
+        pts = [(cut, b0 + 0.001, g), (cut, b0 + 0.001, e - 0.001), (cut, b1 - 0.001, e - 0.001),
+               (cut, b1 - 0.001, g)]
+        m.face([_pt(fr, s, z, dd) for s, z, dd in pts], INTERIOR, "partition", u if w.share > 0 else nu,
+               [_mul(rgb, _glow("side", "partition", (dd - r) / d, (z - b0) / (b1 - b0))) for _, z, dd in pts])
+    elif w.share and lit and w.state != "curtain":
         cut = s0 + abs(w.share) * (s1 - s0) if w.share > 0 else s1 - abs(w.share) * (s1 - s0)
         c0, c1 = (a0 + 0.001, cut) if w.share > 0 else (cut, a1 - 0.001)
         g = r + min(0.05, 0.5 * d)
@@ -1170,10 +1696,11 @@ def estimate_faces(b):
             if sw:
                 total += len(_facade_layout(_frame(v, side)[3], zl, sw)[2])
                 for w in sw:
-                    if b.lod >= 2:
+                    lod = 0 if w.energy is not None else b.lod
+                    if lod >= 2:
                         total += 13 + GLAZING + bool(w.share and w.state == "open")
                     else:
-                        total += 5 if b.lod == 1 else 1
+                        total += 5 if lod == 1 else 1
             else:
                 total += 1
             total += 2
@@ -1293,16 +1820,28 @@ def _contract(root):
 
 
 class Viewer:
-    """Contract camera path for art direction in world space (never a screen mask)."""
+    """Contract camera path, the close-up of round three and the glazing, all in world space.
 
-    def __init__(self, spec, poses):
+    Used for art direction by stable facade groups, never as a screen mask."""
+
+    def __init__(self, spec, poses, contract=None):
         self.poses = poses
         self.frames = len(poses)
+        self.contract = contract
         self.k = spec["camera"]["lens"] / spec["camera"]["sensor"]
-        hero = spec.get("continuity", {}).get("hero", HERO_FALLBACK)
+        self.lens, self.sensor = spec["camera"]["lens"], spec["camera"]["sensor"]
+        cont = spec.get("continuity", {})
+        hero = cont.get("hero", HERO_FALLBACK)
         self.hero = tuple(float(c) for c in hero["center"])
         self.hero_r = float(hero["radius"])
         self.y_max = max(p[1] for p in poses)
+        self.marks = dict(MARKS_FALLBACK, **cont.get("marks", {}))
+        self.closeup = dict(CLOSEUP_FALLBACK, **cont.get("closeup", {}))
+        self.edges = list(spec["panes"]["edges"])
+        self.post = 0.5 * spec["panes"]["post_width"]
+        self.glass_top = float(cont.get("soffit_z", GLASS_TOP))
+        self.drawing = {key: cont.get(key, value) for key, value in DRAWING_FALLBACK.items()}
+        self.room_y = float(spec.get("room", {}).get("y", (0.0, 5.6))[1])
 
     def project(self, frame, point, mirror=True):
         """Image UV from the top left, as core.contract.project of the second-round base."""
@@ -1311,13 +1850,69 @@ class Viewer:
         scale = self.k / depth
         return 0.5 - shift + (point[0] - x) * scale, 0.5 - (point[2] - z) * scale * 16.0 / 9.0
 
+    def screen_x(self, frame, edge):
+        x, y, _, shift = self.poses[frame - 1]
+        return 0.5 - shift + (edge - x) * self.k / -y
+
+    def camera_at(self, frame):
+        """Eye, forward, shift and lens; after the hold the close-up of core/extension.py."""
+        hold, last = self.marks["hold"], self.marks["closeup_last"]
+        x, y, z, shift = self.poses[min(frame, hold) - 1]
+        if frame <= hold:
+            return (x, y, z), (0.0, 1.0, 0.0), shift, self.lens
+        start, end = (x, y, z), tuple(self.closeup["end_xyz"])
+        t = (frame - hold) / (last - hold)
+        u = t * t * t * (10 + t * (6 * t - 15))
+        d0, d1 = math.dist(start, self.hero), math.dist(end, self.hero)
+        p = (d0 - d0 * math.exp(math.log(d1 / d0) * u)) / (d0 - d1)
+        bend = math.sin(math.pi * p) ** 2
+        dx, dz = self.closeup["arc_xz"]
+        eye = tuple(a + (b - a) * p for a, b in zip(start, end))
+        eye = (eye[0] + dx * bend, eye[1], eye[2] + dz * bend)
+        blend = 1 - (1 - u) ** 4
+        look = _unit(tuple(h - e for h, e in zip(self.hero, eye)))
+        forward = _unit(tuple(a + (b - a) * blend for a, b in zip((0.0, 1.0, 0.0), look)))
+        return eye, forward, shift * (1 - blend), self.lens + (self.closeup["end_lens_mm"] - self.lens) * u
+
+    def ray(self, frame, u, v):
+        """Hit point and direction reflected by the ornament, as core.extension.reflection_ray."""
+        eye, forward, shift, lens = self.camera_at(frame)
+        right = _unit(_cross(forward, (0.0, 0.0, 1.0)))
+        up = _cross(right, forward)
+        s = self.sensor / lens
+        inc = _unit(tuple(a + s * ((u - 0.5 + shift) * b + (0.5 - v) * c * 9.0 / 16.0)
+                          for a, b, c in zip(forward, right, up)))
+        off = tuple(e - h for e, h in zip(eye, self.hero))
+        b = _dot(inc, off)
+        disc = b * b - _dot(off, off) + self.hero_r ** 2
+        if disc < 0 or b >= 0:
+            return None
+        hit = tuple(e + (-b - math.sqrt(disc)) * d for e, d in zip(eye, inc))
+        n = _unit(tuple(p - h for p, h in zip(hit, self.hero)))
+        dn = _dot(inc, n)
+        return hit, tuple(d - 2 * dn * x for d, x in zip(inc, n))
+
+    def through_glass(self, hit, d):
+        """True when a ray from the room leaves through clear glazing, not a post or the frame."""
+        if d[1] >= -1e-9:
+            return False
+        t = -hit[1] / d[1]
+        gx, gz = hit[0] + t * d[0], hit[2] + t * d[2]
+        if not (self.edges[0] + self.post < gx < self.edges[-1] - self.post and 0.0 < gz < self.glass_top):
+            return False
+        return all(abs(gx - e) >= self.post for e in self.edges)
+
+    def ball_radius_px(self, frame, width=960):
+        eye, _, _, lens = self.camera_at(frame)
+        return math.tan(math.asin(self.hero_r / math.dist(eye, self.hero))) * lens / self.sensor * width
+
 
 def make_viewer(spec, root=None):
     """Viewer from core.contract.pose, or None when the contract cannot be loaded."""
     contract = _contract(root)
     if contract is None:
         return None
-    return Viewer(spec, [tuple(contract.pose(f)) for f in range(1, spec["frames"] + 1)])
+    return Viewer(spec, [tuple(contract.pose(f)) for f in range(1, spec["frames"] + 1)], contract)
 
 
 def street_params(spec):

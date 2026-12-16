@@ -31,7 +31,8 @@ VISIBLE = 0.04          # display delta that reads as a light rectangle over tha
 GAP = 3                 # px at 1920: mullions this thin merge after downscaling to 960
 HALO = 3.0              # dark disk around continuity.hero, in ball radii
 GLOW = {"ceiling": 0.7, "lamp": 0.6, "tv": 0.35, "shop": 0.9, "curtain": 0.8,
-        "strip": 0.75, "partition": 0.55, "amber": 0.6, "kitchen": 0.7}
+        "strip": 0.75, "partition": 0.55, "amber": 0.6, "kitchen": 0.7, "side": 0.8}
+SIDE_OPEN, SIDE_DIM = 0.45, 0.2  # side partition: the open part of the room, the part behind it
 
 
 def load(path, name):
@@ -156,8 +157,15 @@ def ceiling_fraction(frame, point, normal_dist, w, depth):
     return min(1.0, max(0.0, (w.z1 - max(w.z0, z_star)) / (w.z1 - w.z0)))
 
 
+def lum(c):
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+
 def colour(sky, w):
     """Window colour of luminance 1: the module's own function when it has one."""
+    if getattr(w, "energy", None) is not None:          # merged cell of round three
+        y = lum(w.energy)
+        return tuple(c / y for c in w.energy) if y else (1.0, 1.0, 1.0)
     if hasattr(sky, "window_rgb"):
         rgb = sky.window_rgb(w)
         scale = w.power * getattr(w, "fade", 1.0)
@@ -165,34 +173,60 @@ def colour(sky, w):
     return sky.kelvin_rgb(w.kelvin, w.tint)
 
 
-def pieces(sky, b, w, frame, radiance, world, normal_dist):
-    """Lit parts of one opening as (s0, s1, z0, z1, scene luminance before the glass)."""
+def opening_pieces(sky, w, radiance, ceiling):
+    """Lit parts of one opening as (s0, s1, z0, z1, scene luminance before the glass);
+    ceiling(s0, s1, depth) gives the share of the opening height showing the lit ceiling
+    from the viewpoint. A merged cell of round three is one flat piece with its own light."""
     if w.state == "dark":
         return []
-    lum = radiance * w.power * getattr(w, "fade", 1.0)
+    if getattr(w, "energy", None) is not None:
+        return [(w.s0, w.s1, w.z0, w.z1, radiance * w.power)]
+    light = radiance * w.power * getattr(w, "fade", 1.0)
     style = w.style
     s0, s1, z0, z1 = w.s0, w.s1, w.z0, w.z1
     out = []
     share = getattr(w, "share", 0.0)
-    if share and w.state != "curtain":
+    if share and (style == "side" or w.state != "curtain"):
         cut = s0 + abs(share) * (s1 - s0) if share > 0 else s1 - abs(share) * (s1 - s0)
-        if share > 0:
-            out.append((s0, cut, z0, z1, lum * GLOW["curtain"]))
-            s0 = cut
+        part = (s0, cut) if share > 0 else (cut, s1)
+        s0, s1 = (cut, s1) if share > 0 else (s0, cut)
+        if style == "side":            # the room behind the partition, then the open part
+            out.append((part[0], part[1], z0, z1, light * SIDE_DIM * GLOW["side"]))
+            out.append((s0, s1, z0, z1, light * SIDE_OPEN))
         else:
-            out.append((cut, s1, z0, z1, lum * GLOW["curtain"]))
-            s1 = cut
-    if style in ("strip", "partition"):
+            out.append((part[0], part[1], z0, z1, light * GLOW["curtain"]))
+    if style in ("strip", "partition", "side"):
         depth = getattr(sky, "PARTITION_DEPTH", 0.7) if style == "partition" else w.depth
-        f = ceiling_fraction(frame, world(0.5 * (s0 + s1), z1), normal_dist, w, depth)
+        f = ceiling(s0, s1, depth)
         if f > 0:
-            out.append((s0, s1, z1 - f * (z1 - z0), z1, lum * GLOW[style]))
+            out.append((s0, s1, z1 - f * (z1 - z0), z1, light * GLOW[style]))
     else:
-        out.append((s0, s1, z0, z1, lum * GLOW.get(style, 0.6)))
+        out.append((s0, s1, z0, z1, light * GLOW.get(style, 0.6)))
     return out
 
 
-def measure_frame(sky, city, frame, radiance, image=None):
+def pieces(sky, b, w, frame, radiance, world, normal_dist):
+    """Lit parts of one opening seen from the contract camera."""
+    return opening_pieces(sky, w, radiance, lambda s0, s1, depth: ceiling_fraction(
+        frame, world(0.5 * (s0 + s1), w.z1), normal_dist, w, depth))
+
+
+def post_columns(frame):
+    """Pixel columns hidden by the opaque posts in the glass plane (spec.panes.post_width)."""
+    x, y, _, shift = contract.pose(frame)
+    half = 0.5 * SPEC["panes"]["post_width"] * SPEC["camera"]["lens"] / (-y * SPEC["camera"]["sensor"]) * WIDTH
+    out = []
+    for edge in SPEC["panes"]["edges"]:
+        centre = contract.screen_x(frame, edge) * WIDTH
+        i0, i1 = max(0, int(math.floor(centre - half))), min(WIDTH, int(math.ceil(centre + half)))
+        if i1 > i0:
+            out.append((i0, i1))
+    return out
+
+
+def measure_frame(sky, city, frame, radiance, image=None, posts=False, keep=None):
+    """Metrics of one frame; posts=True blanks the columns behind the posts, keep collects
+    the raster and the window registry for the two-view analysis."""
     cam = contract.pose(frame)
     refl0 = LAYERS * 0.04
     facade_rgb = display((0.0, 0.0, 0.0), refl0)
@@ -245,6 +279,14 @@ def measure_frame(sky, city, frame, radiance, image=None):
                     raster.poly(part, 2 if d >= VISIBLE else 1, wid, display(tuple(lum * c for c in tint), refl))
                 if w.state != "dark":
                     deltas[wid] = best
+    if posts:
+        for i0, i1 in post_columns(frame):
+            for j in range(HEIGHT):
+                raster.code[j][i0:i1] = bytes(i1 - i0)
+                raster.ids[j][i0:i1] = array("I", bytes(4 * (i1 - i0)))
+                raster.rgb[j][3 * i0:3 * i1] = bytes(3 * (i1 - i0))
+    if keep is not None:
+        keep.update(raster=raster, registry=registry)
     if image is not None:
         raster.save(image)
     visible = set()
@@ -306,9 +348,11 @@ def far_line(sky, city, radiance):
             local = sky._pt(fr, 0.5 * (w.s0 + w.s1), 0.5 * (w.z0 + w.z1))
             depth = -(local[1] + b.origin[1]) + 1.8
             tint = colour(sky, w)
-            rgb = tuple(radiance * w.power * getattr(w, "fade", 1.0) * GLOW.get(w.style, 0.6) * c for c in tint)
+            if getattr(w, "energy", None) is not None:
+                rgb = tuple(radiance * c for c in w.energy)
+            else:
+                rgb = tuple(radiance * w.power * getattr(w, "fade", 1.0) * GLOW.get(w.style, 0.6) * c for c in tint)
             wall = haze(local) if haze else (0.0, 0.0, 0.0)
-            lum = lambda c: 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
             contrast = delta(lum(rgb), refl, BACKGROUND + refl * lum(wall))
             sat = (max(tint) - min(tint)) / max(tint)
             key = "<100 m" if depth < 100 else "100-200 m" if depth < 200 else ">200 m"
