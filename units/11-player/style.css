@@ -1,0 +1,392 @@
+/* Motion · 11 · плеер. Без внешних шрифтов и ресурсов. */
+:root {
+  color-scheme: dark;
+  --bg: #0b0d10;
+  --ink: #f2e6d0;
+  --muted: #a8a093;
+  --accent: #f0b46a;
+  --line: rgba(242, 230, 208, 0.2);
+  --button: #1b2026;
+  --thumb: 22px;
+  --rail: 6px;
+  --scroll-screens: 4.2; /* сколько высот окна прокручивается за 4,8 с фильма */
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: auto; /* программная прокрутка без анимации браузера */
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+}
+
+.track {
+  position: relative;
+  height: calc(100vh * (1 + var(--scroll-screens)));
+  height: calc(100svh * (1 + var(--scroll-screens)));
+}
+
+.stage {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  height: 100svh;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto auto auto;
+  gap: 8px;
+  padding:
+    max(8px, env(safe-area-inset-top))
+    max(12px, env(safe-area-inset-right))
+    max(8px, env(safe-area-inset-bottom))
+    max(12px, env(safe-area-inset-left));
+}
+
+.viewport {
+  container-type: size;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+}
+
+.frame {
+  position: relative;
+  width: 100%;
+  max-height: 100%;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 4px;
+  background: #000;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+@supports (width: 1cqh) {
+  .frame {
+    width: min(100cqw, 100cqh * 16 / 9);
+  }
+}
+
+.frame > video,
+.frame > canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.frame > video {
+  object-fit: contain;
+  background: #000;
+}
+
+.snow {
+  pointer-events: none;
+}
+
+.player[data-mode="test"] video,
+.player:not([data-mode="test"]) .testcard,
+.player[data-snow="off"] .snow {
+  visibility: hidden;
+}
+
+.hud {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  max-width: calc(100% - 16px);
+  margin: 0;
+  padding: 4px 8px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.56);
+  font: 500 12px/1.35 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud:empty,
+.player[data-mode="test"] .hud {
+  display: none; /* в тесте времени эти данные и направление рисует сама карточка */
+}
+
+.player[data-direction="forward"] .hud::before {
+  content: "▶ ";
+  color: var(--accent);
+}
+
+.player[data-direction="backward"] .hud::before {
+  content: "◀ ";
+  color: var(--accent);
+}
+
+.controls {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-areas: "play scale readout file";
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.play {
+  grid-area: play;
+}
+
+.scale {
+  grid-area: scale;
+  position: relative;
+  padding-bottom: 28px;
+}
+
+.readout {
+  grid-area: readout;
+  min-width: 12ch;
+  font: 600 15px/1 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.file {
+  grid-area: file;
+  position: relative;
+}
+
+.play,
+.file span {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 18px;
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  background: var(--button);
+  color: var(--ink);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.play:hover,
+.file:hover span {
+  border-color: var(--accent);
+}
+
+.player[data-playing="true"] .play {
+  background: var(--accent);
+  color: #1d1309;
+}
+
+.play:focus-visible,
+.file:focus-within span,
+.slider:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.file input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.slider {
+  display: block;
+  width: 100%;
+  height: 44px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  touch-action: pan-y;
+}
+
+.slider::-webkit-slider-runnable-track {
+  height: var(--rail);
+  border-radius: calc(var(--rail) / 2);
+  background: linear-gradient(to right, var(--accent) calc(var(--fill, 0) * 100%), rgba(242, 230, 208, 0.22) 0);
+}
+
+.slider::-moz-range-track {
+  height: var(--rail);
+  border-radius: calc(var(--rail) / 2);
+  background: linear-gradient(to right, var(--accent) calc(var(--fill, 0) * 100%), rgba(242, 230, 208, 0.22) 0);
+}
+
+.slider::-webkit-slider-thumb {
+  width: var(--thumb);
+  height: var(--thumb);
+  margin-top: calc((var(--rail) - var(--thumb)) / 2);
+  border: 3px solid var(--bg);
+  border-radius: 50%;
+  background: var(--ink);
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.slider::-moz-range-thumb {
+  width: var(--thumb);
+  height: var(--thumb);
+  border: 3px solid var(--bg);
+  border-radius: 50%;
+  background: var(--ink);
+}
+
+.ruler {
+  position: absolute;
+  top: 36px;
+  right: calc(var(--thumb) / 2);
+  left: calc(var(--thumb) / 2);
+  height: 28px;
+  pointer-events: none;
+}
+
+.ruler .band {
+  position: absolute;
+  top: calc(var(--row) * 4px);
+  left: calc(var(--from) * 100%);
+  width: calc((var(--to) - var(--from)) * 100%);
+  height: 3px;
+  border-radius: 2px;
+}
+
+.band-shell { background: #8b9096; }
+.band-drawing { background: #7296bb; }
+.band-finish { background: #b88a5c; }
+.band-home { background: #e2a464; }
+
+.ruler .tick {
+  position: absolute;
+  top: 18px;
+  left: calc(var(--at) * 100%);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  transform: translateX(-50%);
+}
+
+.ruler .tick::before {
+  content: "";
+  position: absolute;
+  top: -18px;
+  left: 50%;
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+}
+
+.ruler .tick.major::before {
+  background: rgba(242, 230, 208, 0.5);
+}
+
+.status,
+.keys,
+.boot {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 16px;
+}
+
+.player[data-error="true"] .status {
+  color: #ff9a8a;
+}
+
+@media (max-width: 640px) {
+  .stage {
+    gap: 6px;
+  }
+
+  .controls {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "play . file"
+      "scale scale scale"
+      "readout readout readout";
+  }
+
+  .play,
+  .file span {
+    padding: 0 14px;
+    font-size: 14px;
+  }
+
+  .readout {
+    min-width: 0;
+    margin-top: -8px;
+    font-size: 13px;
+    text-align: left;
+  }
+
+  .keys {
+    display: none;
+  }
+}
+
+/* Портрет: кадр и управление собраны по центру, а не разнесены по краям экрана. */
+@media (max-aspect-ratio: 1 / 1) {
+  .stage {
+    grid-template-rows: auto auto auto auto;
+    align-content: center;
+  }
+
+  .viewport {
+    container-type: inline-size;
+  }
+
+  .frame {
+    width: 100%;
+  }
+}
+
+@media (max-height: 460px) {
+  .keys {
+    display: none;
+  }
+
+  .scale {
+    padding-bottom: 22px;
+  }
+
+  .ruler .tick {
+    top: 16px;
+    font-size: 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+
+  .snow {
+    visibility: hidden;
+  }
+}

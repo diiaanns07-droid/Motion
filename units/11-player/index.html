@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <!-- Только локальные ресурсы: внешние адреса запрещены. file: нужен для открытия с диска. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file:; style-src 'self' file:; img-src 'self' file: blob: data:; media-src 'self' file: blob:; connect-src 'self' file:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="dark">
+  <title>Motion · четыре окна · плеер</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="player.mjs" defer></script>
+</head>
+<body>
+  <main class="player" data-motion-player="auto" data-mode="loading">
+    <section class="track" data-role="track" aria-label="Фильм 4,8 секунды: прокрутка вниз ведёт вперёд, вверх — назад">
+      <div class="stage" data-role="stage">
+        <div class="viewport">
+          <div class="frame" data-role="frame">
+            <video data-role="video" playsinline muted preload="auto" disablepictureinpicture disableremoteplayback
+              aria-label="Превью фильма"></video>
+            <canvas class="testcard" data-role="testcard" aria-hidden="true"></canvas>
+            <canvas class="snow" data-role="snow" aria-hidden="true"></canvas>
+            <p class="hud" data-role="hud" aria-hidden="true"></p>
+          </div>
+        </div>
+        <div class="controls">
+          <button class="play" data-role="play" type="button">Смотреть со звуком</button>
+          <div class="scale">
+            <input class="slider" data-role="slider" id="motion-frame" type="range" min="1" max="288" step="2" value="1"
+              aria-label="Кадр фильма">
+            <div class="ruler" data-role="ruler" aria-hidden="true"></div>
+          </div>
+          <output class="readout" data-role="readout" for="motion-frame" aria-hidden="true">00:00 · &#8199;&#8199;1/288</output>
+          <label class="file">
+            <input data-role="file" type="file" accept="video/*">
+            <span>Открыть видео…</span>
+          </label>
+        </div>
+        <p class="status" role="status" aria-live="polite">
+          <span data-role="source">Плеер загружается…</span>
+          <span data-role="engine"></span>
+        </p>
+        <p class="keys">Прокрутка — кадры вперёд и назад · ← → шаг кадра · Shift + ← → секунда · пробел или K — смотреть со звуком</p>
+      </div>
+    </section>
+    <noscript><p class="boot">Для плеера нужен JavaScript. Внешние адреса не используются.</p></noscript>
+  </main>
+</body>
+</html>
