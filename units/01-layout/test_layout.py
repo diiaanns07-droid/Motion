@@ -33,6 +33,7 @@ CONTRACT = load(ROOT / "core" / "contract.py", "unit_01_contract_under_test")
 PLAN = L.plan(SPEC)
 ROUND1 = L.plan(SPEC, variant=1)
 ROUND1_SHA256 = "fd545807d0b09d80abf130ccfd9bddba224d8affe4454389097e6b6586ec12e0"
+ROUND2_SHA256 = "f68e3bb0e79c9fdfe3110187165a7c0897b5c73a01012152379d4c0125f9dc59"
 LOTS = PLAN["lots"]
 ROWS = PLAN["rows"]
 OPEN = [row for row in ROWS if not row["closed"]]
@@ -455,6 +456,123 @@ class Round2(unittest.TestCase):
                     u, v = CONTRACT.project(frame, corner, mirror=True)
                     self.assertAlmostEqual(view.u((x0 - x) / (-y1 - y)), u, places=12)
                     self.assertAlmostEqual(view.v(-y1 - y, corner[2]), v, places=12)
+
+
+class Round3(unittest.TestCase):
+    """The city in the hero ball during the close-up 289...432, traced through the sphere."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.round2 = L.plan(SPEC, setbacks=L.ROUND2_SETBACKS)
+        cls.now = {f: V.sphere_summary(SPEC, PLAN, f, PATH) for f in V.CLOSEUP}
+        cls.before = V.sphere_summary(SPEC, cls.round2, 432, PATH)
+        cls.first = V.sphere_summary(SPEC, ROUND1, 432, PATH)
+
+    def test_control_ray_of_the_brief(self):
+        hit, d = V.sphere_ray(SPEC, V.closeup_camera(SPEC, 432, PATH), 0.47, 0.50)
+        t = (-58 - hit[1]) / d[1]
+        self.assertAlmostEqual(hit[0] + d[0] * t, -4.47, delta=0.01)
+        self.assertAlmostEqual(hit[2] + d[2] * t, 3.52, delta=0.01)
+
+    def test_close_up_camera_follows_the_shared_move(self):
+        hero = L.continuity(SPEC)["hero"]["center"]
+        eye, forward, shift, lens = V.closeup_camera(SPEC, 288, PATH)
+        self.assertEqual((eye, forward, shift, lens), (PATH[287][:3], (0.0, 1.0, 0.0), PATH[287][3], 32))
+        eye, forward, shift, lens = V.closeup_camera(SPEC, 432, PATH)
+        self.assertLess(math.dist(eye, (3.465, 1.842, 1.36)), 1e-12)
+        self.assertEqual((round(shift, 12), lens), (0.0, 51))
+        aim = [h - e for h, e in zip(hero, eye)]
+        self.assertLess(math.dist(forward, [c / math.hypot(*aim) for c in aim]), 1e-12)
+        last = (math.inf, 0)
+        for f in range(289, 433):
+            eye, _, _, lens = V.closeup_camera(SPEC, f, PATH)
+            self.assertLess(math.dist(eye, hero), last[0])
+            self.assertGreaterEqual(lens, last[1])
+            last = (math.dist(eye, hero), lens)
+        inside = [f for f in range(289, 433) if V.closeup_camera(SPEC, f, PATH)[0][1] > max(L.continuity(SPEC)["glass_y"])]
+        self.assertEqual(inside[0], 343)
+
+    @unittest.skipUnless((ROOT / "core" / "extension.py").exists(), "core/extension.py only exists on the round-3 base")
+    def test_matches_core_extension(self):
+        sys.path.insert(0, str(ROOT / "core"))
+        try:
+            import extension
+        finally:
+            sys.path.pop(0)
+        for f in range(1, 433):
+            mine = V.closeup_camera(SPEC, f, PATH)
+            ref = extension.camera_at(f)
+            self.assertLess(max(math.dist(mine[0], ref[0]), math.dist(mine[1], ref[1]),
+                                abs(mine[2] - ref[2]), abs(mine[3] - ref[3])), 1e-12)
+        for f in V.CLOSEUP:
+            camera = V.closeup_camera(SPEC, f, PATH)
+            for u in (0.43, 0.47, 0.53):
+                for v in (0.42, 0.47, 0.53):
+                    mine, ref = V.sphere_ray(SPEC, camera, u, v), extension.reflection_ray(f, u, v)
+                    self.assertLess(math.dist(mine[0], ref[0]) + math.dist(mine[1], ref[1]), 1e-12)
+
+    def test_reflection_regression_at_432(self):
+        m = self.now[432]
+        expected = {"row0": 0.257, "row1": 0.187, "deeper": 0.289, "sky": 0.108, "street": 0.146, "void": 0.0}
+        for kind, share in expected.items():
+            self.assertAlmostEqual(m["share"].get(kind, 0.0), share, delta=0.015, msg=kind)
+        self.assertEqual([i for i, _, _ in m["nearest"]], [15002, 14904, 15003])
+        for (_, d, _), want in zip(m["nearest"], (60.4, 67.8, 70.8)):
+            self.assertAlmostEqual(d, want, delta=0.3)
+        self.assertLess(m["share"]["row0"], self.first["share"]["row0"] - 0.05)
+
+    def test_accent_is_free_on_the_second_plan(self):
+        a = self.now[432]["accent"]
+        self.assertEqual((a["kind"], a["id"]), ("row1", 25001))
+        self.assertGreater(a["free"], self.before["accent"]["free"] + 0.5)
+        self.assertGreater(self.before["accent"]["free"], self.first["accent"]["free"])
+        self.assertGreaterEqual(a["free"], 5.5)
+        self.assertGreaterEqual(a["pixels"], 40)
+        self.assertGreaterEqual(a["angle"], 20.0)
+
+    def test_second_plan_and_a_receding_street_stay_visible(self):
+        for f in (384, 408, 432):
+            m = self.now[f]
+            self.assertGreaterEqual(m["share"]["row1"], 0.10, f)
+            self.assertGreaterEqual(sum(m["receding"].values()), 5 if f == 384 else 10, f)
+        self.assertEqual(self.first["receding"], {})
+        self.assertGreater(sum(self.now[432]["receding"].values()), sum(self.before["receding"].values()))
+
+    def test_no_void_in_the_ball(self):
+        for f in (384, 408, 432):
+            self.assertEqual(self.now[f]["share"].get("void", 0.0), 0.0, f)
+        self.assertLessEqual(self.now[372]["share"].get("void", 0.0), 0.02)
+
+    def test_external_constraints_are_counted(self):
+        self.assertGreater(self.now[432]["external"]["frame"], 0)
+        self.assertGreater(self.now[372]["external"]["interior"], 0)
+        self.assertTrue(self.now[432]["external"]["not modelled"])
+
+    def test_first_line_opening_against_the_main_scene(self):
+        self.assertGreater(self.now[432]["opening"], 2 * self.first["opening"])
+        open_main = statistics.mean(sum(b - a for a, b, _ in found) for found in OPENINGS.values())
+        self.assertGreaterEqual(open_main, 0.265)
+
+    def test_round_two_plan_rebuilt_and_only_two_lots_change(self):
+        import hashlib
+        self.assertEqual(hashlib.sha256(json.dumps(self.round2["lots"]).encode()).hexdigest(), ROUND2_SHA256)
+        changed = {a["id"] for a, b in zip(self.round2["lots"], LOTS) if a != b}
+        self.assertEqual(changed, {15001, 15002})
+        self.assertEqual(len(LOTS), 88)
+        for a, b in zip(self.round2["lots"], LOTS):
+            self.assertEqual(a["id"], b["id"])
+        corner = next(l for l in LOTS if l["id"] == 15001)
+        self.assertEqual(edges(corner)[3], -58 - 16)
+
+    def test_reverse_pass_gives_the_same_views(self):
+        backward = {f: V.sphere_summary(SPEC, PLAN, f, PATH) for f in reversed(V.CLOSEUP)}
+        for f in V.CLOSEUP:
+            self.assertEqual(backward[f]["counts"], self.now[f]["counts"])
+            self.assertEqual(backward[f]["nearest"], self.now[f]["nearest"])
+        frames = range(288, 0, -16)
+        back = [V.metrics(SPEC, LOTS, f, PATH, n=96) for f in frames]
+        fore = [V.metrics(SPEC, LOTS, f, PATH, n=96) for f in reversed(list(frames))]
+        self.assertEqual(back, fore[::-1])
 
 
 def summary():

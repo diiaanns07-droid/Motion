@@ -230,6 +230,298 @@ def sweep(spec, lots, path=None, glass_y=0.0, n=128):
     return {f: metrics(spec, lots, f, path, glass_y, n) for f in range(1, len(path) + 1)}
 
 
+# --- Round 3: the city inside the hero ball --------------------------------------------------
+
+CLOSEUP = (372, 384, 408, 432)                  # close-up frames of the round-3 review
+SPHERE_BAND = ((0.43, 0.53), (0.42, 0.53))      # screen band traced through the ball
+ACCENT = (0.47, 0.47)                           # reflection kept clear for the local accent at 432
+PIXELS = (960, 540)                             # numeric comparison size of round 3
+POST_DEPTH = 0.13                               # depth of the opaque mullion profile across y=0
+# spec.continuity of the round-3 base; a historical spec falls back to these values.
+CLOSEUP_FALLBACK = {"marks": {"hold": 288, "closeup_last": 432},
+                    "closeup": {"end_xyz": [3.465, 1.842, 1.36], "end_lens_mm": 51, "arc_xz": [-0.30, 0.09]}}
+
+
+def _dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _unit(v):
+    n = math.sqrt(_dot(v, v))
+    return tuple(x / n for x in v)
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _lerp(a, b, t):
+    return tuple(x + (y - x) * t for x, y in zip(a, b))
+
+
+def closeup_camera(spec, frame, path=None):
+    """Eye, forward, horizontal shift and lens for frames 1...432.
+
+    The same move as core/extension.py camera_at, rebuilt from spec.continuity so that a base
+    without that file still measures the close-up; tests compare both where the file exists.
+    """
+    given = spec.get("continuity") or {}
+    marks = dict(CLOSEUP_FALLBACK["marks"], **given.get("marks", {}))
+    close = dict(CLOSEUP_FALLBACK["closeup"], **given.get("closeup", {}))
+    hero = tuple(L.continuity(spec)["hero"]["center"])
+    path = path or L.camera_path(spec)
+    hold, last = marks["hold"], marks["closeup_last"]
+    if not 1 <= frame <= last:
+        raise ValueError("frame outside the film")
+    x, y, z, shift = path[min(frame, hold) - 1]
+    start, lens = (x, y, z), spec["camera"]["lens"]
+    if frame <= hold:
+        return start, (0.0, 1.0, 0.0), shift, lens
+    t = (frame - hold) / (last - hold)
+    u = t * t * t * (10 + t * (6 * t - 15))
+    end = tuple(close["end_xyz"])
+    d0, d1 = math.dist(start, hero), math.dist(end, hero)
+    p = (d0 - d0 * math.exp(math.log(d1 / d0) * u)) / (d0 - d1)
+    ex, ey, ez = _lerp(start, end, p)
+    bend = math.sin(math.pi * p) ** 2
+    eye = (ex + close["arc_xz"][0] * bend, ey, ez + close["arc_xz"][1] * bend)
+    blend = 1 - (1 - u) ** 4
+    forward = _unit(_lerp((0.0, 1.0, 0.0), _unit(tuple(h - e for h, e in zip(hero, eye))), blend))
+    return eye, forward, shift * (1 - blend), lens + (close["end_lens_mm"] - lens) * u
+
+
+def sphere_ray(spec, camera, u, v):
+    """Point on the hero ball and mirror direction for screen (u, v), or None past the disc."""
+    eye, forward, shift, lens = camera
+    right = _unit(_cross(forward, (0.0, 0.0, 1.0)))
+    up = _cross(right, forward)
+    s = spec["camera"]["sensor"] / lens
+    ray = _unit(tuple(a + s * ((u - 0.5 + shift) * b + (0.5 - v) * c / ASPECT)
+                      for a, b, c in zip(forward, right, up)))
+    hero = L.continuity(spec)["hero"]
+    off = tuple(e - c for e, c in zip(eye, hero["center"]))
+    b = _dot(ray, off)
+    disc = b * b - _dot(off, off) + hero["radius"] ** 2
+    if disc < 0 or b >= 0:
+        return None
+    hit = tuple(e + (-b - math.sqrt(disc)) * d for e, d in zip(eye, ray))
+    normal = _unit(tuple(h - c for h, c in zip(hit, hero["center"])))
+    return hit, tuple(d - 2 * _dot(ray, normal) * n for d, n in zip(ray, normal))
+
+
+class City:
+    """Lot boxes, ground and street that a reflected ray meets after it leaves the room."""
+
+    def __init__(self, spec, lots):
+        shot = L.continuity(spec)
+        street = dict(L.FALLBACK["street"], **(spec.get("continuity") or {}).get("street", {}))
+        self.ground, self.road, self.edge = shot["ground_z"], street["road_z"], shot["street_end_y"]
+        self.spec = spec
+        self.boxes = []
+        for lot in lots:
+            x0, x1, y0, y1 = edges(lot)
+            self.boxes.append((lot["id"], lot["id"] // 10000 - 1, (x0, y0, self.ground),
+                               (x1, y1, self.ground + lot["height"])))
+        lo = [min(b[2][i] for b in self.boxes) for i in range(3)]
+        hi = [max(b[3][i] for b in self.boxes) for i in range(3)]
+        self.bounds = (tuple(lo), tuple(hi))
+        last = max(lot["id"] // 10000 for lot in lots)
+        self.skyline = self.ground + statistics.median(lot["height"] for lot in lots if lot["id"] // 10000 == last)
+        self.roofs = self.ground + statistics.median(lot["height"] for lot in lots)
+
+    def leave_room(self, origin, direction):
+        """None when the ray leaves through glazing, else what stops it: interior or frame."""
+        oy, dy = origin[1], direction[1]
+        room, panes = self.spec["room"], self.spec["panes"]
+        at = lambda y: tuple(o + d * (y - oy) / dy for o, d in zip(origin, direction))
+        x, _, z = at(0.0)
+        if not (panes["edges"][0] <= x <= panes["edges"][-1] and room["z"][0] <= z <= room["z"][1]):
+            return "interior"
+        half = panes["post_width"] / 2
+        for y in (-POST_DEPTH / 2, POST_DEPTH / 2):
+            if any(abs(at(y)[0] - e) < half for e in panes["edges"]):
+                return "frame"
+        return None
+
+    def first(self, origin, direction):
+        """First thing a ray from inside the room meets outside: (kind, id, row, distance, point)."""
+        best = (math.inf, "void", None, None)
+        for ident, row, lo, hi in self.boxes:
+            t0, t1 = 0.0, math.inf
+            for o, d, a, b in zip(origin, direction, lo, hi):
+                if abs(d) < 1e-15:
+                    if not a <= o <= b:
+                        t0, t1 = 1.0, 0.0
+                        break
+                    continue
+                ta, tb = (a - o) / d, (b - o) / d
+                t0, t1 = max(t0, min(ta, tb)), min(t1, max(ta, tb))
+            if t0 <= t1 and t0 < best[0]:
+                best = (t0, "house", ident, row)
+        oz, dz = origin[2], direction[2]
+        if dz < 0:
+            for z, kind, keep in ((self.road, "street", lambda y: self.edge < y < 0),
+                                  (self.ground, "ground", lambda y: y <= self.edge)):
+                t = (z - oz) / dz
+                if 0 < t < best[0] and keep(origin[1] + direction[1] * t):
+                    best = (t, kind, None, None)
+            t = (self.edge - origin[1]) / direction[1]          # curb face at the street edge
+            if 0 < t < best[0] and self.road <= oz + dz * t <= self.ground:
+                best = (t, "street", None, None)
+        t, kind, ident, row = best
+        if kind == "void":
+            # Past the footprint of the city: sky if the ray is above the roofs it leaves, else
+            # a void where buildings would still stand (far edge: median roof of the closed row).
+            lo, hi = self.bounds
+            leave, axis = min((((b if d > 0 else a) - o) / d, i)
+                              for i, (o, d, a, b) in enumerate(zip(origin, direction, lo, hi)) if d)
+            z = oz + dz * leave
+            kind = "sky" if z >= (self.skyline if axis == 1 else self.roofs) or axis == 2 else "void"
+            return kind, None, None, None, None
+        point = tuple(o + d * t for o, d in zip(origin, direction))
+        return kind, ident, row, t, point
+
+
+def sphere_view(spec, lots, frame, band=SPHERE_BAND, pixels=PIXELS, path=None):
+    """What the viewer sees of the city in the hero ball across a screen band at one frame.
+
+    Pixel centres of a 960×540 frame inside the band are traced: rays past the disc and mirror
+    rays that turn away from the street are dropped, rays stopped by the room or a mullion are
+    external constraints (frame, wall), the rest run to the first house, the street or ground,
+    the sky above the city, or a void past its edge. Ball material, glass response, roughness and
+    the branches of the tree are not modelled.
+    """
+    camera = closeup_camera(spec, frame, path)
+    city = City(spec, lots)
+    (u0, u1), (v0, v1) = band
+    w, h = pixels
+    cols = [(i + 0.5) / w for i in range(w) if u0 <= (i + 0.5) / w <= u1]
+    rows = [(j + 0.5) / h for j in range(h) if v0 <= (j + 0.5) / h <= v1]
+    counts, seen, grid = {}, {}, {}
+    for v in rows:
+        for u in cols:
+            ray = sphere_ray(spec, camera, u, v)
+            if ray is None:
+                kind, hit = "miss", None
+            elif ray[1][1] >= 0:
+                kind, hit = "away", None
+            else:
+                kind, hit = city.leave_room(*ray), None
+                if kind is None:
+                    hit = city.first(*ray)
+                    kind = hit[0] if hit[0] != "house" else ("row0", "row1")[hit[2]] if hit[2] < 2 else "deeper"
+            counts[kind] = counts.get(kind, 0) + 1
+            grid[(u, v)] = (kind, hit, ray)
+            if hit and hit[1] is not None:
+                near = seen.setdefault(hit[1], [math.inf, 0])
+                near[0], near[1] = min(near[0], hit[3]), near[1] + 1
+    traced = sum(n for k, n in counts.items() if k not in ("miss", "away"))
+    outside = traced - counts.get("interior", 0) - counts.get("frame", 0)
+    share = {k: n / outside for k, n in counts.items() if k not in ("miss", "away", "interior", "frame")} if outside else {}
+    nearest = sorted(seen.items(), key=lambda item: item[1][0])[:3]
+    return {"frame": frame, "spec": spec, "camera": camera, "counts": counts, "traced": traced, "outside": outside,
+            "share": share, "nearest": [(ident, d, n) for ident, (d, n) in nearest], "grid": grid,
+            "cols": cols, "rows": rows}
+
+
+def accent_gap(view, accent=ACCENT):
+    """Pixel row nearest the accent: its kind and the clear run of pixels around it, with the
+    plan angle of the mirror rays across that run (degrees), the opening of row 0."""
+    v = min(view["rows"], key=lambda r: abs(r - accent[1]))
+    u = min(view["cols"], key=lambda c: abs(c - accent[0]))
+    clear = lambda c: view["grid"][(c, v)][0] in ("row1", "deeper", "sky", "ground")
+    kind, hit, _ = view["grid"][(u, v)]
+    run = [u] if clear(u) else []
+    if run:
+        i = view["cols"].index(u)
+        lo = hi = i
+        while lo > 0 and clear(view["cols"][lo - 1]):
+            lo -= 1
+        while hi < len(view["cols"]) - 1 and clear(view["cols"][hi + 1]):
+            hi += 1
+        run = view["cols"][lo:hi + 1]
+    angle = 0.0
+    if run:
+        heading = [math.degrees(math.atan2(view["grid"][(c, v)][2][1][0], -view["grid"][(c, v)][2][1][1])) for c in run]
+        angle = max(heading) - min(heading)
+    return {"uv": (u, v), "kind": kind, "id": hit[1] if hit else None,
+            "distance": hit[3] if hit else None, "pixels": len(run), "angle": angle}
+
+
+def accent_clearance(view, accent=ACCENT, pixels=PIXELS):
+    """Distance in pixels of a 960-wide frame from the accent to the nearest pixel of row 0,
+    the frame, the room or the street: the free reflection left for the local accent."""
+    w, h = pixels
+    au, av = accent
+    blocked = [(u, v) for (u, v), (kind, _, _) in view["grid"].items()
+               if kind in ("row0", "frame", "interior", "street")]
+    if not blocked:
+        return math.inf
+    return min(math.hypot((u - au) * w, (v - av) * h) for u, v in blocked)
+
+
+def receding_streets(view, plan, height=8.0):
+    """Mirror rays that pass rows 0 and 1 near the ground and end deeper: views down a street.
+    Returns {opening at the build line: count}, the opening named by the cross street or the
+    passage the ray passes in row 0."""
+    rows, found = plan["rows"], {}
+    for kind, hit, ray in view["grid"].values():
+        if kind not in ("deeper", "ground") or hit[4] is None or hit[4][1] > rows[1]["back"]:
+            continue
+        if hit[4][2] - L.continuity(view["spec"])["ground_z"] > height:
+            continue
+        (ox, oy, _), (dx, dy, _) = ray
+        x = ox + dx * (rows[0]["front"] - oy) / dy
+        name = next((f"cross street {c['cross']}" for c in plan["crossings"] if c["x0"] <= x <= c["x1"]),
+                    next(("passage" for p in plan["passages"] if p["x0"] <= x <= p["x1"]), "gap"))
+        found[name] = found.get(name, 0) + 1
+    return found
+
+
+def first_line_opening(view, lots, row):
+    """Share of mirror rays whose plan path crosses the band of row 0 without a row-0 footprint,
+    the ground-level measure of round 2 (street wall open), across the sphere band."""
+    front, back = row["front"], row["back"]
+    first = [edges(lot) for lot in lots if lot["id"] // 10000 == 1]
+    total = opened = 0
+    for kind, hit, ray in view["grid"].values():
+        if kind in ("miss", "away", "interior", "frame"):
+            continue
+        (ox, oy, _), (dx, dy, _) = ray
+        xa, xb = ox + dx * (front - oy) / dy, ox + dx * (back - oy) / dy
+        lo, hi = min(xa, xb), max(xa, xb)
+        total += 1
+        if not any(x0 < hi and lo < x1 for x0, x1, _, _ in first):
+            opened += 1
+    return opened / total if total else 0.0
+
+
+NOT_MODELLED = ("ball material and roughness (09, 07)", "glass response and refraction of the 8/16/8 unit (02, 07)",
+                "tree branches around the ball (09)", "lights, windows and street light (03, 04, 08)")
+
+
+def visible_ids(view):
+    """Lots seen in the sphere band: (id, pixels, nearest distance from the ball, face), largest first."""
+    found = {}
+    for kind, hit, _ in view["grid"].values():
+        if hit and hit[1] is not None:
+            entry = found.setdefault(hit[1], [0, math.inf])
+            entry[0] += 1
+            entry[1] = min(entry[1], hit[3])
+    return sorted(((ident, n, d) for ident, (n, d) in found.items()), key=lambda item: (-item[1], item[0]))
+
+
+def sphere_summary(spec, plan, frame, path=None):
+    """Helper result of round 3 for one close-up frame; layout(spec) itself is unchanged."""
+    view = sphere_view(spec, plan["lots"], frame, path=path)
+    accent = dict(accent_gap(view), free=accent_clearance(view))
+    return {"frame": frame, "share": view["share"], "counts": view["counts"], "outside": view["outside"],
+            "nearest": view["nearest"], "visible": visible_ids(view)[:6], "accent": accent,
+            "receding": receding_streets(view, plan), "opening": first_line_opening(view, plan["lots"], plan["rows"][0]),
+            "external": {"frame": view["counts"].get("frame", 0), "interior": view["counts"].get("interior", 0),
+                         "not modelled": NOT_MODELLED}}
+
+
 def _row(m):
     h, steps = m["hero"], m["steps"]
     hero = ("ball outside the frame" if h is None else
@@ -239,10 +531,16 @@ def _row(m):
             f"max {max(steps) if steps else 0:.3f} | {hero}")
 
 
+def _plans(spec):
+    return {"round 1": L.plan(spec, variant=1), "round 2": L.plan(spec, setbacks=L.ROUND2_SETBACKS),
+            "round 3": L.plan(spec)}
+
+
 def report(spec):
     path = L.camera_path(spec)
-    plans = {"round 1": L.layout(spec, variant=1), "round 2": L.layout(spec, variant=2)}
-    for name, lots in plans.items():
+    plans = _plans(spec)
+    for name, plan in plans.items():
+        lots = plan["lots"]
         print(f"\n{name}: {len(lots)} lots | band u {BAND[0]}, v {BAND[1]} | hero ring {HERO_RING} radii")
         print("frame | row 0  | 1 scale | neighbour silhouettes            | nearest visible face at the ball")
         for f in FRAMES:
@@ -256,10 +554,33 @@ def report(spec):
               f"start contrast min {start:.2f}")
     spread = 0.0
     for f in FRAMES:
-        values = [metrics(spec, plans["round 2"], f, path, g) for g in L.continuity(spec)["glass_y"]]
+        values = [metrics(spec, plans["round 3"]["lots"], f, path, g) for g in L.continuity(spec)["glass_y"]]
         spread = max(spread, abs(values[0]["row0"] - values[1]["row0"]))
     print(f"\nglass layers {L.continuity(spec)['glass_y']}: largest row-0 share difference {spread:.4%}")
 
 
+def sphere_report(spec):
+    path = L.camera_path(spec)
+    plans = _plans(spec)
+    kinds = ("row0", "row1", "deeper", "sky", "void", "street", "ground")
+    print(f"\nhero ball, band u {SPHERE_BAND[0]}, v {SPHERE_BAND[1]} at {PIXELS[0]}x{PIXELS[1]}; shares of rays that leave the room")
+    for name in ("round 1", "round 2", "round 3"):
+        print(f"\n{name}")
+        for f in CLOSEUP:
+            m = sphere_summary(spec, plans[name], f, path)
+            shares = " ".join(f"{k} {m['share'].get(k, 0):.1%}" for k in kinds)
+            print(f"{f}: {shares} | opening {m['opening']:.1%} | frame {m['external']['frame']}, room {m['external']['interior']}"
+                  f" of {sum(m['counts'].values())} | streets {m['receding']}")
+            print(f"     nearest {[(i, round(d, 1)) for i, d, _ in m['nearest']]} | most seen {[(i, n, round(d, 1)) for i, n, d in m['visible'][:4]]}")
+            if f == CLOSEUP[-1]:
+                a = m["accent"]
+                print(f"     accent {ACCENT}: {a['kind']} {a['id']} at {a['distance']:.1f} m, free radius {a['free']:.1f} px, "
+                      f"clear run {a['pixels']} px = {a['angle']:.1f} deg")
+    print("\nnot modelled: " + "; ".join(NOT_MODELLED))
+
+
 if __name__ == "__main__":
-    report(json.loads((ROOT / "spec" / "shot.json").read_text(encoding="utf8")))
+    shot = json.loads((ROOT / "spec" / "shot.json").read_text(encoding="utf8"))
+    if "--sphere" not in sys.argv:
+        report(shot)
+    sphere_report(shot)

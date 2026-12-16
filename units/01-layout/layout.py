@@ -25,6 +25,10 @@ lots around it back by two different setbacks: the corner lot deep, the second l
 the passage shallow, the first lot east of it stays on the build line for the near scale.
 variant=1 rebuilds the round-1 plan exactly. Street edge, build line, ground level, glass
 layers and the hero come from spec.continuity, with FALLBACK for a historical spec.
+
+Round 3 checked the city reflected in the hero ball during the close-up (view.sphere_view)
+and deepened the corner setback from 14 to 16 m, which lowers that roof below the local
+accent of frame 432; ROUND2_SETBACKS rebuilds the round-2 plan exactly.
 """
 import hashlib
 import importlib.util
@@ -55,7 +59,8 @@ VARIANT = 2               # 1 rebuilds the round-1 plan exactly, 2 opens row 0 f
 HERO_FRAMES = (250, 279, 288)       # frames of the line of sight to continuity.hero
 PASSAGE = 10              # width of the one open passage through row 0
 PASSAGE_MARGIN = 2        # clear metres between that line of sight and the passage west wall
-SETBACKS = (14, 0, 6)     # lot west of the passage (the corner lot), first and second lot east
+SETBACKS = (16, 0, 6)     # lot west of the passage (the corner lot), first and second lot east
+ROUND2_SETBACKS = (14, 0, 6)        # round-2 plan, rebuilt exactly with plan(spec, setbacks=...)
 
 assert all(hi >= 2 * lo + SLITS[1] for lo, hi in FRONTAGE)
 assert all(n % 2 == 0 for n in BLOCK_LENGTHS + CROSS_WIDTHS)
