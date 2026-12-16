@@ -17,6 +17,7 @@ args = argparse.ArgumentParser()
 args.add_argument('--states',nargs='+',choices=SPEC['panes']['states'], default=SPEC['panes']['states'])
 args.add_argument('--frames',type=int,nargs='+')
 args.add_argument('--full-rate',action='store_true',help="Render every source frame at 60 fps")
+args.add_argument('--closeup',action='store_true',help="Check the optional home continuation with reviewed units")
 args.add_argument('--width',type=int,default=960)
 args.add_argument('--samples',type=int,default=10)
 args.add_argument('--out',type=Path,default=ROOT/'build')
@@ -27,8 +28,18 @@ args.add_argument('--units',type=int,nargs='+',choices=range(1,11),help="Build r
 opt=args.parse_args(sys.argv[sys.argv.index('--')+1:] if '--' in sys.argv else [])
 out=opt.out.resolve()
 out.mkdir(exist_ok=True,parents=True)
-frames=opt.frames or range(1,SPEC['frames']+1,1 if opt.full_rate else SPEC['preview_step'])
-assert min(frames)>=1 and max(frames)<=SPEC['frames'] and opt.width%32==0
+if opt.closeup:
+    from extension import MARKS, camera_at, project_uv
+    if not opt.units:
+        args.error("--closeup requires --units, the pilot has a different ornament")
+    opt.states=['home']
+    frames=opt.frames or range(MARKS['closeup_first'],MARKS['closeup_last']+1,
+                               1 if opt.full_rate else SPEC['preview_step'])
+    assert MARKS['hold']<=min(frames)<=max(frames)<=MARKS['closeup_last']
+else:
+    frames=opt.frames or range(1,SPEC['frames']+1,1 if opt.full_rate else SPEC['preview_step'])
+    assert min(frames)>=1 and max(frames)<=SPEC['frames']
+assert opt.width%32==0
 
 def studio(stage):
     global scene, camera
@@ -520,6 +531,39 @@ def furnish():
 
 def math_sign(v):
     return 1 if v>=0 else -1
+def apply_closeup():
+    """Set camera keys without touching the base shot or changing a unit's clock."""
+    cam=camera.data
+    scene.frame_set(MARKS['hold'])
+    camera.animation_data_clear()
+    cam.animation_data_clear()
+    scene.frame_end=MARKS['closeup_last']
+    scene.frame_start=MARKS['hold']
+    cam.clip_start=.012
+    cam.dof.use_dof=True
+    cam.dof.aperture_blades=9
+    for f in range(scene.frame_start,scene.frame_end+1):
+        eye,axis,shift,lens,distance=camera_at(f)
+        camera.location=eye
+        camera.rotation_euler=Vector(axis).to_track_quat('-Z','Y').to_euler()
+        cam.shift_x=shift
+        cam.lens=lens
+        cam.dof.focus_distance=distance
+        u=(lens-SPEC['camera']['lens'])/(SPEC['continuity']['closeup']['end_lens_mm']-SPEC['camera']['lens'])
+        cam.dof.aperture_fstop=1.0/(.012+.166*u)
+        for prop in ('location','rotation_euler'):
+            camera.keyframe_insert(data_path=prop,frame=f)
+        for prop in ('lens','shift_x','dof.focus_distance','dof.aperture_fstop'):
+            cam.keyframe_insert(data_path=prop,frame=f)
+    for f in (288,289,320,342,343,352,372,409,432):
+        scene.frame_set(f)
+        for point in (SPEC['continuity']['hero']['center'],(3.32,2.38,1.38)):
+            uv=project_uv(f,point)
+            actual=world_to_camera_view(scene,camera,Vector(point))
+            assert max(abs(actual.x-uv[0]),abs(1-actual.y-uv[1]))<2e-5,(f,point,uv,actual)
+    print('PASS closeup projection in Blender',flush=True)
+
+
 def run(stage):
     start=time.monotonic()
     studio(stage)
@@ -530,13 +574,16 @@ def run(stage):
         envelope(stage in ('finish','home'))
         if stage=='drawing':blueprint()
         if stage=='home':furnish()
-    subset=[f for f in frames if stage in spans(f)]
+    if opt.closeup:
+        apply_closeup()
+    subset=list(frames) if opt.closeup else [f for f in frames if stage in spans(f)]
+    take='closeup' if opt.closeup else stage
     print("BUILT",stage,len(scene.objects),"objects",len(subset),"frames",flush=True)
     scene.frame_set(subset[len(subset)//2] if subset else 1)
     if opt.save:
-        bpy.ops.wm.save_as_mainfile(filepath=str(out/(stage+'.blend')),compress=True)
+        bpy.ops.wm.save_as_mainfile(filepath=str(out/(take+'.blend')),compress=True)
     if opt.skip_render:return
-    dest=out/stage
+    dest=out/take
     dest.mkdir(exist_ok=True)
     for f in subset:
         path=dest/f"{f:04d}.png"
