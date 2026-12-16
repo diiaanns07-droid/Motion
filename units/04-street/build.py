@@ -6,9 +6,12 @@ same in every stage, and the drive is keyed on absolute contract frames, so the
 reflection keeps moving across the pane boundaries when the four stage renders are
 combined.
 
-The upper half is pure Python (timing, geometry, colour) and is tested without
-Blender. build(ctx) turns it into data-blocks through ctx["bpy"]; it does not import
-bpy, touch the camera, world, render settings or other collections, and uses no bpy.ops.
+The upper half is pure Python (timing, geometry, colour, road fields) and is tested
+without Blender. build(ctx) turns it into data-blocks through ctx["bpy"]; it does not
+import bpy, touch the camera, world, render settings or other collections, and uses no
+bpy.ops. Round 2: the drive is read from spec["continuity"]["street"] when present (the
+same values stay here as the fallback for the first-round base), the headlamps wrap
+round the corner with a thin edge strip, and the road is wet with darker wheel ruts.
 """
 import math
 
@@ -17,31 +20,48 @@ DOMAIN_Y = (-55.0, -8.0)  # task limits of the street, y < 0 is outside the glas
 
 # Tunable values. World metres: X along the facade, Y away from the glass into the
 # room, Z up, room floor z=0. Powers are Blender radiant watts, not electrical ratings.
+# Keys listed in STREET_KEYS are overwritten by spec["continuity"]["street"].
 PARAMS = {
     "street_x": (-150.0, 150.0),
     "road_y": (-26.0, -12.0),      # carriageway: four 3.5 m lanes, centre line y=-19
     "walk_far_y": -30.0,           # far sidewalk -30..-26, snow strip -55..-30
+    "street_end_y": -55.0,         # where the ground hands over to the city (unit 03)
     "road_z": -0.45,               # street height: carriageway surface below the terrace floor
     "curb": 0.15,                  # sidewalks and snow strip stand this much above the road
     "speed_kmh": 20.0,             # constant drive speed
     "direction": 1,                # +1 drives toward +X, -1 toward -X
     "lane_y": -24.25,              # lane centre of the car
     "car_x_frame1": -15.5,         # car centre on frame 1 (contract time t=0)
+    "headlamp_style": "wrap",      # "wrap": corner diffuser and edge strip; "box": first round
     "headlamp_kelvin": 5000.0,
-    "headlamp_radiance": 60.0,     # emission strength of the lens surfaces
-    "beam_power_w": 120.0,         # spot power as Blender defines it (point-light equivalent)
+    "headlamp_radiance": 40.0,     # diffuser core, the direct glint
+    "strip_radiance": 120.0,       # thin light guide along the upper edge, read from the side
+    "beam_power_w": 150.0,         # spot power as Blender defines it (point-light equivalent)
     "beam_size_deg": 55.0,
     "beam_blend": 0.7,
-    "beam_tilt_deg": 2.0,          # downward aim of the beams
+    "beam_tilt_deg": 1.5,          # downward aim: the beam grazes the wet road
     "tail_radiance": 4.0,
     "lamp_kelvin": 2200.0,
-    "lamp_power_w": 10.0,          # point light inside each lantern globe
-    "lamp_globe_radiance": 10.0,   # visible globe, about the luminance of a 10 W, 0.16 m source
+    "lamp_power_w": 6.0,           # point light inside each lantern globe
+    "lamp_globe_radiance": 3.0,    # quieter visible globe, still 2200 K
     "lamp_height": 3.8,            # pole height above the sidewalk
     "lamp_spacing": 20.0,
     "lamp_x0": 2.0,                # near-side lantern positions are lamp_x0 + k*spacing
     "lamp_x_limit": 62.0,
     "lamp_y": (-11.4, -26.6),      # near and far sidewalk, 0.6 m behind each curb
+}
+STREET_KEYS = ("car_x_frame1", "speed_kmh", "direction", "lane_y", "road_z", "curb", "street_end_y")
+
+# Wet winter carriageway. Albedo and roughness of dry asphalt, the darker wet wheel ruts,
+# the ragged slush margin at the curbs and the fine aggregate; distances in metres.
+ROAD = {
+    "rut_core": 0.10, "rut_edge": 0.28, "rut_wobble": 0.16,
+    "snow_margin": 0.42, "snow_jitter": 0.50, "snow_soft": 0.05,
+    "albedo": {"dry": 0.042, "rut": 0.020, "snow": 0.55, "grain": 0.02},
+    "roughness": {"dry": 0.24, "rut": 0.06, "snow": 0.85, "grain": 0.08},
+    "ior": 1.33,                   # water film
+    "edge_scale": 0.35,            # ragged edges, noise per metre
+    "grain_scale": 18.0,           # aggregate, noise per metre
 }
 
 # Car in its own frame: origin on the road under the car centre, +X forward, +Y left.
@@ -49,8 +69,19 @@ WHEEL_RADIUS = 0.32
 WHEEL_HALF_WIDTH = 0.11
 WHEEL_LOCAL = ((1.35, 0.78, 0.32), (1.35, -0.78, 0.32), (-1.35, 0.78, 0.32), (-1.35, -0.78, 0.32))
 WHEEL_NAMES = ("FL", "FR", "RL", "RR")
-HEADLAMP_HALF = (0.075, 0.2025, 0.06)       # lens box wraps the front corner
+HEADLAMP_HALF = (0.075, 0.2025, 0.06)       # first-round lens box ("box" style)
 HEADLAMP_LOCAL = ((2.21, 0.7025, 0.68), (2.21, -0.7025, 0.68))
+# "wrap" style, left side in plan (x, y); the right side is mirrored. The diffuser covers
+# the front corner and returns 0.15 m along the fender; the 14 mm strip runs along its
+# upper edge and on back to x=1.55, so from the side it reads as a line behind the glint.
+# Inner edges sit 1-7 cm inside the body, outer faces stand 0.5-1.7 cm proud of it.
+DIFFUSER_PLAN = ((2.200, 0.480), (2.292, 0.480), (2.292, 0.872), (2.252, 0.912),
+                 (2.100, 0.912), (2.100, 0.880), (2.200, 0.880))
+DIFFUSER_Z = (0.62, 0.74)
+STRIP_PLAN = ((2.200, 0.500), (2.297, 0.500), (2.297, 0.876), (2.256, 0.917),
+              (1.550, 0.917), (1.550, 0.885), (2.200, 0.885))
+STRIP_Z = (0.744, 0.758)
+GLINT_LOCAL = ((2.272, 0.892, 0.68), (2.272, -0.892, 0.68))  # diffuser chamfer at mid height
 BEAM_LOCAL = ((2.32, 0.7025, 0.68), (2.32, -0.7025, 0.68))
 TAILLAMP_HALF = (0.045, 0.18, 0.05)
 TAILLAMP_LOCAL = ((-2.245, 0.70, 0.81), (-2.245, -0.70, 0.81))
@@ -80,18 +111,25 @@ CABIN_GLASS_EDGES = (1, 3)  # windscreen c1->c2 and rear window c3->c0
 
 # --------------------------------------------------------------------------- timing
 
-def settings(overrides=None):
-    """PARAMS merged with overrides and validated against the street domain."""
+def settings(overrides=None, spec=None):
+    """PARAMS, then spec["continuity"]["street"] when the spec has it, then local
+    overrides (kept for tests), validated against the street domain."""
     p = dict(PARAMS)
+    street = ((spec or {}).get("continuity") or {}).get("street") or {}
+    p.update({key: street[key] for key in STREET_KEYS if key in street})
     if overrides:
         unknown = set(overrides).difference(p)
         if unknown:
             raise KeyError(f"unknown 04 parameters {sorted(unknown)}")
         p.update(overrides)
-    lo, hi = DOMAIN_Y
+    lo, hi = p["street_end_y"], DOMAIN_Y[1]
     road_lo, road_hi = p["road_y"]
-    if not lo < p["walk_far_y"] < road_lo < road_hi < hi:
+    if not DOMAIN_Y[0] <= lo < p["walk_far_y"] < road_lo < road_hi < hi:
         raise ValueError("street bands must stay inside y=-55..-8")
+    if "first_front_y" in street and not street["first_front_y"] < lo:
+        raise ValueError("street must end before the first city facades")
+    if p["headlamp_style"] not in ("wrap", "box"):
+        raise ValueError("headlamp_style is 'wrap' or 'box'")
     if not road_lo + 1.0 <= p["lane_y"] <= road_hi - 1.0:
         raise ValueError("car lane must stay on the carriageway")
     if not all(lo <= y <= hi for y in p["lamp_y"]):
@@ -113,12 +151,14 @@ def car_speed(p):
     return p["speed_kmh"] / 3.6
 
 
-def car_x(frame, p, spec):
-    return p["car_x_frame1"] + p["direction"] * car_speed(p) * frame_time(frame, spec)
-
-
 def car_origin(frame, p, spec):
-    return (car_x(frame, p, spec), p["lane_y"], p["road_z"])
+    """Same arithmetic as core.contract.car_origin, so both give identical floats."""
+    dt = (frame - 1) / spec["fps"]
+    return (p["car_x_frame1"] + p["direction"] * p["speed_kmh"] * dt / 3.6, p["lane_y"], p["road_z"])
+
+
+def car_x(frame, p, spec):
+    return car_origin(frame, p, spec)[0]
 
 
 def car_heading(p):
@@ -132,9 +172,14 @@ def car_to_world(local, frame, p, spec):
     return (x + c * lx - s * ly, y + s * lx + c * ly, z + lz)
 
 
+def headlamp_local(p):
+    """Reference point of each headlamp: box centre, or the wrapped diffuser's chamfer."""
+    return HEADLAMP_LOCAL if p["headlamp_style"] == "box" else GLINT_LOCAL
+
+
 def headlamps(frame, p, spec):
-    """World centres of the left (+Y local) and right headlamp lenses."""
-    return [car_to_world(loc, frame, p, spec) for loc in HEADLAMP_LOCAL]
+    """World reference points of the left (+Y local) and right headlamps."""
+    return [car_to_world(loc, frame, p, spec) for loc in headlamp_local(p)]
 
 
 def wheel_angle(frame, p, spec):
@@ -178,6 +223,36 @@ def kelvin_rgb(kelvin):
     return tuple(c / peak for c in rgb)
 
 
+def _ease(x):
+    """Smoothstep on 0..1, the interpolation of an EASE colour ramp between two stops."""
+    x = min(1.0, max(0.0, x))
+    return x * x * (3.0 - 2.0 * x)
+
+
+def road_fields(y, edge_noise, grain_noise, p):
+    """Wet rut, curb slush, albedo and roughness of the carriageway at world y (metres).
+
+    edge_noise and grain_noise are the 0..1 noise values the shader samples at the same
+    world position (scales ROAD["edge_scale"], ROAD["grain_scale"] per metre). The ruts sit
+    where tyres run, the car's track half-width either side of every lane centre."""
+    road_lo, road_hi = p["road_y"]
+    lane = (road_hi - road_lo) / 4
+    track = WHEEL_LOCAL[0][1]
+    r = ROAD
+    u = math.fmod(y - road_lo, lane)
+    d = abs(abs(u - lane / 2) - track) + edge_noise * r["rut_wobble"] - r["rut_wobble"] / 2
+    wet = 1.0 - _ease((d - r["rut_core"]) / (r["rut_edge"] - r["rut_core"]))
+    curb = min(y - road_lo, road_hi - y)
+    margin = edge_noise * r["snow_jitter"] + r["snow_margin"] - r["snow_jitter"] / 2
+    snow = 1.0 - _ease((curb - margin) / (2 * r["snow_soft"]) + 0.5)
+    a, k = r["albedo"], r["roughness"]
+    albedo = (wet * (a["rut"] - a["dry"]) + a["dry"] - a["grain"] / 2
+              + snow * (a["snow"] - a["dry"]) + grain_noise * a["grain"])
+    rough = (wet * (k["rut"] - k["dry"]) + k["dry"] - k["grain"] / 2
+             + snow * (k["snow"] - k["dry"]) + grain_noise * k["grain"])
+    return dict(wet=wet, snow=snow, albedo=albedo, roughness=min(1.0, max(0.0, rough)))
+
+
 # ------------------------------------------------------------------------- geometry
 # Builders return (vertices, faces, slots): one material slot index per face, outward
 # winding, closed solids unless stated otherwise.
@@ -213,15 +288,33 @@ def box(centre, half, slot=0):
     return verts, faces, [slot] * 6
 
 
+def extrude_z(ring, z0, z1, slot=0):
+    """Vertical prism over a plan outline (x, y); any winding, faces come out outward."""
+    ring = list(ring) if _signed_area(list(ring)) > 0 else list(reversed(ring))
+    verts = [(x, y, z0) for x, y in ring] + [(x, y, z1) for x, y in ring]
+    n = len(ring)
+    faces = [tuple(reversed(range(n))), tuple(range(n, 2 * n))]
+    faces += [(i, (i + 1) % n, n + (i + 1) % n, n + i) for i in range(n)]
+    return verts, faces, [slot] * len(faces)
+
+
 def cylinder_z(radius, z0, z1, segments, centre=(0.0, 0.0), slot=0):
     cx, cy = centre
     ring = [(cx + radius * math.cos(2 * math.pi * i / segments),
              cy + radius * math.sin(2 * math.pi * i / segments)) for i in range(segments)]
-    verts = [(x, y, z0) for x, y in ring] + [(x, y, z1) for x, y in ring]
-    n = segments
-    faces = [tuple(reversed(range(n))), tuple(range(n, 2 * n))]
-    faces += [(i, (i + 1) % n, n + (i + 1) % n, n + i) for i in range(n)]
-    return verts, faces, [slot] * len(faces)
+    return extrude_z(ring, z0, z1, slot)
+
+
+def headlamp_parts(side, origin=(0.0, 0.0, 0.0)):
+    """Wrapped diffuser and edge strip of one headlamp in car space, minus origin.
+    side=+1 is the left (+Y) lamp, -1 the right one."""
+    ox, oy, oz = origin
+
+    def part(plan, zs):
+        ring = [(x - ox, side * y - oy) for x, y in plan]
+        return extrude_z(ring, zs[0] - oz, zs[1] - oz)
+
+    return part(DIFFUSER_PLAN, DIFFUSER_Z), part(STRIP_PLAN, STRIP_Z)
 
 
 def uv_sphere(radius, centre, rings=10, segments=16, slot=0):
@@ -413,45 +506,87 @@ def _emission(bpy, name, rgb, strength):
     return mat
 
 
-def _ramp(tree, stops):
+def _math(tree, operation, a, b=None, c=None, clamp=False):
+    """Math node output; numbers become socket defaults, sockets are linked."""
+    node = tree.nodes.new("ShaderNodeMath")
+    node.operation = operation
+    node.use_clamp = clamp
+    for socket, value in zip(node.inputs, (a, b, c)):
+        if isinstance(value, (int, float)):
+            socket.default_value = float(value)
+        elif value is not None:
+            tree.links.new(value, socket)
+    return node.outputs[0]
+
+
+def _fall(tree, fac):
+    """1 where fac <= 0, easing to 0 where fac >= 1 (EASE colour ramp, smoothstep)."""
     node = tree.nodes.new("ShaderNodeValToRGB")
-    elements = node.color_ramp.elements
-    for element, (position, value) in zip(elements, stops):
-        element.position = position
-        element.color = (value, value, value, 1.0)
-    return node
+    node.color_ramp.interpolation = "EASE"
+    first, last = node.color_ramp.elements
+    first.position, first.color = 0.0, (1.0, 1.0, 1.0, 1.0)
+    last.position, last.color = 1.0, (0.0, 0.0, 0.0, 1.0)
+    tree.links.new(fac, node.inputs["Fac"])
+    return node.outputs["Color"]
 
 
-def _asphalt(bpy):
-    """Dark aggregate with damp patches; noise in object space, scaled in metres."""
-    mat, tree, bsdf = _principled(bpy, PREFIX + "asphalt", (0.04, 0.041, 0.043), 0.5)
-    coord = tree.nodes.new("ShaderNodeTexCoord")
-    grain = tree.nodes.new("ShaderNodeTexNoise")
-    damp = tree.nodes.new("ShaderNodeTexNoise")
-    grain.inputs["Scale"].default_value = 3.0
-    grain.inputs["Detail"].default_value = 8.0
-    damp.inputs["Scale"].default_value = 0.18
-    damp.inputs["Detail"].default_value = 3.0
-    tint = _ramp(tree, ((0.35, 0.028), (0.75, 0.060)))
-    wet = _ramp(tree, ((0.42, 0.22), (0.62, 0.62)))
+def _noise(tree, vector, scale, detail, label):
+    node = tree.nodes.new("ShaderNodeTexNoise")
+    node.label = label
+    node.inputs["Scale"].default_value = scale
+    node.inputs["Detail"].default_value = detail
+    tree.links.new(vector, node.inputs["Vector"])
+    return node.outputs["Fac"]
+
+
+def _asphalt(bpy, p):
+    """Wet carriageway: road_fields() as nodes. World position, so the pattern is fixed in
+    metres whatever the pivot; darker glossy ruts, ragged slush at the curbs, aggregate
+    bump that a grazing beam picks out."""
+    r, a, k = ROAD, ROAD["albedo"], ROAD["roughness"]
+    road_lo, road_hi = p["road_y"]
+    lane = (road_hi - road_lo) / 4
+    mat, tree, bsdf = _principled(bpy, PREFIX + "asphalt", (a["dry"],) * 3, k["dry"])
+    _set_input(bsdf, ("IOR",), r["ior"])
+    geo = tree.nodes.new("ShaderNodeNewGeometry")
+    xyz = tree.nodes.new("ShaderNodeSeparateXYZ")
+    tree.links.new(geo.outputs["Position"], xyz.inputs["Vector"])
+    edge = _noise(tree, geo.outputs["Position"], r["edge_scale"], 2.0, "04 edge noise")
+    grain = _noise(tree, geo.outputs["Position"], r["grain_scale"], 6.0, "04 grain noise")
+    y = xyz.outputs["Y"]
+    from_lo = _math(tree, "SUBTRACT", y, road_lo)
+    centre = _math(tree, "SUBTRACT", _math(tree, "MODULO", from_lo, lane), lane / 2)
+    d = _math(tree, "ABSOLUTE", _math(tree, "SUBTRACT", _math(tree, "ABSOLUTE", centre), WHEEL_LOCAL[0][1]))
+    d = _math(tree, "ADD", d, _math(tree, "MULTIPLY_ADD", edge, r["rut_wobble"], -r["rut_wobble"] / 2))
+    span = r["rut_edge"] - r["rut_core"]
+    wet = _fall(tree, _math(tree, "MULTIPLY_ADD", d, 1.0 / span, -r["rut_core"] / span))
+    curb = _math(tree, "MINIMUM", from_lo, _math(tree, "SUBTRACT", road_hi, y))
+    margin = _math(tree, "MULTIPLY_ADD", edge, r["snow_jitter"], r["snow_margin"] - r["snow_jitter"] / 2)
+    snow = _fall(tree, _math(tree, "MULTIPLY_ADD", _math(tree, "SUBTRACT", curb, margin),
+                             1.0 / (2 * r["snow_soft"]), 0.5))
+    albedo = _math(tree, "MULTIPLY_ADD", wet, a["rut"] - a["dry"], a["dry"] - a["grain"] / 2)
+    albedo = _math(tree, "MULTIPLY_ADD", snow, a["snow"] - a["dry"], albedo)
+    albedo = _math(tree, "MULTIPLY_ADD", grain, a["grain"], albedo)
+    rough = _math(tree, "MULTIPLY_ADD", wet, k["rut"] - k["dry"], k["dry"] - k["grain"] / 2)
+    rough = _math(tree, "MULTIPLY_ADD", snow, k["snow"] - k["dry"], rough)
+    rough = _math(tree, "MULTIPLY_ADD", grain, k["grain"], rough, clamp=True)
+    tree.links.new(albedo, bsdf.inputs["Base Color"])
+    tree.links.new(rough, bsdf.inputs["Roughness"])
     bump = tree.nodes.new("ShaderNodeBump")
-    bump.inputs["Strength"].default_value = 0.08
-    bump.inputs["Distance"].default_value = 0.002
-    links = tree.links
-    links.new(coord.outputs["Object"], grain.inputs["Vector"])
-    links.new(coord.outputs["Object"], damp.inputs["Vector"])
-    links.new(grain.outputs["Fac"], tint.inputs["Fac"])
-    links.new(tint.outputs["Color"], bsdf.inputs["Base Color"])
-    links.new(damp.outputs["Fac"], wet.inputs["Fac"])
-    links.new(wet.outputs["Color"], bsdf.inputs["Roughness"])
-    links.new(grain.outputs["Fac"], bump.inputs["Height"])
-    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    bump.inputs["Strength"].default_value = 0.15
+    bump.inputs["Distance"].default_value = 0.004
+    tree.links.new(grain, bump.inputs["Height"])
+    tree.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
     return mat
 
 
 def _materials(bpy, p, library):
-    return {
-        "asphalt": _asphalt(bpy),
+    mats = {}
+    if p["headlamp_style"] == "wrap":
+        mats["strip"] = _emission(bpy, PREFIX + "headlamp_strip", kelvin_rgb(p["headlamp_kelvin"]),
+                                  p["strip_radiance"])
+    return mats | {
+        "asphalt": _asphalt(bpy, p),
         "marking": _principled(bpy, PREFIX + "marking", (0.55, 0.55, 0.52), 0.6)[0],
         "snow": _principled(bpy, PREFIX + "snow", (0.62, 0.65, 0.70), 0.85)[0],
         "paint": _principled(bpy, PREFIX + "car_paint", (0.025, 0.03, 0.038), 0.32, 0.5, 1.0)[0],
@@ -588,13 +723,22 @@ def _build_car(ctx, p, mats):
         w = _object(ctx, f"{PREFIX}wheel_{tag}", tyre, loc, parent=root)
         _key_linear(w, "rotation_euler", [(f, wheel_angle(f, p, spec)) for f in (first, last)], index=1)
 
-    lens = _mesh(bpy, PREFIX + "headlamp", box((0.0, 0.0, 0.0), HEADLAMP_HALF), [mats["headlamp"]])
+    wrap = p["headlamp_style"] == "wrap"
+    lens = None if wrap else _mesh(bpy, PREFIX + "headlamp", box((0.0, 0.0, 0.0), HEADLAMP_HALF), [mats["headlamp"]])
     tail = _mesh(bpy, PREFIX + "taillamp", box((0.0, 0.0, 0.0), TAILLAMP_HALF), [mats["taillamp"]])
     beam = _light(bpy, PREFIX + "headlight_beam", "SPOT", p["beam_power_w"], kelvin_rgb(p["headlamp_kelvin"]),
                   LIGHT_RADIUS_BEAM, math.radians(p["beam_size_deg"]), p["beam_blend"])
     aim = (0.0, -math.pi / 2 + math.radians(p["beam_tilt_deg"]), 0.0)  # spot -Z turned to +X, tilted down
-    for side, lens_loc, tail_loc, beam_loc in zip("LR", HEADLAMP_LOCAL, TAILLAMP_LOCAL, BEAM_LOCAL):
-        _object(ctx, f"{PREFIX}headlamp_{side}", lens, lens_loc, parent=root)
+    for sign, side, lens_loc, tail_loc, beam_loc in zip((1, -1), "LR", headlamp_local(p), TAILLAMP_LOCAL,
+                                                        BEAM_LOCAL):
+        if wrap:  # direct glint, thin edge strip: two emitters, each with its own strength
+            diffuser, strip = headlamp_parts(sign, lens_loc)
+            name = f"{PREFIX}headlamp_{side}"
+            _object(ctx, name, _mesh(bpy, name, diffuser, [mats["headlamp"]]), lens_loc, parent=root)
+            name = f"{PREFIX}headlamp_strip_{side}"
+            _object(ctx, name, _mesh(bpy, name, strip, [mats["strip"]]), lens_loc, parent=root)
+        else:
+            _object(ctx, f"{PREFIX}headlamp_{side}", lens, lens_loc, parent=root)
         _object(ctx, f"{PREFIX}taillamp_{side}", tail, tail_loc, parent=root)
         _object(ctx, f"{PREFIX}headlight_beam_{side}", beam, beam_loc, aim, parent=root)
     return root
@@ -605,7 +749,7 @@ def build(ctx, overrides=None):
     spec = ctx["spec"]
     if ctx["stage"] not in spec["panes"]["states"]:
         raise ValueError(f"unknown stage {ctx['stage']!r}")
-    p = settings(overrides)
+    p = settings(overrides, spec)
     render = ctx["scene"].render
     scene_fps = render.fps / render.fps_base
     if abs(scene_fps - spec["fps"]) > 1e-6:
