@@ -248,6 +248,7 @@ def node_specs(profile):
         "ShaderNodeLightPath": ([], [(n, n, F) for n in LIGHT_PATH], {}, None),
         "ShaderNodeCameraData": ([], [("View Vector", "View Vector", V), ("View Z Depth", "View Z Depth", F),
                                       ("View Distance", "View Distance", F)], {}, None),
+        "ShaderNodeValue": ([], [("Value", "Value", F)], {}, None),
         "ShaderNodeMixShader": ([("Fac", "Fac", F, 0.5), ("Shader", "Shader", S, None),
                                  ("Shader", "Shader_001", S, None)], [("Shader", "Shader", S)], {}, None),
         "ShaderNodeOutputMaterial": (sk(out_in), [],
@@ -424,6 +425,8 @@ class Node:
         d(self, "outputs", SocketList(Socket(self, n, i, t, None, True) for n, i, t in outputs))
         if bl_idname == "ShaderNodeValToRGB":
             d(self, "color_ramp", ColorRamp())
+        if bl_idname == "ShaderNodeValue":       # its number lives on the output socket
+            self.outputs[0]._default = 0.5
         if update:
             update(self)
 
@@ -481,7 +484,7 @@ class Nodes:
                      "ShaderNodeBsdfGlossy": "Glossy BSDF", "ShaderNodeBsdfTransparent": "Transparent BSDF",
                      "ShaderNodeMixShader": "Mix Shader", "ShaderNodeAddShader": "Add Shader",
                      "ShaderNodeAttribute": "Attribute", "ShaderNodeLightPath": "Light Path",
-                     "ShaderNodeCameraData": "Camera Data"}
+                     "ShaderNodeCameraData": "Camera Data", "ShaderNodeValue": "Value"}
 
     def __init__(self, tree):
         self._tree, self._items = tree, []

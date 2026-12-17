@@ -166,11 +166,16 @@ def _offset(seed):
     return np.array(out)
 
 
-def noise_texture(p, scale, detail, roughness, lacunarity, distortion, normalize=True):
+def noise_texture(p, scale, detail, roughness, lacunarity, distortion, normalize=True, color=False):
+    """Fac (and with color=True the Color output: Fac, then fBm at p + offset 3 and 4)."""
     p = p * scale
     if distortion:
         p = p + np.stack([snoise3(p + _offset(float(i))) * distortion for i in range(3)], axis=1)
-    return fbm3(p, detail, roughness, lacunarity, normalize)
+    fac = fbm3(p, detail, roughness, lacunarity, normalize)
+    if not color:
+        return fac
+    return fac, np.stack([fac, fbm3(p + _offset(3.0), detail, roughness, lacunarity, normalize),
+                          fbm3(p + _offset(4.0), detail, roughness, lacunarity, normalize)], axis=1)
 
 
 def voronoi_f1(p, randomness=1.0):
@@ -192,6 +197,21 @@ def voronoi_f1(p, randomness=1.0):
                 best = np.where(closer, d, best)
                 color = np.where(closer[:, None], r, color)
     return best, color
+
+
+def voronoi_f1_1d(w, randomness=1.0):
+    """Cycles voronoi_f1 on a line: jittered point per unit cell, colour of the nearest cell."""
+    cell = np.floor(w)
+    local = w - cell
+    best = np.full(len(w), np.inf)
+    target = np.zeros(len(w))
+    for i in (-1.0, 0.0, 1.0):
+        jitter = _unit(hash_uint(_bits(cell + i)))
+        d = np.abs(i + jitter * randomness - local)
+        closer = d < best
+        best = np.where(closer, d, best)
+        target = np.where(closer, i, target)
+    return best, white_1d(cell + target)[1]
 
 
 def white_1d(w):
@@ -341,13 +361,15 @@ class Evaluator:
         return {"Vector": np.stack([self.inp(node, k) for k in "XYZ"], axis=1)}
 
     def n_ShaderNodeMapping(self, node):
-        if node.vector_type != "POINT":
-            raise NotImplementedError("Mapping " + node.vector_type)
         v, loc, rot, scale = (self.inp(node, k) for k in ("Vector", "Location", "Rotation", "Scale"))
         rot0 = rot[0]
         if np.any(rot != rot0):
             raise NotImplementedError("varying rotation")
-        return {"Vector": (v * scale) @ _euler(rot0).T + loc}
+        if node.vector_type == "POINT":                  # svm_mapping: R (v * S) + L
+            return {"Vector": (v * scale) @ _euler(rot0).T + loc}
+        if node.vector_type == "TEXTURE":                # inverse: R^T (v - L) / S
+            return {"Vector": np.divide((v - loc) @ _euler(rot0), scale, out=np.zeros_like(v), where=scale != 0)}
+        raise NotImplementedError("Mapping " + node.vector_type)
 
     def n_ShaderNodeVectorMath(self, node):
         op = node.operation
@@ -357,7 +379,8 @@ class Evaluator:
                "MULTIPLY_ADD": lambda: a * b + c, "SCALE": lambda: a * scale[:, None],
                "ABSOLUTE": lambda: np.abs(a), "MINIMUM": lambda: np.minimum(a, b),
                "MAXIMUM": lambda: np.maximum(a, b),
-               "NORMALIZE": lambda: a / np.maximum(np.linalg.norm(a, axis=1), 1e-12)[:, None]}
+               "NORMALIZE": lambda: a / np.maximum(np.linalg.norm(a, axis=1), 1e-12)[:, None],
+               "CROSS_PRODUCT": lambda: np.cross(a, b)}
         val = {"DOT_PRODUCT": lambda: (a * b).sum(axis=1), "LENGTH": lambda: np.linalg.norm(a, axis=1),
                "DISTANCE": lambda: np.linalg.norm(a - b, axis=1)}
         if op in vec:
@@ -404,6 +427,8 @@ class Evaluator:
             "GREATER_THAN": lambda: (a > b).astype(float), "FLOOR": lambda: np.floor(a),
             "FRACT": lambda: a - np.floor(a), "SINE": lambda: np.sin(a),
             "SQRT": lambda: np.sqrt(np.maximum(a, 0.0)),
+            "LOGARITHM": lambda: np.where((a > 0) & (b > 0), np.log(np.maximum(a, 1e-300)) /
+                                          np.log(np.where(b > 0, np.where(b == 1, 2.0, b), 2.0)), 0.0),
         }
         if node.operation not in ops:
             raise NotImplementedError("Math " + node.operation)
@@ -458,11 +483,22 @@ class Evaluator:
         first = lambda k: self.inp(node, k)[0]
         lac = _sock(node.inputs, "Lacunarity").default_value if any(
             s.name == "Lacunarity" for s in node.inputs) else 2.0
-        fac = noise_texture(self.inp(node, "Vector"), first("Scale"), first("Detail"), first("Roughness"),
-                            lac, first("Distortion"), getattr(node, "normalize", True))
-        return {"Fac": fac, "Color": np.repeat(fac[:, None], 3, axis=1)}
+        color = bool(node.outputs["Color"].links)
+        out = noise_texture(self.inp(node, "Vector"), first("Scale"), first("Detail"), first("Roughness"),
+                            lac, first("Distortion"), getattr(node, "normalize", True), color)
+        if color:
+            return {"Fac": out[0], "Color": out[1]}
+        return {"Fac": out, "Color": np.repeat(out[:, None], 3, axis=1)}
+
+    def n_ShaderNodeValue(self, node):
+        return {"Value": np.full(self.s.n, float(node.outputs[0].default_value))}
 
     def n_ShaderNodeTexVoronoi(self, node):
+        if (node.voronoi_dimensions, node.feature, node.distance) == ("1D", "F1", "EUCLIDEAN"):
+            w = self.inp(node, "W") * self.inp(node, "Scale")
+            dist, color = voronoi_f1_1d(w, self.inp(node, "Randomness")[0])
+            return {"Distance": dist, "Color": color, "Position": np.zeros((self.s.n, 3)), "W": w,
+                    "Radius": np.zeros(self.s.n)}
         if (node.voronoi_dimensions, node.feature, node.distance) != ("3D", "F1", "EUCLIDEAN"):
             raise NotImplementedError("voronoi mode")
         p = self.inp(node, "Vector") * self.inp(node, "Scale")[:, None]

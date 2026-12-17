@@ -10,14 +10,27 @@ spec["materials"]. A repeated call returns the materials created before.
   split into objects. Boards and veneer panels of unit 05 also carry stable
   per-part attributes (05_element, 05_rand, metre UVMap); when present they
   give every part its own region of the pattern instead of a painted layout.
-* No texture reads the camera or the frame number. Detail that projects to less
-  than about two pixels of the 960 px screening raster wherever the film shows a
-  surface in motion (6 mm rings, pores, weave, sand, small holes, the finest
-  noise octaves) is left out once, by its metric size: it could only ripple.
-  Coarser octaves keep the amplitude they had with the fine ones present.
-* The island vein is drawn in a fold of world space around the real top/end
-  edge of the island: the same vein, width and angle on the top, the edge
-  round and the end face.
+* Coordinate rules (round 5), the same for every object:
+  - separate objects share one space: pieces cut from one stone block (wall
+    slabs, island top, waterfall end, their edge bands) show one volume, with
+    no restart at a joint, an edge or an object boundary;
+  - rotation: an object's own rotation never turns its pattern. The stone
+    block is placed once, by the cut frame (STONE_CUT, one Mapping node
+    "stone cut frame"); veneer fibres follow the face (vertical on walls, along
+    X on flat faces) and the leaf order of unit 05;
+  - unapplied scale: never stretches a pattern. Positions are world metres, so
+    a scaled object shows more or less of the block at its true size.
+  Stone and wood that move would swim through the pattern: not used in this film.
+* No texture reads the camera position or the frame number. In the two hero
+  materials, detail below about two pixels at the far frames (crystals, grain,
+  thin veins, fine bedding and figure octaves) is band limited by its metric
+  size against one pixel footprint: the value node "filter: m per pixel"
+  (RIPPLE_DISTANCE x FILM_PIXEL) grown by 1 / |cos| of the incidence (Layer
+  Weight, at most GRAZE_CAP), as a pixel spreads over a face seen edge-on. A
+  thin vein widens to the footprint and keeps its area, a crystal or an octave
+  below it leaves only its mean; the pattern itself never moves. No temporal
+  noise, no dither, no transparency; that one node sharpens or softens the
+  whole material (half of it for a 1920 px master).
 * Glass is a thin, optically two-sided pane: one response per surface. Only a
   camera that touches the pane sees it fade (close-up crossing at 342-343);
   this visibility fade is the one place that reads the camera.
@@ -31,28 +44,59 @@ from collections import namedtuple
 
 UNIT = "07"
 PREFIX = "07_"
-VERSION = 4                             # round 4: island vein over the edge, static band limit
+VERSION = 5                             # round 5: one stone volume, book-matched veneer sequence
 SPACE = "world position, meters"
 TAG_UNIT, TAG_KEY, TAG_VERSION = "motion_unit", "motion_key", "motion_version"
 BSDF_NAME, OUTPUT_NAME = "07_bsdf", "07_output"
 # Attributes written by unit 05 on its boards and panels (FACE domain): part id
 # from 1, a stable random value and a metre UV map with a random offset per part.
 PART_ID, PART_RAND, PART_UV = "05_element", "05_rand", "UVMap"
+# Optional veneer leaf frame (round 5 proposal, nobody writes it yet): a vector
+# attribute (u, v, w) = metres across the fibres from the leaf's left joint, metres
+# along the fibres, leaf width. w > 0 turns on the exact book match about every
+# joint; without it (Cycles reads 0) the leaves keep their order, lean and sheen.
+LEAF_FRAME = "07_leaf"
 # Metres per metre of distance for one pixel of the 32 mm lens on the 960 px
 # screening raster (36 mm sensor).
 FILM_PIXEL = 36.0 / 32.0 / 960.0
 # Distance in metres at which the film shows each textured surface while the camera
 # moves (edge_motion.py, frames 1-432): back-wall veneer 7.4 m during the dolly, floor
-# 5-7.5 m, sofa 5-6 m, concrete 5-9 m. The band limit is fixed per material from it.
-RIPPLE_DISTANCE = {"concrete": 5.0, "oak": 7.3, "parquet": 6.0, "textile": 5.0}
+# 5-7.5 m, sofa 5-6 m, concrete 5-9 m, island stone 4.8-5.5 m. The band limit is fixed
+# per material from it: baked for the others, one "filter: m per pixel" value node
+# (FILTER_DISTANCE x FILM_PIXEL) in the two hero materials, stone and oak veneer.
+RIPPLE_DISTANCE = {"concrete": 5.0, "oak": 7.3, "parquet": 6.0, "textile": 5.0, "stone": 5.0}
 RIPPLE_DEFAULT = 5.0
-# Island vein, drawn in the fold coordinates around the top/end edge: angle to the
-# edge in degrees (the same on both faces), meander amplitude (share of the spacing).
-ISLAND_VEIN = (50.0, 0.06)
-VEIN_GLOSS = -0.003                     # roughness change in the vein core: far below its colour change
-# Book-matched veneer: fibre slope of a leaf in degrees, sign alternating with the
-# leaf parity, plus a random share per leaf from 05_rand.
-LEAF_SLOPE = (1.5, 1.0)
+FILTERED = ("stone", "oak")             # hero materials with the filter value node
+# The footprint grows as 1 / |cos| of the incidence up to this factor: the island top is
+# seen from the facade 5-7 degrees above its plane (cos 0.08-0.12) during the dolly.
+GRAZE_CAP = 10.0
+VEIN_GLOSS = -0.0015                    # roughness change in a vein core: far below its colour change
+
+# Stone cut system: one rigid frame (no scale) for every stone surface. World metres
+# P become block coordinates c = R^T (P - origin); the bedding lies in the block XY
+# plane, strike is its horizontal direction, dip its tilt from horizontal. Moving or
+# turning the whole block is this one entry, one Mapping node in the tree.
+STONE_CUT = {"origin": (0.0, 0.0, 0.0), "strike_deg": 24.0, "dip_deg": 62.0}
+# Vein families: sub-parallel sheets of one orientation (sheet normal in block
+# coordinates) at irregular spacing (1D Voronoi along the normal, a share of the
+# cells holds a vein), each with its own metric thickness range (thin ones are more
+# common), meander (warp amplitude, warp scale, m) and break-up mask (scale m, share
+# of the sheet area left): the vein tapers before it breaks.
+VEIN_FAMILIES = (
+    # label, sheet normal, spacing m, thickness m, share, warp (m, m), break-up (m, share)
+    ("main vein", (0.62, 0.18, 0.76), 0.95, (0.0025, 0.0080), 0.75, (0.13, 0.80), (1.6, 0.72)),
+    ("secondary vein", (-0.70, 0.52, 0.49), 0.40, (0.0010, 0.0030), 0.55, (0.050, 0.32), (0.60, 0.60)),
+    ("hairline", (0.12, -0.62, 0.78), 0.17, (0.0004, 0.0012), 0.60, (0.022, 0.13), (0.22, 0.50)),
+)
+# The island keeps one calm vein over its top/end edge (round 4 direction): a sheet of
+# the same volume through the edge point, normal (cos a, sin a, cos a) in world space
+# so its trace meets the edge at the same angle a on the top and on the end face.
+ISLAND_VEIN = {"angle_deg": 50.0, "core": 0.020, "halo": 5.0, "warp": (0.04, 1.0), "reach": (1.3, 2.0)}
+# Book-matched veneer from one flitch: visible fibre lean of a leaf (degrees, its sign
+# flips with every leaf), slice thickness (the next leaf is the next slice), the loose
+# side of every second leaf takes the finish a touch darker, and the specular lobe is
+# directional: anisotropic across the fibres, with its own fibre-aligned roughness.
+VENEER = {"lean_deg": 2.0, "slice": 0.0006, "loose_side": 0.015, "anisotropic": 0.55}
 
 
 def _smoothstep(edge0, edge1, x):
@@ -85,24 +129,29 @@ SIZES_M = {
     "concrete": {"layer": 1.2, "streak_across": 0.35, "streak_along": 2.4, "sand": 0.004,
                  "pore_cell": 0.03, "pore_r_min": 0.0006, "pore_r_max": 0.006,
                  "relief": 0.0015},
-    "oak": {"ring_spacing": 0.006, "leaf_shift": 0.0071, "wobble_across": 0.09, "wobble_along": 1.6,
-            "growth_across": 0.3, "growth_along": 3.0, "contrast_across": 0.012, "contrast_along": 0.5,
-            "streak_across": 0.025, "streak_along": 0.9, "band_across": 0.06, "band_along": 1.2,
-            "pore_across": 0.0007, "pore_along": 0.010, "relief": 0.0004},
+    # Veneer: 6 mm rings and 0.7 mm pores stay below the filter in this film (only their
+    # average tone is used); the figure, its bands and the fibre gloss streaks remain.
+    "oak": {"leaf_shift": 0.0071, "streak_across": 0.025, "streak_along": 0.9, "band_across": 0.06,
+            "band_along": 1.2, "gloss_across": 0.03, "gloss_along": 0.6, "relief": 0.0004},
     "parquet": {"board_width": 0.20, "board_length": 2.0, "joint": 0.0002, "bevel": 0.0015,
                 "ring_spacing": 0.005, "wobble_across": 0.08, "wobble_along": 1.4,
                 "growth_across": 0.25, "growth_along": 2.5, "contrast_across": 0.01, "contrast_along": 0.4,
                 "streak_across": 0.03, "streak_along": 0.8, "band_across": 0.06, "band_along": 1.2,
                 "pore_across": 0.0007, "pore_along": 0.010, "relief": 0.0008},
-    "stone": {"cloud": 0.6, "fleck": 0.08, "thickness": 0.4, "vein_spacing": 1.1, "vein_turbulence": 0.9,
-              "vein_mask": 2.0, "layer_spacing": 1.7, "layer_turbulence": 1.2, "layer_mask": 2.4,
-              "sharp_spacing": 0.9, "sharp_turbulence": 0.5, "sharp_mask": 1.6,
-              "isle_spacing": 2.6, "isle_turbulence": 1.0, "isle_mask": 2.0, "isle_width": 0.024, "relief": 0.0002},
+    # Stone body, bedding and crystals; the vein families add their warp and break-up
+    # scales from VEIN_FAMILIES and ISLAND_VEIN below (each size is written once).
+    "stone": {"cloud": 0.6, "grain": 0.012, "crystal": 0.0025, "bed_along": 1.0, "bed_across": 0.10,
+              "relief": 0.0002},
     "aluminum": {"smudge": 0.18, "blast": 0.0015},
     "textile": {"thread": 0.0012, "heather": 0.005, "slub_along": 0.03,
                 "slub_across": 0.002, "nub": 0.012, "wear": 0.3, "relief": 0.0005},
     "glass": {},
 }
+for _label, _normal, _spacing, _thick, _share, _warp, _breakup in VEIN_FAMILIES:
+    SIZES_M["stone"][_label + " spacing"] = _spacing
+    SIZES_M["stone"][_label + " warp"] = _warp[1]
+    SIZES_M["stone"][_label + " break-up"] = _breakup[0]
+SIZES_M["stone"]["island vein warp"] = ISLAND_VEIN["warp"][1]
 
 # Range of the main BSDF roughness. Every textured roughness ends in a clamped
 # Map Range with exactly these limits; glass uses a constant inside its range.
@@ -126,12 +175,16 @@ PALETTE = {
     "parquet": {"early": _srgb(0.74, 0.60, 0.45), "mid": _srgb(0.72, 0.58, 0.43),
                 "late": _srgb(0.63, 0.49, 0.35)},
     "board_warm": (1.0, 0.955, 0.91, 1.0),          # linear multiplier for warmer boards
-    "stone_dark": _srgb(0.62, 0.60, 0.565),
-    "stone_base": _srgb(0.69, 0.67, 0.635),
-    "stone_light": _srgb(0.74, 0.725, 0.69),
-    "stone_vein": _srgb(0.86, 0.85, 0.82),
-    "stone_layer": _srgb(0.79, 0.775, 0.745),
-    "stone_sharp": _srgb(0.36, 0.35, 0.34),
+    # Dark honed stone (round 5): warm charcoal body, a lighter bed now and then,
+    # calcite veins in three weights and small light crystals.
+    "stone_dark": _srgb(0.235, 0.225, 0.21),
+    "stone_base": _srgb(0.30, 0.287, 0.268),
+    "stone_light": _srgb(0.355, 0.34, 0.317),
+    "stone_bed": _srgb(0.43, 0.41, 0.38),
+    "stone_vein": _srgb(0.76, 0.74, 0.70),
+    "stone_vein2": _srgb(0.58, 0.565, 0.535),
+    "stone_hair": _srgb(0.50, 0.49, 0.465),
+    "stone_crystal": _srgb(0.56, 0.545, 0.515),
     "aluminum": _srgb(0.915, 0.92, 0.925),          # metallic F0, anodised
     "yarn_a": _srgb(0.56, 0.52, 0.47),
     "yarn_b": _srgb(0.50, 0.465, 0.42),
@@ -145,7 +198,7 @@ NEAR_FADE = (0.03, 0.45)                # view depth, m: a camera pane closer th
 VIEWPORT = {
     "concrete": ((0.27, 0.265, 0.255, 1.0), 0.0, 0.88),
     "oak": ((0.46, 0.31, 0.16, 1.0), 0.0, 0.38),
-    "stone": ((0.42, 0.40, 0.36, 1.0), 0.0, 0.59),
+    "stone": ((0.075, 0.068, 0.060, 1.0), 0.0, 0.59),
     "parquet": ((0.38, 0.24, 0.12, 1.0), 0.0, 0.5),
     "aluminum": ((0.82, 0.83, 0.84, 1.0), 1.0, 0.41),
     "textile": ((0.26, 0.22, 0.18, 1.0), 0.0, 0.9),
@@ -347,6 +400,113 @@ class _Tree:
             return out
         return self.math("MULTIPLY_ADD", out, ratio, 0.5 * (1.0 - ratio), label=label)
 
+    # -- round 5: one filter value per hero material, read by every band limit
+    def filter(self):
+        """The node "filter: m per pixel": surface metres per pixel at the far frames.
+        Every band limit of the material reads it, so this one value sharpens or
+        softens the whole material (a 1920 px master: half of it)."""
+        if "filter" not in self._attributes:
+            node = self.node("ShaderNodeValue", "filter: m per pixel")
+            _assign(node.outputs[0], self.pixel())
+            self._attributes["filter"] = node.outputs[0]
+        return self._attributes["filter"]
+
+    def footprint(self):
+        """Pixel footprint on the surface, m: the filter value grown by 1 / |cos| of the
+        incidence (Layer Weight Facing = 1 - |cos|), at most GRAZE_CAP times. A face seen
+        edge-on (the island top from the facade, cos 0.1) spreads one pixel over ten times
+        its depth; the pattern stays where it is, only its sub-pixel part weakens."""
+        if "footprint" not in self._attributes:
+            facing = self.node("ShaderNodeLayerWeight", "incidence")
+            _assign(_in(facing, "Blend"), 0.5)
+            cos = self.math("MAXIMUM", self.math("SUBTRACT", 1.0, _out(facing, "Facing")), 1.0 / GRAZE_CAP,
+                            label="|cos| of the incidence")
+            self._attributes["footprint"] = self.math("DIVIDE", self.filter(), cos,
+                                                      label="pixel footprint on the surface, m")
+        return self._attributes["footprint"]
+
+    def half_filter(self):
+        """Half the pixel footprint in metres: the narrowest half width a line is drawn with."""
+        if "half filter" not in self._attributes:
+            self._attributes["half filter"] = self.math("MULTIPLY", self.footprint(), 0.5, label="half a pixel, m")
+        return self._attributes["half filter"]
+
+    def kept(self, size, low=1.0, high=2.5, label=""):
+        """Share 0..1 of a detail of `size` m that stays: all of it from `high` pixels of
+        the footprint, none below `low` (a reversed Map Range on the footprint)."""
+        return self.map_range(self.footprint(), size / low, size / high, 0.0, 1.0, "SMOOTHSTEP", label=label)
+
+    def log_filter(self):
+        if "log filter" not in self._attributes:
+            self._attributes["log filter"] = self.math("LOGARITHM", self.footprint(), 2.0, label="log2 footprint")
+        return self._attributes["log filter"]
+
+    def figure_noise(self, vector, size, detail, roughness, label=""):
+        """fBm around 0.5 without the octaves below the filter: Detail = clamp(log2(size /
+        3) - log2(filter), 0, detail), so an octave fades in between 1.5 and 3 filter pixels
+        (round 4: between 1.2 and 3). Unnormalised octaves keep their amplitude when finer
+        ones drop out (Blender 3.6 has no switch and renormalises)."""
+        kept = self.math("MAXIMUM", self.math("MINIMUM", self.math(
+            "SUBTRACT", math.log2(size / 3.0), self.log_filter()), float(detail)), 0.0, label=label + " octaves")
+        node = self.node("ShaderNodeTexNoise", label, noise_dimensions="3D")
+        _set_attr(node, "noise_type", "FBM", optional=True)
+        raw = hasattr(node, "normalize")
+        _set_attr(node, "normalize", False, optional=True)
+        self.feed(_in(node, "Vector"), vector)
+        for name, value in (("Scale", 1.0), ("Detail", kept), ("Roughness", roughness), ("Lacunarity", 2.0),
+                            ("Distortion", 0.0)):
+            sock = _find(node.inputs, name)
+            if sock is not None:
+                self.feed(sock, value)
+        out = _out(node, "Fac")
+        if not raw:
+            return out
+        return self.math("MULTIPLY_ADD", out, 0.5 / _fbm_norm(detail, roughness), 0.5, label=label + " 0..1")
+
+    def cut_frame(self, origin, rotation):
+        """Block coordinates of the stone, c = R^T (P - origin): one TEXTURE Mapping node
+        with unit scale (rigid). Every stone texture reads its vector from here."""
+        if "cut" not in self._attributes:
+            node = self.node("ShaderNodeMapping", "stone cut frame", vector_type="TEXTURE")
+            self.feed(_in(node, "Vector"), self.position())
+            _assign(_in(node, "Location"), origin)
+            _assign(_in(node, "Rotation"), rotation)
+            _assign(_in(node, "Scale"), (1.0, 1.0, 1.0))
+            self._attributes["cut"] = _out(node, "Vector")
+        return self._attributes["cut"]
+
+    def voronoi_1d(self, w, label=""):
+        """F1 of jittered points on a line: distance to the nearest point and its cell colour."""
+        node = self.node("ShaderNodeTexVoronoi", label, voronoi_dimensions="1D", feature="F1",
+                         distance="EUCLIDEAN")
+        _set_attr(node, "normalize", False, optional=True)
+        self.feed(_in(node, "W"), w)
+        _assign(_in(node, "Scale"), 1.0)
+        _assign(_in(node, "Randomness"), 1.0)
+        detail = _find(node.inputs, "Detail")
+        if detail is not None:
+            _assign(detail, 0.0)
+        return _out(node, "Distance"), _out(node, "Color")
+
+    def noise_vector(self, vector, detail=1.0, roughness=0.5, label=""):
+        """Three decorrelated fBm channels (Noise Texture Color) for a domain warp."""
+        node = self.node("ShaderNodeTexNoise", label, noise_dimensions="3D")
+        _set_attr(node, "noise_type", "FBM", optional=True)
+        _set_attr(node, "normalize", True, optional=True)
+        self.feed(_in(node, "Vector"), vector)
+        for name, value in (("Scale", 1.0), ("Detail", detail), ("Roughness", roughness), ("Lacunarity", 2.0),
+                            ("Distortion", 0.0)):
+            sock = _find(node.inputs, name)
+            if sock is not None:
+                _assign(sock, value)
+        return _out(node, "Color")
+
+    def cross(self, a, b):
+        return self.vmath("CROSS_PRODUCT", a, b)
+
+    def normalize(self, v):
+        return self.vmath("NORMALIZE", v)
+
     # -- vectors
     def separate(self, vector):
         node = self.node("ShaderNodeSeparateXYZ")
@@ -491,13 +651,18 @@ class _Tree:
         self.feed(_in(node, "Height"), height)
         return _out(node, "Normal")
 
-    def principled(self, base, roughness, normal=None, metallic=0.0, coat=None, sheen=None):
+    def principled(self, base, roughness, normal=None, metallic=0.0, coat=None, sheen=None, anisotropic=None):
         node = self.node("ShaderNodeBsdfPrincipled", "main BSDF", name=BSDF_NAME)
         self.set_first(node, ("Base Color",), base)
         self.set_first(node, ("Metallic",), metallic)
         self.set_first(node, ("Roughness",), roughness)
         if normal is not None:
             self.set_first(node, ("Normal",), normal)
+        if anisotropic:
+            # Directional lobe: a positive amount stretches the highlight along the
+            # tangent (Cycles: alpha_x = a / aspect along it, alpha_y = a * aspect).
+            self.set_first(node, ("Anisotropic",), anisotropic[0])
+            self.set_first(node, ("Tangent",), anisotropic[1])
         if coat:
             self.set_first(node, ("Coat Weight", "Clearcoat"), coat[0])
             self.set_first(node, ("Coat Roughness", "Clearcoat Roughness"), coat[1])
@@ -638,54 +803,75 @@ def _grain(t, q, palette, s):
 
 
 def _oak(t):
-    """Oak veneer. Fibres run vertically on walls and along X on flat faces.
+    """Oak veneer from one flitch, book matched (round 5).
 
-    On unit 05 panels (05_element present) every leaf gets a sequence shift of
-    the cut and every second leaf is mirrored, so the figure breaks at each
-    joint and alternates calmly like book-matched veneer. The fibres of a leaf
-    also slope by LEAF_SLOPE, mirrored with the leaf, so neighbouring panels keep
-    their own fibre direction once the sub-pixel rings are gone. Without the
-    attribute the field stays continuous (round 1 behaviour).
+    Fibres run vertically on walls and along X on flat faces. On unit 05 panels
+    (05_element) the leaves keep their order: each is the next slice of the same
+    flitch and every second one is turned over, so the fibres open in pairs (the
+    visible lean is +VENEER["lean_deg"] on one leaf, minus it on the next) and the
+    directional lobe turns with them: Anisotropic across the fibres, tangent
+    from the same lean. The difference between two leaves is moderate and
+    physical: the turned leaf shows its loose side, which takes the finish 1.5 %
+    darker, and its sheen answers the light from the other side. No random colour
+    or roughness per leaf (round 4 made every second panel 3.5 % darker and 0.04
+    rougher: under a spot four panels read as two repeated tiles).
+
+    With the optional leaf frame (attribute 07_leaf = across, along, width in
+    metres) the figure mirrors exactly about every joint and drifts by one slice
+    per leaf; without it each leaf shows its own part of the flitch (round 2
+    restart at the joint). Bare geometry keeps one continuous field. The figure
+    octaves and the fibre-aligned roughness are band limited against the filter
+    value; rings and pores stay below it and only their average tone is used.
     """
-    s, p = SIZES_M["oak"], t.position()
-    axes, normal = t.separate(p), t.separate(t.true_normal())
-    flat = t.math("GREATER_THAN", t.math("ABSOLUTE", normal.Z), 0.7071, label="flat face")
-    q = t.mix_vector(flat, p, t.combine(axes.Z, axes.Y, axes.X))
-    element, rand, present = t.parts()
-    parity = t.math("MULTIPLY_ADD", t.math("FLOOR", t.math("MULTIPLY", element, 0.5)), -2.0, element)
-    mirror = t.math("MULTIPLY_ADD", parity, -2.0, 1.0, label="leaf mirror +1/-1")
-    qa = t.separate(q)
-    # Fibre slope on the panel face: the across coordinate (along the wall, from the
-    # true normal) shifts with height. Added after the mirror, it leans the other way
-    # on every second leaf. Flat faces and parts without 05 attributes stay straight.
-    lean0, lean1 = (math.tan(math.radians(a)) for a in LEAF_SLOPE)
-    slope = t.math("MULTIPLY", t.math("MULTIPLY_ADD", rand, lean1, lean0 - 0.5 * lean1),
-                   t.math("MULTIPLY", present, t.math("SUBTRACT", 1.0, flat)), label="leaf fibre slope")
-    rise = t.math("MULTIPLY", slope, qa.Z)
-    q = t.combine(t.math("SUBTRACT", t.math("MULTIPLY_ADD", qa.X, mirror, t.math("MULTIPLY", element, s["leaf_shift"])),
-                         t.math("MULTIPLY", rise, normal.Y)),
-                  t.math("MULTIPLY_ADD", rise, normal.X, t.math("MULTIPLY", qa.Y, mirror)), qa.Z)
-    color, late, pore, streak = _grain(t, q, PALETTE["oak"], s)
-    # Mirrored leaves catch the light differently: every second leaf 3.5 % darker
-    # and a touch rougher, plus a small random tone per leaf.
-    tone = t.math("MULTIPLY_ADD", parity, -0.035, t.math(
-        "MULTIPLY_ADD", t.math("MULTIPLY_ADD", present, -0.5, rand), 0.04, 1.0), label="leaf tone")
+    s, v = SIZES_M["oak"], VENEER
+    p = t.position()
+    normal = t.true_normal()
+    nz, axes = t.separate(normal).Z, t.separate(p)
+    flat = t.math("GREATER_THAN", t.math("ABSOLUTE", nz), 0.7071, label="flat face")
+    element = t.attribute(PART_ID)
+    present = t.math("GREATER_THAN", element, 0.5, label="05 parts present")
+    parity = t.math("MULTIPLY_ADD", t.math("FLOOR", t.math("MULTIPLY", element, 0.5)), -2.0, element,
+                    label="leaf parity")
+    turn = t.math("MULTIPLY_ADD", parity, -2.0, 1.0, label="leaf turned over: +1 / -1")
+    wall = t.math("MULTIPLY", present, t.math("SUBTRACT", 1.0, flat), label="leaf on a wall")
+    lean = math.tan(math.radians(v["lean_deg"]))
+    lean_on = t.math("MULTIPLY", wall, lean)
+    # Face frame: across the fibres (h on walls, Y on flat faces), out of the face, along.
+    across_dir = t.normalize(t.cross((0.0, 0.0, 1.0), normal))
+    on_wall = t.combine(t.dot(p, across_dir), t.dot(p, normal), axes.Z)
+    on_flat = t.combine(axes.Y, axes.Z, axes.X)
+    face = t.separate(t.mix_vector(flat, on_wall, on_flat))
+    # Leaves without a frame: own part of the flitch per leaf, turned leaves mirrored.
+    restart = t.combine(t.math("SUBTRACT", t.math("MULTIPLY_ADD", face.X, turn, t.math("MULTIPLY", element,
+                                                                                    s["leaf_shift"])),
+                                 t.math("MULTIPLY", lean_on, face.Z)),
+                        t.math("MULTIPLY", face.Y, turn), face.Z)
+    # Leaves with a frame: one flitch, mirrored about every joint, one slice deeper per leaf.
+    frame = t.separate(t.attribute(LEAF_FRAME, "Vector"))
+    framed = t.math("GREATER_THAN", frame.Z, 0.0, label="07_leaf frame present")
+    matched = t.combine(t.math("SUBTRACT", t.math("MULTIPLY", t.math("MULTIPLY_ADD", frame.Z, -0.5, frame.X), turn),
+                                 t.math("MULTIPLY", frame.Y, lean)),
+                        t.math("MULTIPLY", element, v["slice"]), frame.Y)
+    q = t.mix_vector(framed, restart, matched)
+    streak = t.figure_noise(t.mapping(q, (s["streak_across"], s["streak_across"], s["streak_along"])),
+                            s["streak_across"], 3.0, 0.6, label="figure streaks")
+    band = t.figure_noise(t.mapping(q, (s["band_across"], s["band_across"], s["band_along"])),
+                          s["band_across"], 2.0, 0.5, label="figure bands")
+    shade = t.math("MULTIPLY", t.map_range(streak, 0.3, 0.7, 0.78, 1.18), t.map_range(band, 0.3, 0.7, 0.88, 1.12))
+    color = t.scale_color(_ring_average(PALETTE["oak"]), shade, "wood colour")
+    tone = t.math("MULTIPLY_ADD", t.math("MULTIPLY", parity, present), -v["loose_side"], 1.0,
+                  label="loose side of a turned leaf")
     color = t.scale_color(color, tone, "veneer colour")
-    sig = t.math("MULTIPLY_ADD", parity, 0.25, 0.35)
-    if _is_socket(late):
-        sig = t.math("MULTIPLY_ADD", late, -0.2, sig)
-    if _is_socket(pore):
-        sig = t.math("MULTIPLY_ADD", pore, 0.55, sig)
-    rough = t.map_range(sig, 0.0, 1.0, *ROUGHNESS["oak"], label="roughness")
-    # Rings (6 mm) and pores (0.7 mm) shape colour and roughness only where they are
-    # kept, and leave a trace in the normal; the 25 mm figure streaks carry a gentle
-    # undulation that a grazing light can pick up.
+    # Directional roughness: its own fibre-aligned streaks (pores and finish), not the colour figure.
+    fibre = t.figure_noise(t.mapping(q, (s["gloss_across"], s["gloss_across"], s["gloss_along"])),
+                           s["gloss_across"], 1.0, 0.5, label="fibre roughness")
+    gloss = t.math("MULTIPLY", t.math("SUBTRACT", fibre, 0.5), t.kept(s["gloss_across"], label="fibre gloss kept"))
+    rough = t.map_range(t.math("MULTIPLY_ADD", gloss, 0.5, 0.4), 0.0, 1.0, *ROUGHNESS["oak"], label="roughness")
+    tangent = t.mix_vector(flat, t.vmath("ADD", across_dir, t.combine(0.0, 0.0, t.math(
+        "MULTIPLY", t.math("MULTIPLY", turn, lean_on), -1.0))), (0.0, 1.0, 0.0))
+    tangent.node.label = "across the fibres (anisotropy tangent)"
     height = t.math("MULTIPLY", streak, 0.6)
-    if _is_socket(late):
-        height = t.math("MULTIPLY_ADD", late, 0.06, height)
-    if _is_socket(pore):
-        height = t.math("MULTIPLY_ADD", pore, -0.08, height)
-    return t.principled(color, rough, t.bump(height, s["relief"]))
+    return t.principled(color, rough, t.bump(height, s["relief"]), anisotropic=(v["anisotropic"], tangent))
 
 
 def _parquet(t):
@@ -737,96 +923,193 @@ def _parquet(t):
     return t.principled(color, rough, t.bump(height, s["relief"]), coat=(0.25, 0.30))
 
 
-def _vein_family(t, p, s, prefix, direction, amplitude, width, mask_range, halo, label, edge=0.0, anchor=None,
-                 detail=3.0, boost=None, suppress=None, thickness=None, gate=None):
-    """Warped parallel veins: a phase grows along `direction` (spacing in meters),
-    turbulence bends it, lines sit where the phase crosses an integer, a coarse
-    mask lets each vein fade in and out. `width` is a fraction of the spacing,
-    `edge` the flat share of the profile (0 soft, 0.75 crisp)."""
-    norm = math.sqrt(sum(c * c for c in direction))
-    unit = tuple(c / norm for c in direction)
-    offset = t.offset()
-    bend = t.noise(t.mapping(p, s[prefix + "_turbulence"], offset=offset), detail, 0.55, 0.2)
-    if anchor:
-        # Same field read at the anchor: subtracting it puts phase 0, a vein, there.
-        bend = t.math("SUBTRACT", bend, t.noise(t.mapping(anchor, s[prefix + "_turbulence"], "anchor",
-                                                            offset=offset), detail, 0.55, 0.2))
-        along = t.dot(t.vmath("SUBTRACT", p, anchor), unit)
-    else:
-        along = t.dot(p, unit)
-    phase = t.math("MULTIPLY_ADD", bend, 2.0 * amplitude, t.math("MULTIPLY", along, 1.0 / s[prefix + "_spacing"]))
-    gap = t.math("ABSOLUTE", t.math("SUBTRACT", t.math("FRACT", t.math("ADD", phase, 0.5)), 0.5))
-    if thickness is None:
-        thickness = t.noise(t.mapping(p, s["thickness"]), 1.0, 0.5, label="vein thickness")
-    w = t.math("MULTIPLY_ADD", thickness, 1.3 * width, 0.35 * width)
-    mask = t.map_range(t.noise(t.mapping(p, s[prefix + "_mask"]), 1.0, 0.5),
-                       mask_range[0], mask_range[1], 0.0, 1.0, "SMOOTHSTEP")
-    if boost is not None:
-        mask = t.math("MAXIMUM", mask, boost)
+def _unit(v):
+    norm = math.sqrt(sum(c * c for c in v))
+    return tuple(c / norm for c in v)
+
+
+def _cut_rotation():
+    """Euler XYZ of the block frame (Blender Mapping order): dip about X, then strike about Z."""
+    return (math.radians(STONE_CUT["dip_deg"]), 0.0, math.radians(STONE_CUT["strike_deg"]))
+
+
+def block_vector(v):
+    """A world direction in block coordinates: R^T v (undo Z, then Y, then X)."""
+    rx, ry, rz = _cut_rotation()
+    x, y, z = v
+    x, y = x * math.cos(rz) + y * math.sin(rz), -x * math.sin(rz) + y * math.cos(rz)
+    x, z = x * math.cos(ry) - z * math.sin(ry), x * math.sin(ry) + z * math.cos(ry)
+    y, z = y * math.cos(rx) + z * math.sin(rx), -y * math.sin(rx) + z * math.cos(rx)
+    return (x, y, z)
+
+
+def to_block(point):
+    """World metres -> stone block coordinates, c = R^T (P - origin), as the cut frame node."""
+    return block_vector(tuple(a - b for a, b in zip(point, STONE_CUT["origin"])))
+
+
+def _vein_sheets(t, c, family, suppress=None):
+    """One vein family in block coordinates: warped sub-parallel sheets at irregular
+    spacing (1D Voronoi along the sheet normal), a share of them present, each with
+    its own metric thickness. The break-up mask thins a vein before it breaks it.
+    The profile is a smooth bell whose width at half height is the thickness. A vein
+    thinner than the footprint is drawn one footprint wide and as much fainter as it is
+    narrower, so its area, and so its pixel average, stays."""
+    label, normal, spacing, (t_min, t_max), share, (amp, warp_size), (mask_size, mask_share) = family
+    meander = t.noise_vector(t.mapping(c, warp_size), 1.0, 0.5, label=label + " meander")
+    warped = t.vmath("MULTIPLY_ADD", meander, (2.0 * amp,) * 3, c)
+    # Sheets along the normal, one cell per spacing: the seeded offset sits in the Mapping.
+    w = t.dot(t.mapping(warped, spacing), _unit(normal))
+    dist, cell = t.voronoi_1d(w, label=label + " sheets")
+    rgb = t.separate(cell)
+    present = t.math("LESS_THAN", rgb.X, share, label=label + " present")
+    thick = t.math("MULTIPLY_ADD", t.square(rgb.Y), t_max - t_min, t_min, label=label + " thickness, m")
+    low, high = _breakup_window(mask_share)
+    mask = t.map_range(t.noise(t.mapping(c, mask_size), 2.0, 0.5, label=label + " break-up noise"),
+                       low, high, 0.0, 1.0, "SMOOTHSTEP", label=label + " break-up")
+    half = t.math("MULTIPLY", thick, t.math("MULTIPLY_ADD", mask, 0.325, 0.175), label=label + " half width, m")
+    drawn = t.math("MAXIMUM", half, t.half_filter(), label=label + " drawn half width, m")
+    metric = t.math("MULTIPLY", dist, spacing, label=label + " distance, m")
+    # A smooth bell: full width at half height = 2 x drawn, area = 2 x half = thickness.
+    line = t.map_range(metric, 0.0, t.math("MULTIPLY", drawn, 2.0), 1.0, 0.0, "SMOOTHSTEP")
+    line = t.math("MULTIPLY", line, t.math("DIVIDE", half, drawn), label=label + " line")
+    vein = t.math("MULTIPLY", t.math("MULTIPLY", line, present), mask)
     if suppress is not None:
-        mask = t.math("MULTIPLY", mask, t.math("SUBTRACT", 1.0, suppress))
-    if gate is not None:
-        mask = t.math("MULTIPLY", mask, gate)
-    inner = t.math("MULTIPLY", w, edge) if edge else 0.0
-    line = t.math("MULTIPLY", t.map_range(gap, inner, w, 1.0, 0.0, "SMOOTHSTEP"), mask, label=label)
-    if not halo:
-        return line, None, gap
-    glow = t.math("MULTIPLY", t.map_range(gap, 0.0, t.math("MULTIPLY", w, halo), 1.0, 0.0, "SMOOTHSTEP"),
-                  mask, label=label + " halo")
-    return line, glow, gap
+        vein = t.math("MULTIPLY", vein, suppress)
+    vein.node.label = label
+    return vein
+
+
+# fBm (Detail 2, Roughness 0.5) values sit around 0.5 with a spread of 0.087 (emulate.py,
+# 400k points): the break-up mask opens on the share of a sheet asked for (normal quantiles).
+BREAKUP_SPREAD = 0.087
+
+
+def _breakup_window(share):
+    """(low, high) of the smoothstep that leaves about `share` of a sheet visible."""
+    # inverse normal CDF by bisection on erf: no extra imports
+    lo, hi = -4.0, 4.0
+    target = 1.0 - share
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if 0.5 * (1.0 + math.erf(mid / math.sqrt(2.0))) < target:
+            lo = mid
+        else:
+            hi = mid
+    centre = 0.5 + BREAKUP_SPREAD * 0.5 * (lo + hi)
+    return round(centre - 0.02, 4), round(centre + 0.02, 4)
+
+
+def _island_vein(t, c):
+    """The island vein: one sheet of the same volume through the point on the
+    top/end edge (spec.continuity.island). Its world normal (cos a, sin a, cos a)
+    makes the trace meet the edge at the angle a on the top and on the end face; a
+    slow warp anchored at that point bends it without moving it off the edge. Its
+    core is 20 mm at half height wherever the pixel footprint is smaller."""
+    iv = ISLAND_VEIN
+    a = t.anchor
+    anchor_block = to_block(a)
+    ang = math.radians(iv["angle_deg"])
+    m = _unit(block_vector((math.cos(ang), math.sin(ang), math.cos(ang))))
+    amp, size = iv["warp"]
+    offset = t.offset()
+    here = t.noise_vector(t.mapping(c, size, offset=offset), 1.0, 0.5, label="island vein meander")
+    there = t.noise_vector(t.mapping(anchor_block, size, "anchor", offset=offset), 1.0, 0.5)
+    warped = t.vmath("MULTIPLY_ADD", t.vmath("SUBTRACT", here, there), (2.0 * amp,) * 3, c)
+    level = sum(x * y for x, y in zip(anchor_block, m))
+    dist = t.math("ABSOLUTE", t.math("SUBTRACT", t.dot(warped, m), level), label="distance to the island vein, m")
+    half = 0.5 * iv["core"]
+    drawn = t.math("MAXIMUM", t.half_filter(), half)
+    opacity = t.math("DIVIDE", half, drawn)
+    core = t.math("MULTIPLY", t.map_range(dist, 0.0, t.math("MULTIPLY", drawn, 2.0), 1.0, 0.0, "SMOOTHSTEP"),
+                  opacity)
+    glow = t.map_range(dist, 0.0, t.math("MULTIPLY", drawn, iv["halo"]), 1.0, 0.0, "SMOOTHSTEP")
+    near = t.map_range(t.distance(t.position(), a), iv["reach"][1], iv["reach"][0], 0.0, 1.0, "SMOOTHSTEP",
+                       label="near the island vein")
+    return (t.math("MULTIPLY", core, near, label="island vein"),
+            t.math("MULTIPLY", glow, near, label="island vein halo"), near)
+
+
+# Share of the crystal cells that hold a light crystal, and the mean of the crystal
+# mask over the stone (share x core area of a cell, measured with emulate.py): the
+# colour a crystal leaves once it is below the filter.
+CRYSTAL_SHARE = 0.12
+CRYSTAL_MEAN = 0.021
 
 
 def _stone(t):
-    """Matte honed stone: soft clouds, rare long light veins with halos, broad light
-    layers along the same bedding and a rarer crisp dark vein, all 3D in world space.
+    """Dark honed stone cut from one block (round 5).
 
-    On the island one calm vein with a soft halo runs over the top and down the end
-    face. It is drawn in fold coordinates around the real top/end edge (corner line
-    from spec.continuity.island): distance from the edge on either face, measured
-    in metres in world space, and position along the edge. So the line, its 20 mm
-    width, its 50 degree angle to the edge and its slow meander are the same on the
-    top, over the 4 mm edge round and on the end face, as on a slab folded over the
-    edge. The other veins step back near it, and it changes roughness far less than
-    colour (VEIN_GLOSS), so a reflection does not draw it as a glossy stripe.
+    Every value is a function of the block coordinates c = R^T (P - origin) of
+    STONE_CUT (one TEXTURE Mapping node "stone cut frame"), in metres: the wall
+    slabs, the island top, its waterfall end and every edge band show the same
+    volume, continuous over joints and object boundaries, independent of an
+    object's origin, rotation or unapplied scale. In that volume:
+    - a charcoal body with soft clouds and a fine grain;
+    - bedding: thin anisotropic layers in the block XY plane (long along it, short
+      across it), a lighter bed now and then;
+    - small light crystals (Voronoi cells 2.5 mm, re-hashed, a share of them);
+    - three vein families of their own orientation, spacing and thickness (main
+      3-10 mm, secondary 1.2-3.5 mm, hairline 0.4-1.2 mm), irregular, meandering
+      and broken up by a mask that thins each vein before it ends;
+    - the island vein: one calm 20 mm sheet with a soft halo through the top/end
+      edge, the main family steps back around it.
+    Crystals, grain, fine bedding and every vein are band limited against the pixel
+    footprint (the "filter: m per pixel" value, grown edge-on): a crystal below it
+    leaves its mean colour, a vein narrower than it widens to it and fades by the
+    same factor. Seen from the facade the island top is edge-on (cos 0.1), so its
+    veins soften there and stay sharp on the end face and the wall. Veins change
+    roughness far less than colour (VEIN_GLOSS); relief is a 0.1 mm bump.
     """
-    s, p = SIZES_M["stone"], t.position()
-    cloud = t.noise(t.mapping(p, s["cloud"]), 5.0, 0.55, 0.4, label="clouds")
-    fleck = t.noise(t.mapping(p, s["fleck"]), 3.0, 0.5, label="flecks")
-    base = t.ramp(cloud, [(0.30, PALETTE["stone_dark"]), (0.50, PALETTE["stone_base"]),
-                          (0.68, PALETTE["stone_light"])], label="stone body")
-    base = t.scale_color(base, t.map_range(fleck, 0.3, 0.7, 0.96, 1.03))
+    s = SIZES_M["stone"]
+    c = t.cut_frame(STONE_CUT["origin"], _cut_rotation())
+    cloud = t.noise(t.mapping(c, s["cloud"]), 4.0, 0.55, 0.3, label="clouds")
+    body = t.ramp(cloud, [(0.32, PALETTE["stone_dark"]), (0.50, PALETTE["stone_base"]),
+                          (0.66, PALETTE["stone_light"])], label="stone body")
+    grain = t.noise(t.mapping(c, s["grain"]), 0.0, 0.5, label="grain")
+    fine = t.math("MULTIPLY", t.math("SUBTRACT", grain, 0.5), t.kept(s["grain"], label="grain kept"),
+                  label="grain, kept")
+    body = t.scale_color(body, t.math("MULTIPLY_ADD", fine, 0.24, 1.0))
+    # Bedding: a darker bed, the body, a lighter bed, as one tint over the body.
+    bed = t.figure_noise(t.mapping(c, (s["bed_along"], s["bed_along"], s["bed_across"])), s["bed_across"], 2.0,
+                         0.5, label="bedding")
+    light = tuple(1.0 + 0.35 * (b / a - 1.0) for a, b in zip(PALETTE["stone_base"][:3], PALETTE["stone_bed"][:3]))
+    bed = t.math("MULTIPLY_ADD", t.math("SUBTRACT", bed, 0.5), t.kept(s["bed_across"], label="bedding kept"),
+                 0.5, label="bedding, kept")
+    tint = t.ramp(bed, [(0.33, (0.88, 0.88, 0.88, 1.0)), (0.44, (1.0, 1.0, 1.0, 1.0)), (0.56, (1.0, 1.0, 1.0, 1.0)),
+                        (0.68, light + (1.0,))], label="bedding tint")
+    color = t.rgb_mix(1.0, body, tint, "MULTIPLY", label="bedded body")
+    cdist, ccolor = t.voronoi(t.mapping(c, s["crystal"], "crystal cells"), label="crystal cells")
+    # The cell colour is the jitter of its feature point: re-hash it, or the chosen
+    # crystals would line up in rows of the cell grid.
+    chosen = t.math("LESS_THAN", t.white_3d(ccolor)[0], CRYSTAL_SHARE)
+    crystal = t.math("MULTIPLY", t.map_range(cdist, 0.42, 0.28, 0.0, 1.0, "SMOOTHSTEP"), chosen, label="crystals")
+    crystal = t.math("MULTIPLY_ADD", t.math("SUBTRACT", crystal, CRYSTAL_MEAN),
+                     t.kept(s["crystal"], label="crystals kept"), CRYSTAL_MEAN, label="crystals, kept")
+    color = t.rgb_mix(t.math("MULTIPLY", crystal, 0.55), color, PALETTE["stone_crystal"])
     near = None
-    thick = t.noise(t.mapping(p, s["thickness"]), 1.0, 0.5, label="vein thickness")
     if t.anchor:
-        near = t.map_range(t.distance(p, t.anchor), 2.0, 1.3, 0.0, 1.0, "SMOOTHSTEP", label="near the island vein")
-    layer, _, _ = _vein_family(t, p, s, "layer", (0.55, 0.3, 0.78), 0.6, 0.03, (0.45, 0.6), None, "broad layer",
-                               thickness=thick)
-    vein, halo, _ = _vein_family(t, p, s, "vein", (0.55, 0.3, 0.78), 1.0, 0.006, (0.42, 0.58), 10.0, "vein",
-                                 detail=1.5, suppress=near, thickness=thick)
-    if t.anchor:
-        ax, ay, az = t.anchor
-        axes = t.separate(p)
-        fold = t.math("ADD", t.math("SUBTRACT", ax, axes.X), t.math("SUBTRACT", az, axes.Z),
-                      label="distance from the island edge")
-        unfolded = t.combine(fold, t.math("SUBTRACT", axes.Y, ay), 0.0)
-        angle, meander = math.radians(ISLAND_VEIN[0]), ISLAND_VEIN[1]
-        isle, glow, _ = _vein_family(t, unfolded, s, "isle", (math.cos(angle), -math.sin(angle), 0.0), meander,
-                                     s["isle_width"] / s["isle_spacing"], (0.9, 1.0), 5.0, "island vein",
-                                     anchor=(0.0, 0.0, 0.0), detail=1.5, boost=near, thickness=0.5)
-        t.offset()                      # round 3 branches (bend and mask): gone, the
-        t.offset()                      # sharp veins keep the place they had
-        vein = t.math("MAXIMUM", vein, isle, label="veins")
-        halo = t.math("MAXIMUM", halo, t.math("MULTIPLY", glow, 1.3))
-    sharp, _, _ = _vein_family(t, p, s, "sharp", (0.8, 0.25, -0.55), 0.3, 0.004, (0.58, 0.68), None,
-                               "sharp vein", edge=0.75, detail=1.5, thickness=thick, suppress=near)
-    color = t.rgb_mix(t.math("MULTIPLY", layer, 0.55), base, PALETTE["stone_layer"])
-    color = t.rgb_mix(t.math("MULTIPLY", halo, 0.35), color, PALETTE["stone_vein"])
-    color = t.rgb_mix(vein, color, PALETTE["stone_vein"])
-    color = t.rgb_mix(t.math("MULTIPLY", sharp, 0.8), color, PALETTE["stone_sharp"], label="stone colour")
+        isle, glow, near = _island_vein(t, c)
+        apart = t.math("SUBTRACT", 1.0, near, label="away from the island vein")
+    veins = []
+    for family, weight, colour in zip(VEIN_FAMILIES, (1.0, 0.85, 0.7),
+                                      (PALETTE["stone_vein"], PALETTE["stone_vein2"], PALETTE["stone_hair"])):
+        main = family is VEIN_FAMILIES[0]
+        vein = _vein_sheets(t, c, family, suppress=apart if (near is not None and main) else None)
+        veins.append((vein, weight, colour))
+    for vein, weight, colour in reversed(veins):           # hairlines first, main veins on top
+        color = t.rgb_mix(t.math("MULTIPLY", vein, weight), color, colour)
+    lines = t.math("MAXIMUM", t.math("MAXIMUM", veins[0][0], veins[1][0]), veins[2][0])
+    if near is not None:
+        color = t.rgb_mix(t.math("MULTIPLY", glow, 0.22), color, PALETTE["stone_vein"])
+        color = t.rgb_mix(t.math("MULTIPLY", isle, 0.85), color, PALETTE["stone_vein"])
+        lines = t.math("MAXIMUM", lines, isle)
+    lines.node.label = "veins"
+    color.node.label = "stone colour"
     low, high = ROUGHNESS["stone"]
-    sig = t.math("MULTIPLY_ADD", fleck, 0.5, t.math("MULTIPLY_ADD", vein, VEIN_GLOSS / (high - low), 0.25))
+    sig = t.math("MULTIPLY_ADD", fine, 0.1, t.math("MULTIPLY_ADD", lines, VEIN_GLOSS / (high - low), 0.5))
     rough = t.map_range(sig, 0.0, 1.0, low, high, label="roughness")
-    height = t.math("MULTIPLY_ADD", sharp, -0.15, t.math("MULTIPLY_ADD", fleck, 0.1, 0.9))
+    height = t.math("MULTIPLY_ADD", fine, 0.2, t.math("MULTIPLY_ADD", lines, -0.1, 0.9))
     return t.principled(color, rough, t.bump(height, s["relief"], 0.5))
 
 

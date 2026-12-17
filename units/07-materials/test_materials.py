@@ -47,13 +47,16 @@ ALLOWED = TEXTURES | {
     "ShaderNodeLayerWeight", "ShaderNodeBump", "ShaderNodeBsdfPrincipled", "ShaderNodeBsdfGlossy",
     "ShaderNodeBsdfTransparent", "ShaderNodeMixShader", "ShaderNodeOutputMaterial",
     "ShaderNodeAddShader", "ShaderNodeLightPath", "ShaderNodeAttribute",
-    "ShaderNodeCameraData"}   # glass only since round 4: the pane fades at the lens, no texture reads it
+    "ShaderNodeCameraData",   # glass only since round 4: the pane fades at the lens, no texture reads it
+    "ShaderNodeValue"}        # round 5: one "filter: m per pixel" value per hero material
 EXTERNAL = {"ShaderNodeTexImage", "ShaderNodeTexEnvironment", "ShaderNodeTexIES", "ShaderNodeScript",
             "ShaderNodeTexPointDensity", "ShaderNodeGroup", "ShaderNodeTexSky", "ShaderNodeUVMap",
             "ShaderNodeTexCoord", "ShaderNodeObjectInfo"}
 PART_ATTRIBUTES = {"05_element", "05_rand", "UVMap"}      # written by unit 05, read only here
+LEAF_FRAME = "07_leaf"                                    # round 5: optional veneer leaf frame (proposal)
 # Plausible physical windows the declared roughness ranges must sit in. Round 3 asks
 # for matte stone (glossier wood, matte stone, fabric) instead of round 1 honed stone.
+# Round 5 asks for a dark stone slab: its albedo window moved down (test below).
 PLAUSIBLE = {"concrete": (0.75, 1.0), "oak": (0.28, 0.6), "stone": (0.45, 0.75), "parquet": (0.38, 0.9),
              "aluminum": (0.3, 0.5), "textile": (0.8, 1.0), "glass": (0.0, 0.05)}
 
@@ -100,7 +103,7 @@ class Structure(unittest.TestCase):
         self.bpy, self.mats = build()
 
     def test_every_spec_key_is_a_material(self):
-        self.assertEqual(LIB.VERSION, 4)            # round 4 rebuilds round 1-3 materials in place
+        self.assertEqual(LIB.VERSION, 5)            # round 5 rebuilds round 1-4 materials in place
         self.assertEqual(list(self.mats), KEYS)
         for key, mat in self.mats.items():
             self.assertIsInstance(mat, self.bpy.types.Material)
@@ -168,7 +171,7 @@ class Structure(unittest.TestCase):
             for link in mat.node_tree.links:
                 self.assertTrue(link.from_socket.enabled and link.to_socket.enabled, (key, link.to_socket))
                 self.assertTrue(link.is_valid and not link.is_muted, key)
-            self.assertLess(len(names), 150, key)      # stone: four vein families since round 3
+            self.assertLess(len(names), 170, key)      # stone: 110 nodes in round 4, 153 in round 5
 
     def test_roughness_is_declared_and_wired(self):
         for key, mat in self.mats.items():
@@ -212,8 +215,19 @@ class Structure(unittest.TestCase):
             self.assertFalse(token in SOURCE, token)
 
     def test_textures_are_world_space_meters(self):
+        # Every texture reads a Mapping (POINT, Scale = 1 / a size of SIZES_M) fed by the world
+        # position. Round 5: in the stone that position first passes the one rigid cut frame
+        # (TEXTURE Mapping, unit scale), and a 1D Voronoi (vein sheets) reads W, the dot
+        # product of such a Mapping with a sheet normal.
         for key, mat in self.mats.items():
             sizes = set(LIB.SIZES_M[key].values())
+            cut = [n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeMapping" and n.vector_type == "TEXTURE"]
+            self.assertEqual(len(cut), 1 if key == "stone" else 0, key)
+            for node in cut:
+                self.assertEqual(node.label, "stone cut frame")
+                self.assertEqual(tuple(node.inputs["Scale"].default_value), (1.0, 1.0, 1.0))
+                src_ = node.inputs["Vector"].links[0].from_socket
+                self.assertEqual((src_.node.bl_idname, src_.identifier), ("ShaderNodeNewGeometry", "Position"))
             for node in mat.node_tree.nodes:
                 if node.bl_idname == "ShaderNodeNewGeometry":
                     used = {l.from_socket.identifier for s in node.outputs for l in s.links}
@@ -224,7 +238,12 @@ class Structure(unittest.TestCase):
                     continue
                 self.assertEqual(node.inputs["Scale"].default_value, 1.0, key)
                 self.assertFalse(node.inputs["Scale"].is_linked, key)
-                mapping = node.inputs["Vector"].links[0].from_node
+                if getattr(node, "voronoi_dimensions", "3D") == "1D":
+                    dot = node.inputs["W"].links[0].from_node
+                    self.assertEqual((dot.bl_idname, dot.operation), ("ShaderNodeVectorMath", "DOT_PRODUCT"))
+                    mapping = dot.inputs[0].links[0].from_node
+                else:
+                    mapping = node.inputs["Vector"].links[0].from_node
                 self.assertEqual((mapping.bl_idname, mapping.vector_type), ("ShaderNodeMapping", "POINT"))
                 self.assertFalse(mapping.inputs["Scale"].is_linked)
                 for factor in mapping.inputs["Scale"].default_value:
@@ -236,6 +255,28 @@ class Structure(unittest.TestCase):
                 feeding = upstream(mapping)
                 kinds = {mat.node_tree.nodes[n].bl_idname for n in feeding}
                 self.assertIn("ShaderNodeNewGeometry", kinds, (key, node.label))
+                if key == "stone":                      # one volume: every stone texture passes the cut frame
+                    self.assertIn(cut[0].name, feeding, node.label)
+
+    def test_one_filter_value_per_hero_material(self):
+        # Round 5: the band limit of stone and veneer is one value node; every octave count
+        # and every kept share of a small detail reads it. The other materials keep the
+        # round 4 baked limit.
+        for key, mat in self.mats.items():
+            values = nodes_of(mat, "ShaderNodeValue")
+            if key not in LIB.FILTERED:
+                self.assertEqual(values, [], key)
+                continue
+            self.assertEqual(len(values), 1, key)
+            node = values[0]
+            self.assertEqual(node.label, "filter: m per pixel")
+            self.assertAlmostEqual(node.outputs[0].default_value, LIB.FILM_PIXEL * LIB.RIPPLE_DISTANCE[key])
+            readers = [n for n in mat.node_tree.nodes if node.name in upstream(n)]
+            details = [n for n in nodes_of(mat, "ShaderNodeTexNoise") if n.inputs["Detail"].is_linked]
+            self.assertTrue(details, key)
+            for n in details:
+                self.assertIn(node.name, upstream(n), (key, n.label))
+            self.assertIn(mat.node_tree.nodes["07_bsdf"], readers, key)
 
     def test_no_texture_reads_the_camera(self):
         # Round 4: textures depend on the surface position, face and 05 parts only. The
@@ -253,14 +294,17 @@ class Structure(unittest.TestCase):
         self.assertNotIn("frame_current", SOURCE)
 
     def test_only_unit05_attributes_are_read(self):
+        # Round 5: the veneer drops 05_rand (no random tone or slope per leaf) and reads the
+        # optional 07_leaf frame; Cycles reads a missing attribute as 0, the safe default.
         for key, mat in self.mats.items():
             for node in nodes_of(mat, "ShaderNodeAttribute"):
                 self.assertEqual(node.attribute_type, "GEOMETRY", key)
-                self.assertIn(node.attribute_name, PART_ATTRIBUTES, key)
+                self.assertIn(node.attribute_name, PART_ATTRIBUTES | {LEAF_FRAME}, key)
         self.assertEqual({n.attribute_name for n in nodes_of(self.mats["parquet"], "ShaderNodeAttribute")},
                          PART_ATTRIBUTES)
         self.assertEqual({n.attribute_name for n in nodes_of(self.mats["oak"], "ShaderNodeAttribute")},
-                         {"05_element", "05_rand"})
+                         {"05_element", LEAF_FRAME})
+        self.assertEqual(nodes_of(self.mats["stone"], "ShaderNodeAttribute"), [])
 
     def test_glass_is_thin_and_angle_dependent(self):
         mat = self.mats["glass"]
@@ -350,8 +394,9 @@ class Patterns(unittest.TestCase):
         return sample, (shape[0], shape[1])
 
     def test_bsdf_inputs_stay_physical(self):
+        # Round 5: dark stone slab (round 1-4: light honed stone, 0.25-0.75).
         luminance = {"concrete": (0.15, 0.4), "oak": (0.2, 0.55), "parquet": (0.08, 0.45),
-                     "stone": (0.25, 0.75), "textile": (0.12, 0.35), "aluminum": (0.6, 0.9)}
+                     "stone": (0.03, 0.45), "textile": (0.12, 0.35), "aluminum": (0.6, 0.9)}
         faces = [((-0.3, 5.6, 1.0), (1, 0, 0), (0, 0, 1), (0, -1, 0)),
                  ((-6.0, 2.0, 1.0), (0, 1, 0), (0, 0, 1), (1, 0, 0)),
                  ((-0.3, 3.0, 0.0), (1, 0, 0), (0, 1, 0), (0, 0, 1))]
@@ -391,19 +436,23 @@ class Patterns(unittest.TestCase):
         self.assertGreater(two_panes, 0.75)
 
     def test_stone_veins_are_rare_but_present(self):
+        # Round 5: three families with their own thickness replace the periodic vein phases
+        # of rounds 1-4. Mean line value (= area share, thin veins keep their area when they
+        # widen to the filter) on the back and left walls; most 0.5 m squares hold no main vein.
         step, tile = 0.006, 0.5
-        for origin, u, v, n in (((-3.0, 5.6, 0.0), (1, 0, 0), (0, 0, 1), (0, -1, 0)),
+        for origin, u, v, n in (((-6.0, 5.6, 0.0), (1, 0, 0), (0, 0, 1), (0, -1, 0)),
                                 ((-6.0, 0.0, 0.0), (0, 1, 0), (0, 0, 1), (1, 0, 0))):
-            sample, shape = self.grid(origin, u, v, (6.0, 3.0), step, n)
-            vein = E.labelled(self.mats["stone"], sample, "vein").reshape(shape)
-            halo = E.labelled(self.mats["stone"], sample, "vein halo")
+            sample, shape = self.grid(origin, u, v, (5.28, 3.0), step, n)
+            share = {lab: float(E.labelled(self.mats["stone"], sample, lab).mean())
+                     for lab in ("main vein", "secondary vein", "hairline")}
+            self.assertTrue(4e-4 < share["main vein"] < 8e-3, (n, share))
+            self.assertTrue(1e-4 < share["secondary vein"] < share["main vein"], (n, share))
+            self.assertTrue(2e-5 < share["hairline"] < share["secondary vein"], (n, share))
+            main = E.labelled(self.mats["stone"], sample, "main vein").reshape(shape)
             k = int(round(tile / step))
             rows, cols = shape[0] // k, shape[1] // k
-            tiles = (vein[:rows * k, :cols * k] > 0.5).reshape(rows, k, cols, k).any(axis=(1, 3))
-            cover = float((vein > 0.5).mean())
-            self.assertTrue(3e-4 < cover < 4e-3, (n, cover))            # area share of veins
-            self.assertTrue(0.05 < tiles.mean() < 0.5, (n, tiles.mean()))  # most 0.5 m tiles have none
-            self.assertLess(float((halo > 0.5).mean()), 0.06)
+            tiles = (main[:rows * k, :cols * k] > 0.3).reshape(rows, k, cols, k).any(axis=(1, 3))
+            self.assertTrue(0.05 < tiles.mean() < 0.6, (n, tiles.mean()))
 
     def test_concrete_pores_are_visible_and_fewer_on_floors(self):
         # Round 4 leaves out a hole smaller than about a pixel at 5 m for every camera,
@@ -535,6 +584,9 @@ class Patterns(unittest.TestCase):
                                     E.bsdf_values(self.mats["parquet"], E.Sample(P, (0, 0, 1)))["Base Color"]))
 
     def test_veneer_leaves_alternate_and_restart(self):
+        # Without the leaf frame (unit 05 today) the figure still restarts at every joint.
+        # Round 5: no random tone per leaf; a turned leaf shows its loose side, 1.5 % darker
+        # (round 4: 3.5 % plus a random +-2 % from 05_rand, and 0.04 rougher).
         zs = np.arange(0.6, 2.4, 0.004)
         joint, inside, tones = [], [], []
         for k in range(1, 7):
@@ -545,18 +597,20 @@ class Patterns(unittest.TestCase):
                           for q in pts]
                 target.append(1.0 - float(np.corrcoef(streak[0], streak[1])[0, 1]))
             P = np.stack([np.full_like(zs, xj - 0.3), np.full_like(zs, 5.6), zs], 1)
-            tones.append(float(E.labelled(self.mats["oak"], self.part_samples(P, (0, -1, 0), "wall"), "leaf tone")[0]))
+            tone = E.labelled(self.mats["oak"], self.part_samples(P, (0, -1, 0), "wall"), "loose side of a turned leaf")
+            self.assertEqual(float(np.ptp(tone)), 0.0)
+            tones.append(float(tone[0]))
         self.assertGreater(np.mean(joint), 0.7)
         self.assertLess(np.mean(inside), 0.4)
-        odd, even = tones[0::2], tones[1::2]          # panels 1, 3, 5 (mirrored) vs 2, 4, 6
-        self.assertGreater(np.mean(even) - np.mean(odd), 0.02, tones)
-        self.assertLess(max(abs(t - 1.0) for t in tones), 0.06, tones)
+        turned, face_up = tones[0::2], tones[1::2]   # panels 1, 3, 5 (odd ids) against 2, 4, 6
+        self.assertEqual(set(turned), {1.0 - LIB.VENEER["loose_side"]})
+        self.assertEqual(set(face_up), {1.0})
         P = np.stack([np.full_like(zs, 1.0), np.full_like(zs, 5.6), zs], 1)
-        self.assertTrue(np.all(E.labelled(self.mats["oak"], E.Sample(P, (0, -1, 0)), "leaf tone") == 1.0))
+        self.assertTrue(np.all(E.labelled(self.mats["oak"], E.Sample(P, (0, -1, 0)), "loose side of a turned leaf") == 1.0))
 
     def test_island_vein_runs_over_the_top_and_down_the_end_face(self):
-        # Round 2 crossed the top/front edge near the corner; round 3 asks for one vein
-        # traced over the top and the vertical end face, so the crossing moved.
+        # One calm vein crosses the top/end edge of the island (round 3-4 direction); round
+        # 5 draws it as a sheet of the same volume, so it also exists on the edge band.
         mat = self.mats["stone"]
         t = np.linspace(0.0, 1.0, 3001)
         top_end = np.stack([np.full_like(t, -0.9), 3.0 + 1.3 * t, np.full_like(t, 0.92)], 1)
@@ -575,14 +629,10 @@ class Patterns(unittest.TestCase):
         self.assertTrue(all(0.008 < w < 0.05 for w in widths), widths)
         wall, _ = self.grid((-6.0, 5.6, 0.0), (1, 0, 0), (0, 0, 1), (5.28, 2.8), 0.01, (0, -1, 0))
         self.assertEqual(float(E.labelled(mat, wall, "island vein").max()), 0.0)
-        self.assertNotIn("vein branch", {n.label for n in mat.node_tree.nodes})     # round 4: one vein
-        for lab in ("broad layer", "sharp vein"):
-            share = float((E.labelled(mat, wall, lab) > 0.5).mean())
-            self.assertTrue(0.0002 < share < (0.03 if lab == "broad layer" else 0.005), (lab, share))
 
     def test_one_calm_vein_on_the_island(self):
-        # Round 3 added thin branches beside the island vein; round 4 asks for one calm
-        # vein over the edge: no branches, and no other vein crosses the island near it.
+        # Exactly one vein crosses lines along the edge on the top and on the end face; the
+        # main family steps back around it (round 5: secondary veins and hairlines stay).
         mat = self.mats["stone"]
         ys = np.linspace(3.0, 4.3, 2601)
         for side, normal in (("top", (0, 0, 1)), ("end", (1, 0, 0))):
@@ -592,9 +642,9 @@ class Patterns(unittest.TestCase):
                 else:
                     P = np.stack([np.full_like(ys, -0.9), ys, np.full_like(ys, 0.92 - s_)], 1)
                 smp = E.Sample(P, normal)
-                veins = E.labelled(mat, smp, "veins")
-                self.assertEqual(int(np.sum(np.diff((veins > 0.5).astype(int)) == 1)), 1, (side, s_))
-                self.assertLess(float(E.labelled(mat, smp, "sharp vein").max()), 0.05, (side, s_))
+                isle = E.labelled(mat, smp, "island vein")
+                self.assertEqual(int(np.sum(np.diff((isle > 0.5).astype(int)) == 1)), 1, (side, s_))
+                self.assertLess(float(E.labelled(mat, smp, "main vein").max()), 0.05, (side, s_))
 
     def edge(self):
         sys.path.insert(0, str(HERE))
@@ -602,18 +652,21 @@ class Patterns(unittest.TestCase):
         return edge_motion
 
     # ----------------------------------------------------------- round 4
-    def test_island_vein_folds_over_the_edge(self):
+    def test_island_vein_meets_the_edge_from_one_volume(self):
+        # Round 4 folded the vein over the edge (mirror pairs exact by construction). Round 5:
+        # one volume, so the traces meet at the edge and keep the angle, but pairs at equal
+        # distance from the edge follow the volume's own meander.
         EM = self.edge()
         with redirect_stdout(io.StringIO()):
             fit = EM.edge_table(self.mats, "test")
         self.assertEqual(len(fit["rows"]), 5)
         for s_, top, end, d, w_top, w_end in fit["rows"]:     # pairs at 6..100 mm from the corner line
             self.assertIsNotNone(d, s_)
-            self.assertLess(abs(d), 0.5, s_)                  # mm; round 3: up to 9.5 mm
-            self.assertAlmostEqual(w_top, w_end, delta=0.0005)
+            self.assertLess(abs(d), 1.0 + 100.0 * s_, s_)     # mm: meet at the edge, part slowly (volume meander)
+            self.assertAlmostEqual(w_top, w_end, delta=0.003)
         self.assertLess(max(fit["arc"]) - min(fit["arc"]), 0.002)      # over unit 06's 4 mm round
-        self.assertLess(abs(fit["gap_mm"]), 0.5)
-        self.assertAlmostEqual(fit["angles"]["top"], fit["angles"]["end"], delta=1.0)
+        self.assertLess(abs(fit["gap_mm"]), 1.0)
+        self.assertAlmostEqual(fit["angles"]["top"], fit["angles"]["end"], delta=5.0)
         self.assertTrue(40.0 < fit["angles"]["top"] < 70.0, fit["angles"])
 
     def test_island_vein_changes_colour_more_than_gloss(self):
@@ -661,8 +714,10 @@ class Patterns(unittest.TestCase):
         for a, b in zip(dirs, dirs[1:]):
             self.assertLess(a * b, 0.0, dirs)                 # leaning the other way
             self.assertGreater(abs(a - b), 2.0, dirs)         # round 3: under 0.2 degrees
+        # Round 4 asked for a tone step over 0.8 % between leaves; round 5 asks for a moderate
+        # one without random colour per leaf: under 3 % (loose side 1.5 % plus the figure).
         tones = [r[2] for r in rows]
-        self.assertTrue(all(abs(a - b) > 0.008 for a, b in zip(tones, tones[1:])), tones)
+        self.assertTrue(all(abs(a - b) / a < 0.03 for a, b in zip(tones, tones[1:])), tones)
 
     def test_subpixel_relief_stays_out_of_the_normal(self):
         sys.path.insert(0, str(HERE))
@@ -777,6 +832,237 @@ class Patterns(unittest.TestCase):
         labels = {n.label for n in self.mats["textile"].node_tree.nodes}
         self.assertFalse(labels & {"weave 0..1", "heathered yarn", "slubs"}, labels)
         self.assertIn("nubby relief", labels)
+
+@unittest.skipIf(np is None, "numpy not installed: pattern statistics skipped")
+class Round5(unittest.TestCase):
+    """Round 5: dark stone cut from one block, book-matched veneer from one flitch."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.bpy, cls.mats = build()
+        sys.path.insert(0, str(HERE))
+        import round5
+        cls.R = round5
+
+    def quiet(self, fn, *args, **kwargs):
+        with redirect_stdout(io.StringIO()):
+            return fn(*args, **kwargs)
+
+    # -- the reproducible defect of round 4
+    def test_adjacent_leaves_do_not_read_as_two_tiles(self):
+        # Round 4 made every second unit-05 leaf 3.5 % darker (plus a random +-2 %) and 0.04
+        # rougher: four leaves under one light read as two repeated tiles (4.7 % tone rhythm,
+        # 3.9 % reflected-luminance rhythm, roughness step 0.040). Round 5 keeps the leaves'
+        # order and lets the light tell them apart.
+        plain = self.quiet(self.R.leaves_table, self.mats["oak"], "test")
+        self.assertLess(plain["rough_step"], 0.01, plain)
+        self.assertLess(plain["tone period 2"], 0.02, plain)
+        self.assertLess(plain["symmetric (from above, in front) period 2"], 0.02, plain)
+        framed = self.quiet(self.R.leaves_table, self.mats["oak"], "test", frame=True)
+        self.assertLess(framed["rough_step"], 0.002, framed)
+        # one flitch: only the loose side of a turned leaf is left, a moderate 1-2.5 % step
+        self.assertTrue(0.01 < framed["tone period 2"] < 0.025, framed)
+
+    def test_book_match_with_the_leaf_frame(self):
+        # With 07_leaf the figure of a turned leaf mirrors its neighbour about the joint
+        # (one slice deeper); without it each leaf keeps its own part of the flitch.
+        framed = self.R.veneer_panels(self.mats["oak"], frame=True)
+        for a, b in zip(framed, framed[1:]):
+            self.assertGreater(self.R._corr(a, b[:, ::-1]), 0.9)
+            self.assertLess(self.R._corr(a, b), self.R._corr(a, b[:, ::-1]))
+        plain = self.R.veneer_panels(self.mats["oak"])
+        for a, b in zip(plain, plain[1:]):
+            self.assertLess(abs(self.R._corr(a, b)), 0.4)
+            self.assertLess(abs(self.R._corr(a, b[:, ::-1])), 0.4)
+
+    def test_directional_roughness_across_the_fibres(self):
+        # The lobe is anisotropic with its tangent across the fibres: on a wall leaf it leans
+        # with the fibres and turns with every leaf; on flat faces it is +Y (fibres along X).
+        mat = self.mats["oak"]
+        bsdf = mat.node_tree.nodes["07_bsdf"]
+        self.assertEqual(bsdf.inputs["Anisotropic"].default_value, LIB.VENEER["anisotropic"])
+        self.assertTrue(bsdf.inputs["Tangent"].is_linked)
+        lean = math.tan(math.radians(LIB.VENEER["lean_deg"]))
+        signs = []
+        for left in self.R.VENEER_LEAVES:
+            P = np.array([[left + 0.28, 5.6, 1.0]])
+            smp = E.Sample(P, (0, -1, 0), attrs=self.R.leaf_attrs(P))
+            t = E.Evaluator(mat.node_tree, smp).inp(bsdf, "Tangent")[0]
+            self.assertAlmostEqual(abs(t[2] / t[0]), lean, places=6)
+            self.assertAlmostEqual(t[1], 0.0, places=9)
+            signs.append(math.copysign(1.0, t[2] * t[0]))
+        for a, b in zip(signs, signs[1:]):
+            self.assertEqual(a, -b)
+        flat = E.Sample(np.array([[0.9, 1.7, 0.4]]), (0, 0, 1))
+        t = E.Evaluator(mat.node_tree, flat).inp(bsdf, "Tangent")[0]
+        self.assertEqual(tuple(np.round(t / np.linalg.norm(t), 9)), (0.0, 1.0, 0.0))
+
+    # -- dark stone, one volume
+    def test_stone_is_dark_with_light_veins(self):
+        mat = self.mats["stone"]
+        smp, _ = E.plane((-5.0, 5.6, 0.3), (1, 0, 0), (0, 0, 1), (3.0, 2.4), (300, 240), (0, -1, 0))
+        lum = E.luminance(E.bsdf_values(mat, smp)["Base Color"])
+        body = float(np.median(lum))
+        self.assertTrue(0.05 < body < 0.11, body)                 # round 4: 0.41 (light honed stone)
+        vein = E.labelled(mat, smp, "main vein")
+        self.assertGreater(float(lum[vein > 0.6].mean()), 3.0 * body)
+        ys = np.linspace(3.0, 4.3, 2601)
+        P = np.stack([np.full_like(ys, -0.9), ys, np.full_like(ys, 0.6)], 1)
+        isle = E.labelled(mat, E.Sample(P, (1, 0, 0)), "island vein")
+        core = E.luminance(E.bsdf_values(mat, E.Sample(P[isle > 0.9], (1, 0, 0)))["Base Color"])
+        self.assertGreater(float(core.mean()), 3.0 * body)
+
+    def test_stone_is_one_volume_for_every_object_and_face(self):
+        # Island top and waterfall end as two objects with their own origins, one of them
+        # also turned and with an unapplied scale: the same world point gives the same
+        # value. Read in object space the same points would restart.
+        out = self.quiet(self.R.seams_table, self.mats, "test")
+        for name, (lum, rough, height, objspace) in ((k, v) for k, v in out.items()
+                                                      if k not in ("joint", "round", "within")):
+            self.assertLess(lum, 1e-12, name)
+            self.assertLess(rough, 1e-12, name)
+            self.assertLess(height, 1e-12, name)
+            if name != "top slab, origin at its bottom centre":
+                self.assertGreater(objspace, 0.01, name)
+        self.assertLess(out["round"], 0.7)                        # smooth over the round: no restart
+        self.assertLess(out["joint"][1], 1.5 * out["within"] + 0.005)   # across the joint as inside a face
+        planes = self.quiet(self.R.planes_table, self.mats, "test", step=0.01, size=0.6)
+        for edge, diff in planes["edges"].items():
+            self.assertLess(diff, 1e-12, edge)
+
+    def test_cut_frame_moves_and_turns_the_whole_block(self):
+        # STONE_CUT is the one place that places the block: shifting its origin shifts every
+        # stone value by the same vector, turning its strike turns them about the origin
+        # (far from the island, whose vein stays anchored to the island in world space).
+        smp, _ = E.plane((-5.6, 5.6, 0.4), (1, 0, 0), (0, 0, 1), (1.2, 1.2), (120, 120), (0, -1, 0))
+        base = E.bsdf_values(self.mats["stone"], smp)
+        saved = dict(LIB.STONE_CUT)
+        try:
+            LIB.STONE_CUT["origin"] = (0.31, -0.17, 0.23)
+            _, moved = build()
+            shifted = E.Sample(smp.P + np.array(LIB.STONE_CUT["origin"]), (0, -1, 0))
+            vals = E.bsdf_values(moved["stone"], shifted)
+            for key in ("Base Color", "Roughness"):
+                self.assertLess(float(np.abs(vals[key] - base[key]).max()), 1e-9, key)
+            LIB.STONE_CUT["origin"] = (0.0, 0.0, 0.0)
+            LIB.STONE_CUT["strike_deg"] = saved["strike_deg"] + 30.0
+            _, turned = build()
+            c, s_ = math.cos(math.radians(30.0)), math.sin(math.radians(30.0))
+            rot = smp.P @ np.array([[c, s_, 0.0], [-s_, c, 0.0], [0.0, 0.0, 1.0]])
+            vals = E.bsdf_values(turned["stone"], E.Sample(rot, (0, -1, 0)))
+            self.assertLess(float(np.abs(vals["Base Color"] - base["Base Color"]).max()), 1e-9)
+        finally:
+            LIB.STONE_CUT.clear()
+            LIB.STONE_CUT.update(saved)
+
+    def thickness(self, label, filt=0.0001):
+        """Widths (m) of the veins of one family across lines on a wall, with a filter far
+        below their thickness so the drawn line is the vein itself."""
+        mat = self.mats["stone"]
+        old = self.R.set_filter(mat, filt)
+        try:
+            widths = []
+            xs = np.arange(-6.0, -0.72, 0.00005)
+            for z in np.linspace(0.2, 2.9, 10):
+                P = np.stack([xs, np.full_like(xs, 5.6), np.full_like(xs, z)], 1)
+                v = E.labelled(mat, E.Sample(P, (0, -1, 0)), label)
+                on = v > 0.5 * max(float(v.max()), 1e-9)
+                edges = np.flatnonzero(np.diff(on.astype(int)))
+                for a, b in zip(edges[0::2], edges[1::2]):
+                    if v[a + 1:b + 1].max() > 0.4:
+                        widths.append((b - a) * 0.00005)
+            return np.array(widths)
+        finally:
+            self.R.set_filter(mat, old)
+
+    def test_vein_families_have_their_own_metric_thickness(self):
+        # Seen without the band limit, each family keeps its own thickness in metres: the
+        # line width across a vein (taper and crossing angle included) sits in its range.
+        medians = {}
+        for label, _n, _s, (t_min, t_max), *_ in LIB.VEIN_FAMILIES:
+            w = self.thickness(label)
+            self.assertGreater(len(w), 4, label)
+            medians[label] = float(np.median(w))
+            self.assertTrue(0.2 * t_min < medians[label] < 2.5 * t_max, (label, medians[label]))
+        self.assertGreater(medians["main vein"], 1.6 * medians["secondary vein"], medians)
+        self.assertGreater(medians["secondary vein"], 1.6 * medians["hairline"], medians)
+
+    def test_break_up_mask_thins_veins_before_they_end(self):
+        # Along the main veins the break-up mask leaves part of each sheet and thins the vein
+        # where it closes: the drawn half width varies along a vein, and stretches are gone.
+        mat = self.mats["stone"]
+        smp, shape = E.plane((-6.0, 5.6, 0.0), (1, 0, 0), (0, 0, 1), (5.28, 3.0), (880, 500), (0, -1, 0))
+        ev = E.Evaluator(mat.node_tree, smp)
+        mask = ev.out(E.find_node(mat.node_tree, "main vein break-up").outputs[0])
+        present = ev.out(E.find_node(mat.node_tree, "main vein present").outputs[0])
+        dist = ev.out(E.find_node(mat.node_tree, "main vein distance, m").outputs[0])
+        half = ev.out(E.find_node(mat.node_tree, "main vein half width, m").outputs[0])
+        on_sheet = (present > 0.5) & (dist < 0.004)
+        kept = float((mask[on_sheet] > 0.5).mean())
+        self.assertTrue(0.4 < kept < 0.95, kept)
+        thick = ev.out(E.find_node(mat.node_tree, "main vein thickness, m").outputs[0])
+        ratio = half[on_sheet] / thick[on_sheet]
+        self.assertLess(float(ratio.min()), 0.2)                  # thinned where the mask closes
+        self.assertGreater(float(ratio.max()), 0.45)              # full width where it is open
+
+    def test_stone_panels_do_not_repeat_and_continue_over_joints(self):
+        panels = self.R.stone_panels(self.mats["stone"], step=0.02)
+        for a, b in zip(panels, panels[1:]):                     # a repeat or a book match correlates
+            self.assertLess(self.R._corr(a, b), 0.3)
+            self.assertLess(self.R._corr(a, b[:, ::-1]), 0.3)
+        for ratio in self.R.joint_flow(self.mats["stone"], step=0.004):
+            self.assertLess(ratio, 1.6)                           # one volume: no restart at the 6 mm joints
+
+    # -- band limit: one value, no temporal noise, no dither
+    def test_band_limit_follows_the_one_filter_value(self):
+        mat = self.mats["stone"]
+        smp, _ = E.plane((-3.0, 5.6, 1.2), (1, 0, 0), (0, 0, 1), (0.3, 0.3), (600, 600), (0, -1, 0))
+        film = E.labelled(mat, smp, "crystals, kept")
+        self.assertLess(float(np.ptp(film)), 1e-9)                 # below the filter: only the mean
+        self.assertAlmostEqual(float(film[0]), LIB.CRYSTAL_MEAN, places=9)
+        raw = E.labelled(mat, smp, "crystals")
+        self.assertAlmostEqual(float(raw.mean()), LIB.CRYSTAL_MEAN, delta=0.004)   # the mean is the mask's mean
+        hair_film = float(E.labelled(mat, smp, "hairline").mean())
+        old = self.R.set_filter(mat, 0.0002)
+        try:
+            near = E.labelled(mat, smp, "crystals, kept")
+            self.assertGreater(float(near.max()), 0.9)               # a close shot sees the crystals
+            hair_near = float(E.labelled(mat, smp, "hairline").mean())
+        finally:
+            self.R.set_filter(mat, old)
+        self.assertAlmostEqual(hair_film, hair_near, delta=0.35 * hair_near)   # area kept when widened
+        oak = self.mats["oak"]
+        detail = lambda: E.Evaluator(oak.node_tree, E.Sample(np.zeros((1, 3)), (0, -1, 0))).inp(
+            E.find_node(oak.node_tree, "figure bands"), "Detail")[0]
+        far = detail()
+        old = self.R.set_filter(oak, 0.5 * old if old else 0.004)
+        try:
+            self.assertGreater(detail(), far)                       # a 1920 px master keeps an octave more
+        finally:
+            self.R.set_filter(oak, old)
+
+    def test_far_frames_hold_still_without_noise_or_dither(self):
+        for key in ("stone", "oak"):
+            kinds = {n.bl_idname for n in self.mats[key].node_tree.nodes}
+            self.assertFalse(kinds & {"ShaderNodeLightPath", "ShaderNodeCameraData", "ShaderNodeBsdfTransparent",
+                                      "ShaderNodeMixShader"}, key)
+            self.assertFalse(self.mats[key].node_tree.nodes["07_bsdf"].inputs["Alpha"].is_linked)
+        views = self.quiet(self.R.views_table, self.mats, "test")
+        for (frame, name), (cos, fx, fy, mean, blocks, ripple, spread) in views.items():
+            self.assertLess(ripple, 0.05 if "grazing" in name else 0.03, (frame, name))
+        motion = self.quiet(self.R.motion_table, self.mats, "test")
+        for name, (ratio, backward, repeat, flicker) in motion.items():
+            self.assertEqual(backward, 0.0, name)
+            self.assertEqual(repeat, 0.0, name)
+            self.assertLess(ratio, 0.06, name)                    # round 4: 0.4 / 2.2 / 3.9 %
+            self.assertLess(flicker, 0.0012, name)                # round 4 island top: 0.0013
+
+    def test_peak_luminance_stays_bounded_under_three_lights(self):
+        peaks = self.quiet(self.R.peaks_table, self.mats, "test", size=24)
+        for (name, deg), (mean, p999, glint) in peaks.items():
+            self.assertLess(p999, 3.0, (name, deg))                 # no bright pixels far above the patch
+            self.assertLess(glint, 1.6, (name, deg))                # no sub-pixel glint above the brightest pixels
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
