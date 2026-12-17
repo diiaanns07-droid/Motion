@@ -525,9 +525,13 @@ class Round3(unittest.TestCase):
         count = len({i for f in comps[0] for i in f})
         rows = (count - 2) // ring
         spreads = []
+        # Round 4 lays one edge wave over the front band (THROW_WAVE["reach"] of the width) that
+        # still fades through the bend; the taut-break check now covers the rest of the cloth.
+        band = U.THROW_WAVE["reach"] if U.THROW_WAVE else 0.0
+        first = max(2, int(math.ceil(band * (cols - 1))) + 1)
         for height in (0.44, 0.46, 0.48):
             across = []
-            for j in range(2, cols - 2):
+            for j in range(first, cols - 2):
                 col = [throw["verts"][count + i * ring + j] for i in range(rows)]
                 for a, b in zip(col, col[1:]):
                     if a[0] > 2.385 and b[0] > 2.385 and (a[2] - height) * (b[2] - height) <= 0 and a[2] != b[2]:
@@ -589,6 +593,122 @@ class Round3(unittest.TestCase):
     def test_round3_triangle_budget(self):
         self.assertLess(tris(HOME), 200000)
         self.assertLess(tris(FINISH), 3000)
+
+
+def round3_home():
+    """The same module with the round 4 switches off reproduces commit 0dcf162 exactly."""
+    wave, face = U.THROW_WAVE, U.PILLOW_FACE
+    U.THROW_WAVE, U.PILLOW_FACE = None, U.PILLOW_FACE_R3
+    try:
+        return {p["name"]: p for p in U.plan("home")}
+    finally:
+        U.THROW_WAVE, U.PILLOW_FACE = wave, face
+
+
+OLD = round3_home()
+VIEW4 = (250, 279, 288, 320)
+
+
+class Round4(unittest.TestCase):
+    """Round 4: heavy contact fold on the light pillow, one edge wave on the throw."""
+
+    def test_choice_of_pillow_and_edge_by_projection(self):
+        for f in VIEW4:
+            dist = {}
+            for n in ("06_pillow_A", "06_pillow_B"):
+                v = BY_NAME[n]["verts"]
+                c = [sum(p[k] for p in v) / len(v) for k in range(3)]
+                u, w, _, _ = M.view(f, c)
+                dist[n] = math.hypot(u - 0.5, w - 0.5)
+            self.assertLess(dist["06_pillow_B"], dist["06_pillow_A"], f)  # B is the light one
+        lum = lambda c: 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+        self.assertGreater(lum(BY_NAME["06_pillow_B"]["color"]), 3 * lum(BY_NAME["06_pillow_A"]["color"]))
+
+    def test_pillow_heavy_fold_asymmetric_top_pressed_back(self):
+        half, thick = 0.20, 0.13
+        warp = U.pillow_shape(half, thick, U._rng(7, "x"), "stuffed", chop=0.12, face=U.PILLOW_FACE)
+        plain = U.pillow_shape(half, thick, U._rng(7, "x"), "stuffed", chop=0.12, face=U.PILLOW_FACE_R3)
+        front = lambda f, u, w: f((u * half, w * half, 1e-3))[2]
+        at = U.PILLOW_FACE["fold"]["at"]
+        # A valley low on the front panel, deepest on the contact side (+x)...
+        dip_contact = front(plain, 0.6, at) - front(warp, 0.6, at)
+        dip_far = front(plain, -0.6, at) - front(warp, -0.6, at)
+        self.assertGreater(dip_contact, 0.005)
+        self.assertGreater(dip_contact, 2.0 * dip_far)
+        # ...with the fill sagging out below it and the lower edge hanging lower.
+        self.assertGreater(front(warp, 0.6, at - 0.22), front(plain, 0.6, at - 0.22) + 0.003)
+        self.assertLess(warp((0.6 * half, -half, 0.0))[1], plain((0.6 * half, -half, 0.0))[1] - 0.004)
+        # Asymmetric top: the chop sits left of centre and the two top tips differ by >= 15 mm.
+        tops = [(u, warp((u * half, half, 0.0))[1]) for u in [i / 20 - 1 for i in range(41)]]
+        low = min(tops[5:-5], key=lambda t: t[1])
+        self.assertLess(low[0], -0.1)
+        self.assertGreater(abs(warp((half, half, 0.0))[1] - warp((-half, half, 0.0))[1]), 0.015)
+        # Back panel pressed flatter where it leans on the back cushion.
+        # (u = 0.5 stays clear of both the old central chop and the new left one.)
+        back = lambda f, w: -f((0.5 * half, w * half, -1e-3))[2]
+        self.assertLess(back(warp, 0.6) / back(plain, 0.6), 0.85)
+        self.assertAlmostEqual(back(warp, -0.6), back(plain, -0.6), delta=0.002)
+
+    def test_seams_stay_on_the_fabric(self):
+        for n in ("pillow_A", "pillow_B"):
+            sunk, total = M.seam_inside(BY_NAME["06_" + n], BY_NAME["06_%s_welt" % n])
+            self.assertEqual(sunk, 0, n)
+            self.assertGreater(total, 50)
+
+    def test_throw_one_edge_wave_over_the_seat_edge(self):
+        new, old = BY_NAME["06_throw"], OLD["06_throw"]
+        self.assertEqual(len(new["verts"]), len(old["verts"]))
+        crest = new["wave"]["crest"]
+        cols, ring = 33, 72
+        rows = (len({i for f in components(new["faces"])[0] for i in f}) - 2) // ring
+        # Lower layer, front column (j = 0): offset from round 3 along the cloth.
+        lift = [math.dist(new["verts"][i * ring], old["verts"][i * ring]) for i in range(rows)]
+        s = [old["uv"][i * ring][1] if old.get("uv") else new["uv"][i * ring][1] for i in range(rows)]
+        peak = max(range(rows), key=lambda i: lift[i])
+        self.assertGreater(lift[peak], 0.030)
+        self.assertLess(abs(s[peak] - crest), 0.10)
+        maxima = [i for i in range(1, rows - 1) if lift[i] > lift[i - 1] and lift[i] >= lift[i + 1]
+                  and lift[i] > 0.3 * lift[peak]]
+        self.assertEqual(len(maxima), 1)  # one large wave, no grid noise
+        self.assertLess(max(lift[-5:]), 0.15 * lift[peak])  # dies out down the hanging part
+        # Back half of the width untouched, both layers moved together (thickness kept).
+        for i in range(0, rows, 7):
+            self.assertLess(math.dist(new["verts"][i * ring + cols - 1], old["verts"][i * ring + cols - 1]), 5e-4)
+        # Layer thickness at the front edge: top face point j=0 against its bottom twin.
+        twin = 2 * cols + 4 - 2
+        for i in range(0, rows, 5):
+            a = math.dist(new["verts"][i * ring], new["verts"][i * ring + twin])
+            b = math.dist(old["verts"][i * ring], old["verts"][i * ring + twin])
+            self.assertAlmostEqual(a, b, delta=2e-4)
+        # Fibre direction: the same UVs with or without the wave, v grows along the cloth.
+        self.assertEqual(new["uv"], old["uv"] if old.get("uv") else new["uv"])
+        column = [new["uv"][i * ring][1] for i in range(rows)]
+        self.assertTrue(all(b > a for a, b in zip(column, column[1:])))
+
+    def test_support_contact_kept(self):
+        gaps = M.throw_gaps(U, BY_NAME["06_throw"], BY_NAME)
+        for zone, g in gaps.items():
+            self.assertGreaterEqual(g["min_mm"], 1.0, zone)
+            self.assertLessEqual(g["min_mm"], 3.0, zone)
+        p = BY_NAME["06_pillow_B"]
+        depths = [max(U.inside(BY_NAME[t]["solid"], v) for v in p["verts"][::2]) for t in p["leans"]]
+        self.assertTrue(all(0.0 < d < 0.010 for d in depths), depths)
+
+    def test_contour_change_in_px_at_279_and_320(self):
+        for keys in (("06_pillow_B", "06_pillow_B_welt"), ("06_throw",)):
+            for f in (279, 320):
+                c = M.contour_change([OLD[k] for k in keys], [BY_NAME[k] for k in keys], f)
+                self.assertGreaterEqual(c["max_px"], 2.5, (keys, f, c))
+                self.assertLess(c["max_px"], 12.0, (keys, f, c))
+        self.assertEqual(tris(HOME), tris(OLD.values()))  # displacement only, no new triangles
+
+    def test_ornament_not_covered_and_static_reversible(self):
+        self.assertEqual(M.ornament_cover(HOME, frames=range(250, 433, 9)), 0)
+        self.assertEqual(digest(U.plan("home")), digest(HOME))
+        forward = [M.view(f, M.HERO) for f in range(289, 433, 11)]
+        backward = [M.view(f, M.HERO) for f in range(432, 288, -11)][::-1]
+        self.assertEqual([M.view(f, M.HERO) for f in range(289, 433, 11)], forward)
+        self.assertTrue(backward)
 
 
 # ---------------------------------------------------------------- fake bpy for build(ctx)

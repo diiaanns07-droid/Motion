@@ -403,6 +403,115 @@ def compare(old_path, new_path=None, names=None):
     return out
 
 
+def mask(parts, frame, width=960, height=540):
+    """Projected coverage of the parts (geometry only: no shading, no other objects)."""
+    cover = set()
+    for p in parts:
+        uv = []
+        for q in p["verts"]:
+            u, w, d, _ = view(frame, q, width)
+            uv.append((u * width, w * height, d))
+        for f in p["faces"]:
+            for i in range(1, len(f) - 1):
+                (ax, ay, ad), (bx, by, bd), (cx, cy, cd) = uv[f[0]], uv[f[i]], uv[f[i + 1]]
+                if min(ad, bd, cd) <= 0.05:
+                    continue
+                den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+                if abs(den) < 1e-12:
+                    continue
+                for y in range(max(0, int(min(ay, by, cy))), min(height, int(max(ay, by, cy)) + 1)):
+                    for x in range(max(0, int(min(ax, bx, cx))), min(width, int(max(ax, bx, cx)) + 1)):
+                        px, py = x + 0.5, y + 0.5
+                        w0 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / den
+                        w1 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / den
+                        if w0 >= 0 and w1 >= 0 and w0 + w1 <= 1:
+                            cover.add((x, y))
+    return cover
+
+
+def _boundary(m):
+    return [p for p in m if any((p[0] + dx, p[1] + dy) not in m for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)))]
+
+
+def contour_change(old_parts, new_parts, frame):
+    """Silhouette change in px at 960x540: area of each mask, the largest and the mean
+    distance from the new outline to the old one (computed, not a rendered image)."""
+    a, b = mask(old_parts, frame), mask(new_parts, frame)
+    ea, eb = _boundary(a), _boundary(b)
+    grid = {}
+    for p in ea:
+        grid.setdefault((p[0] // 8, p[1] // 8), []).append(p)
+
+    def near(q):
+        best, r = float("inf"), 0
+        while best == float("inf") or r <= best / 8 + 1:
+            for cx in range(q[0] // 8 - r, q[0] // 8 + r + 1):
+                for cy in range(q[1] // 8 - r, q[1] // 8 + r + 1):
+                    if max(abs(cx - q[0] // 8), abs(cy - q[1] // 8)) != r:
+                        continue
+                    for p in grid.get((cx, cy), ()):
+                        best = min(best, math.hypot(p[0] - q[0], p[1] - q[1]))
+            r += 1
+            if r > 80:
+                break
+        return best
+
+    shifts = [near(q) for q in eb] if ea and eb else [0.0]
+    return dict(area_before=len(a), area_after=len(b), changed=len(a ^ b),
+                max_px=round(max(shifts), 1), mean_px=round(sum(shifts) / len(shifts), 2))
+
+
+def ray_inside(verts, faces, p):
+    """Point-in-closed-mesh by ray parity along +x (Moller-Trumbore on the triangle fan)."""
+    hits = 0
+    d = (1.0, 0.0, 0.0)
+    for f in faces:
+        a = verts[f[0]]
+        for i in range(1, len(f) - 1):
+            b, c = verts[f[i]], verts[f[i + 1]]
+            e1 = [b[k] - a[k] for k in range(3)]
+            e2 = [c[k] - a[k] for k in range(3)]
+            h = (d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0])
+            det = sum(e1[k] * h[k] for k in range(3))
+            if abs(det) < 1e-14:
+                continue
+            s = [p[k] - a[k] for k in range(3)]
+            u = sum(s[k] * h[k] for k in range(3)) / det
+            if u < 0 or u > 1:
+                continue
+            q = (s[1] * e1[2] - s[2] * e1[1], s[2] * e1[0] - s[0] * e1[2], s[0] * e1[1] - s[1] * e1[0])
+            v = sum(d[k] * q[k] for k in range(3)) / det
+            if v < 0 or u + v > 1:
+                continue
+            if sum(e2[k] * q[k] for k in range(3)) / det > 1e-9:
+                hits += 1
+    return hits % 2 == 1
+
+
+def seam_inside(body, welt, ring=10):
+    """Share of welt cord centres that ended up inside the cushion body (seam sunk in)."""
+    v = welt["verts"]
+    centres = [[sum(v[i + j][k] for j in range(ring)) / ring for k in range(3)] for i in range(0, len(v), ring)]
+    sunk = sum(ray_inside(body["verts"], body["faces"], c) for c in centres)
+    return sunk, len(centres)
+
+
+def ornament_cover(home, frames=range(1, 433, 7)):
+    """Vertices of unit 06 that fall on the ornament disc and lie in front of it."""
+    worst = 0
+    for f in frames:
+        if f <= 288 and "home" not in spans(f):
+            continue
+        u0, w0, d0, ppm = view(f, HERO, 960)
+        r = HERO_R * ppm
+        for p in home:
+            for q in p["verts"][::4]:
+                u, w, d, _ = view(f, q, 960)
+                if d > 0.05 and d < d0 - HERO_R and math.hypot((u - u0) * 960, (w - w0) * 540) < r:
+                    worst += 1
+    return worst
+
+
 def report(path=None, overrides=()):
     U = load(path or HERE / "build.py")
     for key, value in overrides:

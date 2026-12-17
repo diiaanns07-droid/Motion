@@ -419,7 +419,12 @@ def pillow_shape(half, thickness, rng, style="stuffed", chop=0.0, face=None):
 
     face (round 3) = dict(bulge, back, creases, heights): the wide front panel (+z) bulges
     out while the back pressed on the cushion flattens; shallow creases run from one
-    corner; corner tips sit at slightly different heights. The seam follows all of it."""
+    corner; corner tips sit at slightly different heights. The seam follows all of it.
+
+    Round 4 keys, all optional: fold = one heavy fold low on the front panel where the
+    cushion sits on the seat (valley, the fill bulging below it and the bottom edge
+    sagging, strongest on the contact side); chop_at moves the chop off centre for an
+    asymmetric top; press flattens the back panel where it leans on the back cushion."""
     corners = [(rng.uniform(-0.012, 0.016), rng.uniform(-0.018, 0.018)) for _ in range(4)]
     pull = 0.075 if style == "stuffed" else 0.0
 
@@ -444,7 +449,19 @@ def pillow_shape(half, thickness, rng, style="stuffed", chop=0.0, face=None):
             g = face["bulge"] * ((1.0 - au ** 2.0) * (1.0 - aw ** 2.0)) ** 0.5
         elif face and z < -1e-12:
             g = face["back"] * ((1.0 - au ** 2.4) * (1.0 - aw ** 2.4)) ** 0.75
+            if face.get("press"):
+                t = min(1.0, max(0.0, (w + 0.1) / 0.8))
+                g *= 1.0 - face["press"] * t * t * (3.0 - 2.0 * t)
         nz = 0.0 if abs(z) < 1e-12 else math.copysign(0.5 * thickness * g, z)
+        fold = face.get("fold") if face else None
+        if fold:
+            # Weight toward the contact side of the lower edge (tanh: smooth, never zero).
+            side = 0.5 + 0.5 * math.tanh(1.5 * u * fold["side"])
+            if z > 1e-12:
+                valley = math.exp(-0.5 * ((w - fold["at"]) / fold["width"]) ** 2)
+                belly = math.exp(-0.5 * ((w - fold["at"] + 0.22) / 0.10) ** 2) * (1.0 - aw ** 6)
+                nz += side * (fold["belly"] * belly - fold["depth"] * valley)
+            y -= fold["droop"] * side * max(0.0, -w) ** 2 * half / 0.2
         if face:
             if z > 1e-12:
                 nz -= creases(x, y)
@@ -465,7 +482,8 @@ def pillow_shape(half, thickness, rng, style="stuffed", chop=0.0, face=None):
             if face:
                 y += face["heights"][quadrant] * c
             if chop:
-                k = math.exp(-(u / 0.2) ** 2) * min(1.0, max(0.0, (w - 0.25) / 0.75)) ** 2
+                at = face.get("chop_at", 0.0) if face else 0.0
+                k = math.exp(-((u - at) / 0.2) ** 2) * min(1.0, max(0.0, (w - 0.25) / 0.75)) ** 2
                 y -= chop * half * k
                 nz *= 1.0 - 0.45 * k
         return (x, y, nz)
@@ -668,12 +686,18 @@ def drape(silhouette, radii, offset, y_range, thickness, folds, step=0.012, colu
     return verts, faces, None
 
 
-def _stadium_sheet(mid, normal, across, thick, rows, cols, ends=4):
+def _stadium_sheet(mid, normal, across, thick, rows, cols, ends=4, uv=None):
     """Closed soft sheet: a stadium section (two faces and two half-round edges) swept over a
-    rows x cols grid of mid points, closed at both ends by fans. thick(i) may taper."""
-    verts = []
+    rows x cols grid of mid points, closed at both ends by fans. thick(i) may taper.
+    uv(i, j) gives fibre coordinates; edges take their column's value, caps the mean."""
+    verts, uvs = [], []
     ring = None
     for i in range(rows):
+        if uv:
+            uvs.extend(uv(i, j) for j in range(cols))
+            uvs.extend(uv(i, cols - 1) for _ in range(1, ends))
+            uvs.extend(uv(i, j) for j in range(cols - 1, -1, -1))
+            uvs.extend(uv(i, 0) for _ in range(1, ends))
         t = 0.5 * thick(i)
         pts = []
         for j in range(cols):
@@ -702,10 +726,14 @@ def _stadium_sheet(mid, normal, across, thick, rows, cols, ends=4):
         base = i * ring
         centre = [sum(verts[base + j][k] for j in range(ring)) / ring for k in range(3)]
         verts.append(tuple(centre))
+        if uv:
+            uvs.append(tuple(sum(t[k] for t in uvs[base:base + ring]) / ring for k in range(2)))
         c = len(verts) - 1
         for j in range(ring):
             jn = (j + 1) % ring
             faces.append((c, base + j, base + jn) if first else (c, base + jn, base + j))
+    if uv:
+        return (verts, faces, None), uvs
     return verts, faces, None
 
 
@@ -735,7 +763,9 @@ def throw_layers(silhouette, radii, clear, y_range, layer, gap, folds, stagger=0
         s0, s1 = folds.ends(share, total)
         s = s0 + (s1 - s0) * i / (rows - 1)
         x, z, nx, nz = at(s)
-        return x, y, z, nx, nz, folds(s, y, share, x, z, nz)
+        lift, dy = folds.edge_wave(s, share)
+        # (point, normal, outward offset, fibre coordinates across and along the cloth)
+        return x, y + dy, z, nx, nz, folds(s, y, share, x, z, nz) + lift, y - y0, s
 
     grid = {}
     for name, offset, front in (("under", clear + 0.5 * layer, y0),
@@ -747,44 +777,50 @@ def throw_layers(silhouette, radii, clear, y_range, layer, gap, folds, stagger=0
         e = min(i, rows - 1 - i) / 3.0
         return layer * (0.45 + 0.55 * min(1.0, e) ** 0.5)
 
-    meshes = []
+    meshes, uvs = [], []
     for name in ("under", "over"):
         cells, offset = grid[name]
 
         def mid(i, j, cells=cells, offset=offset):
-            x, y, z, nx, nz, w = cells[i][j]
+            x, y, z, nx, nz, w = cells[i][j][:6]
             return (x + nx * (offset + w), y, z + nz * (offset + w))
 
         def normal(i, j, cells=cells):
-            x, y, z, nx, nz, w = cells[i][j]
-            return (nx, 0.0, nz)
+            return (cells[i][j][3], 0.0, cells[i][j][4])
 
-        meshes.append(_stadium_sheet(mid, normal, (0.0, 1.0, 0.0), taper, rows, cols))
+        def fibre(i, j, cells=cells):
+            return (cells[i][j][6], cells[i][j][7])
+
+        mesh, uv = _stadium_sheet(mid, normal, (0.0, 1.0, 0.0), taper, rows, cols, uv=fibre)
+        meshes.append(mesh)
+        uvs.extend(uv)
     # Rounded fold along the back edge covering both layers.
     cells, _ = grid["under"]
     radius = layer + 0.5 * gap
     fold_path, hints = [], []
     for i in range(rows):
-        x, y, z, nx, nz, w = cells[i][cols - 1]
+        x, y, z, nx, nz, w = cells[i][cols - 1][:6]
         o = clear + layer + 0.5 * gap + w
         fold_path.append((x + nx * o, y1 - 0.35 * radius, z + nz * o))
         hints.append((nx, 0.0, nz))
     fold = tube(fold_path, hints, lambda i: max(0.45, min(1.0, min(i, rows - 1 - i) / 3.0)) ** 0.5 * radius,
                 10, closed=False)
     meshes.append((fold[0], fold[1], None))
+    for i in range(rows):
+        uvs.extend([(y1 - y0, cells[i][cols - 1][7])] * 10)
     hem = []
     cells, offset = grid["over"]
     for j in range(cols):
-        x, y, z, nx, nz, w = cells[rows - 1][j]
+        x, y, z, nx, nz, w = cells[rows - 1][j][:6]
         hem.append((x + nx * (offset + w + 0.5 * layer), y, z + nz * (offset + w + 0.5 * layer)))
     probe = []
     cells, offset = grid["under"]
     for i in range(rows):
         for j in range(0, cols, 2):
-            x, y, z, nx, nz, w = cells[i][j]
+            x, y, z, nx, nz, w = cells[i][j][:6]
             o = offset + w - 0.5 * taper(i)
             probe.append(((x + nx * o, y, z + nz * o), (nx, 0.0, nz)))
-    return merge(meshes), hem, probe
+    return merge(meshes), hem, probe, uvs
 
 
 # ---------------------------------------------------------------- control dimensions
@@ -1124,8 +1160,8 @@ class Folds:
     over the welt taut and lets only two short folds of different width form near the hem.
     A fold takes up cloth, so the hem rises above it."""
 
-    def __init__(self, rng, seat, seat_z, s_corner, hem, start_slant, width, style="gravity"):
-        self.seat, self.seat_z, self.style, self.width = seat, seat_z, style, width
+    def __init__(self, rng, seat, seat_z, s_corner, hem, start_slant, width, style="gravity", edge=None):
+        self.seat, self.seat_z, self.style, self.width, self.edge = seat, seat_z, style, width, edge
         self.s_corner, self.hem, self.start_slant = s_corner, hem, start_slant
         self.phase = rng.uniform(0.0, 2.0 * math.pi)
         self.phase2 = rng.uniform(0.0, 2.0 * math.pi)
@@ -1137,6 +1173,23 @@ class Folds:
         if style == "short":
             self.folds = [(0.30 + rng.uniform(-0.02, 0.02), 0.042, 0.016),
                           (0.68 + rng.uniform(-0.02, 0.02), 0.095, 0.024)]
+
+    def edge_wave(self, s, share):
+        """Round 4: one large wave of the visible front edge. It crests where the cloth
+        leaves the seat for the arm, carries over the arm and dies out down the hanging
+        part; it lifts the edge band off the support and swings it slightly forward. Both
+        layers take the same offset, so thickness and fibre direction stay as they were."""
+        e = self.edge
+        if not e:
+            return 0.0, 0.0
+        if s <= e["crest"]:
+            env = math.exp(-0.5 * ((s - e["crest"]) / e["rise"]) ** 2)
+        else:
+            env = math.exp(-(s - e["crest"]) / e["fall"])
+        if s > self.s_corner:
+            env *= math.exp(-(s - self.s_corner) / e["hang"])
+        band = max(0.0, 1.0 - share / e["reach"]) ** 2
+        return e["lift"] * env * band, -e["shift"] * env * band
 
     def gathered(self, y, hang):
         if self.style == "short":
@@ -1205,6 +1258,8 @@ def _welt_centre(parts, name, side, y_range):
 
 
 THROW_STYLE = "short"  # "gravity" is round 2, "waves" round 1 (comparisons in NOTES)
+# Round 4: one large wave of the front edge band (front 36 % of the width); None = round 3.
+THROW_WAVE = dict(lift=0.028, shift=0.030, reach=0.36, rise=0.13, fall=0.40, hang=0.12)
 THROW_LAYERS = True    # False rebuilds the round 2 single slab for the before/after check
 
 
@@ -1256,8 +1311,16 @@ def throw_parts(parts, seed, sofa):
         if b[0] > arm["loc"][0] and b[1] <= welt_out[1] + 0.002 and s_corner == 0.0:
             s_corner = acc
     width = y_range[1] - y_range[0]
+    # Arc length where the cloth leaves the seat for the arm: crest of the edge wave.
+    acc, crest = 0.0, 0.0
+    for a, b in zip(base, base[1:]):
+        if b[1] > seat_z + 0.005:
+            break
+        acc += math.hypot(b[0] - a[0], b[1] - a[1])
+        crest = acc
+    edge = dict(THROW_WAVE, crest=crest) if THROW_WAVE and THROW_LAYERS else None
     folds = Folds(rng, seat, seat_z, s_corner, lambda f: 0.20 + 0.07 * f - 0.06, 0.06, width,
-                  THROW_STYLE)
+                  THROW_STYLE, edge)
     colour = (0.20, 0.068, 0.036, 1.0)
     drapes = [sofa["seats"]["R"]["name"], PREFIX + "sofa_arm_R"]
     if not THROW_LAYERS:
@@ -1267,9 +1330,9 @@ def throw_parts(parts, seed, sofa):
               drapes=drapes, grid=(rows, 48))
         return
     layer, gap = 0.0072, 0.0006
-    mesh, hem, probe = throw_layers(silhouette, radii, clear, y_range, layer, gap, folds)
+    mesh, hem, probe, uvs = throw_layers(silhouette, radii, clear, y_range, layer, gap, folds)
     _part(parts, "throw", "detail", PREFIX + "fabric", mesh, soft=True, color=colour, drapes=drapes,
-          hem=hem, probe=probe, layers=(layer, gap))
+          hem=hem, probe=probe, layers=(layer, gap), uv=uvs, wave=edge)
 
 
 def _book(parts, name, size, centre, yaw, z, cover):
@@ -1385,8 +1448,12 @@ def settle(verts, floor_z, solid, squish, y_free=-0.4, y_deep=0.4):
 PILLOW_STYLE = "stuffed"  # "dome" is the compared alternative, see NOTES Round 2
 # Round 3, the near light pillow B only: corner (+x, -y) is its lower outer corner.
 # heights: per-corner tip shift along the pillow's height, quadrants (+,+) (-,+) (+,-) (-,-).
-PILLOW_FACE = dict(bulge=1.22, back=0.82, corner=(1.0, -1.0), creases=(112.0, 150.0), depth=0.005,
-                   width=0.008, length=0.19, heights=(0.007, -0.004, -0.006, 0.003))
+PILLOW_FACE_R3 = dict(bulge=1.22, back=0.82, corner=(1.0, -1.0), creases=(112.0, 150.0), depth=0.005,
+                      width=0.008, length=0.19, heights=(0.007, -0.004, -0.006, 0.003))
+# Round 4, same pillow: heavy low fold on the contact side (+x, the lowest corner after the
+# roll), chop moved left and tips at clearly different heights, back pressed by the cushion.
+PILLOW_FACE = dict(PILLOW_FACE_R3, heights=(0.008, -0.012, -0.006, 0.003), chop_at=-0.28, press=0.22,
+                   fold=dict(at=-0.60, width=0.09, depth=0.010, belly=0.009, droop=0.008, side=1.0))
 
 
 def pillow_parts(parts, seed, sofa):
@@ -1666,7 +1733,12 @@ def make_object(bpy, collection, name, group, library):
         mesh.materials.append(_accent(bpy, key) if key.startswith(PREFIX) else library.get(key))
     mesh.polygons.foreach_set("material_index", index)
     uv = mesh.uv_layers.new(name="UVMap")
-    uv.data.foreach_set("uv", box_uvs(local, faces))
+    if all(p.get("uv") for p in group):
+        # Fibre coordinates in metres (across, along the cloth), one pair per corner.
+        per_vertex = [c for p in group for c in p["uv"]]
+        uv.data.foreach_set("uv", [c for f in faces for i in f for c in per_vertex[i]])
+    else:
+        uv.data.foreach_set("uv", box_uvs(local, faces))
     _smooth(mesh)
     changed = mesh.validate(verbose=False)
     obj = bpy.data.objects.new(name, mesh)
