@@ -2258,8 +2258,23 @@ def _datablock(bpy, name, m, slots):
     return me
 
 
+def _district():
+    """district.py of this folder (round 5), loaded by path like core/contract.py; no neighbour units."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "district.py")
+    spec = importlib.util.spec_from_file_location("_motion_district_03", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def build(ctx):
-    """Create the skyline and its ground in ctx["collection"]; identical for every stage."""
+    """Create the skyline and its ground in ctx["collection"]; identical for every stage.
+
+    With ctx["district"] (structures, roads, cameras of the integrator) the buildings are made from
+    their footprints by district.build_district instead; without it nothing below changes."""
+    data = ctx.get("district")
+    if data:
+        return _district().build_district(ctx, data, ctx.get("district_view"), ctx.get("district_facade"))
     bpy, spec, coll = ctx["bpy"], ctx["spec"], ctx["collection"]
     if ctx["stage"] not in spec["panes"]["states"]:
         raise ValueError("unknown stage %r" % ctx["stage"])
