@@ -52,6 +52,7 @@ STREET = (SPEC.get("continuity") or {}).get("street") or {   # values of main 2d
 METRICS = {}
 CORNER = ("edge", "facet")   # cap corner labels: strips of a round ("edge") or one flat facet
 BEFORE = "satin"            # round 3 corner, the reference of round 4
+R4 = "facet"                # round 4 corner, the reference of round 5 (EdgeBreak)
 _DESIGNS = {}
 
 
@@ -502,14 +503,16 @@ def outline(edge, frame, e, width=960):
     return out
 
 
-def facet_mirror(frame, e):
-    """Per side of the default cap at post e: (mirror direction of the facet middle in deg from -Y,
-    what it meets, width across the line of sight in mm) or None when the facet faces away."""
-    cap = next(p for p in by_role(PARTS, "cap") if p["pivot"][0] == e)
+def facet_mirror(frame, e, edge=None, tag="facet"):
+    """Per side of the cap at post e (default design unless edge): (mirror direction of the middle of
+    the `tag` strip in deg from -Y, what it meets, width across the line of sight in mm) or None when
+    the strip faces away."""
+    parts, plan = design(edge or BUILD.EDGE_DEFAULT)
+    cap = next(p for p in by_role(parts, "cap") if p["pivot"][0] == e)
     x, y, _, _ = qa.contract.pose(frame)
     out = {}
-    for fi, tag in enumerate(cap["labels"]):
-        if tag != "facet":
+    for fi, label in enumerate(cap["labels"]):
+        if label != tag:
             continue
         A, B = (cap["verts"][k] for k in cap["faces"][fi][:2])
         M = ((A[0] + B[0]) / 2, (A[1] + B[1]) / 2)
@@ -521,7 +524,7 @@ def facet_mirror(frame, e):
             out[side] = None
             continue
         r = (d[0] - 2 * dn * n[0], d[1] - 2 * dn * n[1])
-        out[side] = (math.degrees(math.atan2(r[0], -r[1])), mirror_class(PLAN, M, r, (cap, fi)),
+        out[side] = (math.degrees(math.atan2(r[0], -r[1])), mirror_class(plan, M, r, (cap, fi)),
                      abs((B[0] - A[0]) * d[1] - (B[1] - A[1]) * d[0]) * 1000)
     return out
 
@@ -1470,12 +1473,13 @@ class Closeup(unittest.TestCase):
 class Facet(unittest.TestCase):
     """Round 4: one flat 45 degree facet in the 6 x 6 mm corner of the cap against the R6 round of
     round 3, same frames, camera, roughness 0.29 and sampling. Geometry and optics at the camera
-    row, 960 px wide (1920 in brackets); a calculation, not a render."""
+    row, 960 px wide (1920 in brackets); a calculation, not a render. Round 5 keeps these checks on
+    the round 4 design (R4); EdgeBreak measures the 2.4 mm break that build(ctx) now adds to it."""
 
     def test_facet_in_the_existing_corner(self):
         """The facet is the chord of the R6 quarter round: same points outside the corner, same
         envelope, centre and core, material only taken off; one flat strip per side, metric UV."""
-        new, labels = BUILD._cap(SECTION)
+        new, labels = BUILD._cap(SECTION, R4)
         old, old_labels = BUILD._cap(SECTION, BEFORE)
         self.assertTrue(set(new) <= set(old))
         removed = [q for q in old if q not in set(new)]
@@ -1504,7 +1508,7 @@ class Facet(unittest.TestCase):
         core = slice_loop(BUILD.mullion_profile(SECTION), 0.0)
         self.assertEqual(core, [(-BUILD.CORE_WIDTH / 2, BUILD.CORE_WIDTH / 2)])
         strips = {}
-        for cap in by_role(PARTS, "cap"):
+        for cap in by_role(design(R4)[0], "cap"):
             self.assertFalse(any(cap["smooth"]))
             normals = qa.corner_normals(cap)
             faces = [fi for fi, t in enumerate(cap["labels"]) if t == "facet"]
@@ -1534,7 +1538,7 @@ class Facet(unittest.TestCase):
         rows, least = [], {}
         for e, frames in windows():
             for f in frames:
-                seen, mirror = visible(f, e), facet_mirror(f, e)
+                seen, mirror = visible(f, e, design(R4)[1]), facet_mirror(f, e, R4)
                 for side in "LR":
                     role = "near" if side == near_side(f, e) else "far"
                     px = seen.get((side, "cap facet"), 0.0) * 960
@@ -1552,7 +1556,7 @@ class Facet(unittest.TestCase):
     @staticmethod
     def facet_xi(frame, e, side):
         """The glass-line coordinates of both ends of the facet on one side of post e."""
-        cap = next(p for p in by_role(PARTS, "cap") if p["pivot"][0] == e)
+        cap = next(p for p in by_role(design(R4)[0], "cap") if p["pivot"][0] == e)
         x, y, _, _ = qa.contract.pose(frame)
         for fi, tag in enumerate(cap["labels"]):
             A, B = (cap["verts"][k] for k in cap["faces"][fi][:2])
@@ -1569,8 +1573,8 @@ class Facet(unittest.TestCase):
         rows, room, black, angles = [], {}, {}, []
         for e, frames in windows():
             for f in frames:
-                mirror = facet_mirror(f, e)
-                for edge in (BEFORE, BUILD.EDGE_DEFAULT):
+                mirror = facet_mirror(f, e, R4)
+                for edge in (BEFORE, R4):
                     seen = outline(edge, f, e)
                     for side in "LR":
                         role = "near" if side == near_side(f, e) else "far"
@@ -1583,7 +1587,7 @@ class Facet(unittest.TestCase):
                         key = (edge, role)
                         room[key] = room.get(key, []) + [corner.get("room", 0.0)]
                         black.setdefault((f, role), []).append(dark)
-                        if edge == BUILD.EDGE_DEFAULT:
+                        if edge == R4:
                             self.assertEqual(set(corner), {mirror[side][1]})
                             angles.append(abs(mirror[side][0]))
                         if f in PROBE:
@@ -1594,7 +1598,7 @@ class Facet(unittest.TestCase):
             self.assertAlmostEqual(a, b, delta=1e-9 if role == "near" else 0.12)
         for role in ("near", "far"):
             self.assertGreater(min(room[(BEFORE, role)]), 0.2)
-            self.assertEqual(max(room[(BUILD.EDGE_DEFAULT, role)]), 0.0)
+            self.assertEqual(max(room[(R4, role)]), 0.0)
         self.assertLess(max(abs(a - 90) for a in angles), 15.0)
         METRICS["round 4 where the silhouette meets the wall (px at 960)"] = "; ".join(rows) + (
             "; R6 corner mirroring the room: near %.2f-%.2f, far %.2f-%.2f px; facet: 0 px, its mirror "
@@ -1615,36 +1619,36 @@ class Facet(unittest.TestCase):
                 lights = {"rake": from_azimuth(sign * RAKE), "front": from_azimuth(0.0),
                           "30 near": from_azimuth(sign * 30.0), "30 far": from_azimuth(-sign * 30.0),
                           "camera": lambda p, c=cam: qa.unit(qa.sub(c, p)), "car": None}
-                for edge in (BEFORE, BUILD.EDGE_DEFAULT):
+                for edge in (BEFORE, R4):
                     for name, toward in lights.items():
                         got = corner_light(edge, f, e, toward)
                         if name == "rake":
                             rake.setdefault(edge, []).append((f,) + got)
                         else:
                             calm.setdefault((edge, name), []).append(got[0])
-        new, old = rake[BUILD.EDGE_DEFAULT], rake[BEFORE]
+        new, old = rake[R4], rake[BEFORE]
         self.assertGreaterEqual(min(r[2] for r in new), 2.0)            # band over half its maximum
         self.assertGreaterEqual(min(r[1] for r in new), 1.0)            # energy, px at peak intensity
         self.assertLess(max(r[2] for r in old), 0.5)
         for name in ("front", "30 near", "30 far", "camera", "car"):
-            self.assertLess(max(calm[(BUILD.EDGE_DEFAULT, name)]), 0.02, name)   # GGX tail only
+            self.assertLess(max(calm[(R4, name)]), 0.02, name)   # GGX tail only
             self.assertGreater(min(calm[(BEFORE, name)]), 0.15, name)
-        jitter = {edge: rake_flicker(edge) for edge in (BEFORE, BUILD.EDGE_DEFAULT)}
-        self.assertLess(jitter[BUILD.EDGE_DEFAULT][0], 0.5 * jitter[BEFORE][0])
+        jitter = {edge: rake_flicker(edge) for edge in (BEFORE, R4)}
+        self.assertLess(jitter[R4][0], 0.5 * jitter[BEFORE][0])
         probe = {edge: {r[0]: r for r in rows} for edge, rows in rake.items()}
         METRICS["round 4 raking light %+.0f deg from the near side (px at 960)" % RAKE] = "; ".join(
             "%d: R6 line %.2f px wide, energy %.2f; facet band %.2f px, energy %.2f, %.2f of the peak" % (
-                f, probe[BEFORE][f][2], probe[BEFORE][f][1], probe[BUILD.EDGE_DEFAULT][f][2],
-                probe[BUILD.EDGE_DEFAULT][f][1], probe[BUILD.EDGE_DEFAULT][f][3]) for f in PROBE) + (
+                f, probe[BEFORE][f][2], probe[BEFORE][f][1], probe[R4][f][2],
+                probe[R4][f][1], probe[R4][f][3]) for f in PROBE) + (
             "; all window frames: facet band >= %.2f px, energy >= %.2f; R6 line <= %.2f px" % (
                 min(r[2] for r in new), min(r[1] for r in new), max(r[2] for r in old)))
         METRICS["round 4 calm in front (corner energy, px at peak intensity, max over the windows)"] = "; ".join(
-            "%s: facet %.4f, R6 %.2f-%.2f" % (name, max(calm[(BUILD.EDGE_DEFAULT, name)]),
+            "%s: facet %.4f, R6 %.2f-%.2f" % (name, max(calm[(R4, name)]),
                                              min(calm[(BEFORE, name)]), max(calm[(BEFORE, name)]))
             for name in ("front", "30 near", "30 far", "camera", "car"))
         METRICS["round 4 raking highlight at 8 samples, seeds %d-%d" % (SEEDS[0], SEEDS[-1])] = (
             "frame-to-frame change of the error rms %.3f, 95th percentile %.3f (R6: %.3f, %.3f)" % (
-                jitter[BUILD.EDGE_DEFAULT] + jitter[BEFORE]))
+                jitter[R4] + jitter[BEFORE]))
 
     def test_boundaries_against_round_3(self):
         """Outline (first hit opaque) and the end of a pixel's path on the profile against round 3 in
@@ -1656,7 +1660,7 @@ class Facet(unittest.TestCase):
             (min(EDGES[1:-1], key=lambda x: abs(screen_x(f, x) - 0.5)), f) for pair in CROSSINGS for f in pair]
         for e, f in frames:
             frames_seen += 1
-            a, b = opaque_runs(f, e, design(BEFORE)[1]), opaque_runs(f, e, PLAN)
+            a, b = opaque_runs(f, e, design(BEFORE)[1]), opaque_runs(f, e, design(R4)[1])
             near = near_side(f, e)
             for k, what in enumerate(("outline", "path end")):
                 for j, side in enumerate("LR"):
@@ -1665,7 +1669,7 @@ class Facet(unittest.TestCase):
                     worst[key] = max(worst.get(key, (0.0, 0)), (d, f))
             cam = qa.contract.pose(f)[:2]
             ribs = []
-            for plan in (design(BEFORE)[1], PLAN):
+            for plan in (design(BEFORE)[1], design(R4)[1]):
                 runs = first_hits(plan, cam, e)
                 ribs.append(sorted(r[0] if r[4] == "L" else r[1] for r in runs if r[3] == "rib"))
             self.assertEqual(len(ribs[0]), len(ribs[1]))
@@ -1738,6 +1742,87 @@ class Facet(unittest.TestCase):
             "%s: %d samples, %s, nearest 02 part %.0f px from (0.47, 0.47)" % (
                 name, total, " ".join("%s %d" % kv for kv in sorted(ends.items())), accent)
             for name, (total, ends, accent) in ball.items())
+
+
+class EdgeBreak(unittest.TestCase):
+    """Round 5: a 2.4 mm break where the round 4 facet meets the side face (EDGE_DEFAULT). It bisects
+    that 135 degree edge, so around the post crossings it mirrors the lit room through the next pane:
+    one narrow light line along each side of the cap. Geometry and the plan at the camera row, widths
+    at 960 and 1920; a calculation, not a render."""
+
+    def test_break_profile(self):
+        new, labels = BUILD._cap(SECTION)
+        old, _ = BUILD._cap(SECTION, R4)
+        breaks = [(new[k], new[(k + 1) % len(new)]) for k, t in enumerate(labels) if t == "break"]
+        self.assertEqual(len(breaks), 2)
+        c = BUILD.EDGE_BREAK / math.sqrt(0.5 + (1 + math.sqrt(0.5)) ** 2)     # cut along facet and side
+        for a, b in breaks:
+            self.assertAlmostEqual(math.dist(a, b), BUILD.EDGE_BREAK, delta=1e-12)
+            n = ((b[1] - a[1]) / BUILD.EDGE_BREAK, -(b[0] - a[0]) / BUILD.EDGE_BREAK)     # outward (ccw loop)
+            self.assertAlmostEqual(abs(n[0]), math.sin(math.radians(67.5)), delta=1e-12)
+            self.assertAlmostEqual(n[1], -math.cos(math.radians(67.5)), delta=1e-12)
+        for k in (0, 1):
+            self.assertEqual((min(q[k] for q in new), max(q[k] for q in new)),
+                             (min(q[k] for q in old), max(q[k] for q in old)))
+
+        def area(loop):
+            return abs(sum(p[0] * q[1] - q[0] * p[1] for p, q in zip(loop, loop[1:] + loop[:1]))) / 2
+        taken = (area(old) - area(new)) * 1e6
+        self.assertAlmostEqual(taken, c * c * math.sin(math.radians(135)) * 1e6, delta=1e-6)    # two corners
+        facet = [math.dist(new[k], new[(k + 1) % len(new)]) for k, t in enumerate(labels) if t == "facet"]
+        self.assertAlmostEqual(facet[0], math.sqrt(2) * BUILD.CAP_EDGE - c, delta=1e-12)
+        for cap in by_role(PARTS, "cap"):
+            self.assertFalse(any(cap["smooth"]))
+            self.assertEqual(cap["labels"].count("break"), 2)
+        METRICS["round 5 edge break"] = ("%.1f mm wide, normal (+-%.4f, %.4f): bisects the facet/side edge, cut %.2f mm "
+                                         "along both; facet %.2f mm (round 4 %.2f); %.2f mm2 off per cap; envelope "
+                                         "unchanged; flat shaded") % (
+            BUILD.EDGE_BREAK * 1000, math.sin(math.radians(67.5)), -math.cos(math.radians(67.5)), c * 1000,
+            facet[0] * 1000, math.sqrt(2) * BUILD.CAP_EDGE * 1000, taken)
+
+    def test_break_line_at_the_posts(self):
+        """Width of the light line on screen in 76-86, 139-150, 202-213 at 960 and 1920, and what it mirrors."""
+        rows, least, most, seen_by = [], {}, {}, Counter()
+        for e, frames in windows():
+            for f in frames:
+                seen, mirror = visible(f, e), facet_mirror(f, e, tag="break")
+                for side in "LR":
+                    role = "near" if side == near_side(f, e) else "far"
+                    px = seen.get((side, "cap break"), 0.0) * 960
+                    least[role] = min(least.get(role, math.inf), px)
+                    most[role] = max(most.get(role, 0.0), px)
+                    if mirror.get(side):
+                        seen_by[mirror[side][1]] += 1
+                    if f in PROBE:
+                        rows.append("%d %s %.2f px (%.2f), mirrors %s" % (
+                            f, role, px, 2 * px, mirror[side][1] if mirror.get(side) else "-"))
+        self.assertGreater(least["near"], 0.45)       # about one pixel at 1920 on the near side
+        self.assertGreater(least["far"], 0.15)        # the far side turns away: a hairline
+        self.assertLess(most["near"], 1.6)            # a line, not a second facet
+        self.assertEqual(seen_by.get("street", 0), 0)
+        METRICS["round 5 break line (px at 960, 1920 in brackets)"] = "; ".join(rows) + (
+            "; 76-86, 139-150, 202-213: near %.2f-%.2f px, far %.2f-%.2f px at 960; mirrors %s" % (
+                least["near"], most["near"], least["far"], most["far"], dict(seen_by)))
+
+    def test_what_the_break_costs(self):
+        """Against the round 4 facet: the outline moves by less than 0.3 px at 960 and the facet keeps
+        at least 1.8 px on the far side (round 4: 2.19)."""
+        worst, far = {}, math.inf
+        for e, frames in windows():
+            for f in frames:
+                a, b = opaque_runs(f, e, design(R4)[1]), opaque_runs(f, e, PLAN)
+                near = near_side(f, e)
+                for j, side in enumerate("LR"):
+                    d = abs(qa.screen(f, b[0][j], 960) - qa.screen(f, a[0][j], 960))
+                    key = "near" if side == near else "far"
+                    worst[key] = max(worst.get(key, 0.0), d)
+                    if side != near:
+                        far = min(far, visible(f, e).get((side, "cap facet"), 0.0) * 960)
+        self.assertLess(worst["near"], 0.3)
+        self.assertLess(worst["far"], 0.3)
+        self.assertGreater(far, 1.8)
+        METRICS["round 5 break against round 4 (px at 960)"] = "outline near %.3f, far %.3f; facet far >= %.2f" % (
+            worst["near"], worst["far"], far)
 
 
 class Interfaces(unittest.TestCase):

@@ -6,7 +6,7 @@ head frames recessed into the slabs with a drained rebate and weep slots, and
 an external sill flashing with a drip. The geometry is plain Python data, so it
 can be checked without Blender; build(ctx) only turns it into meshes.
 
-Glass follows the shader that spends it (optics.py traces both, round 5):
+Glass geometry follows the glass shader (optics.py traces both, round 5):
 "optical" gives every pane one open face on spec.continuity.glass_y, -0.012
 and +0.012, with the normal to the street, for a shader that describes a whole
 pane per surface (material 07): a ray into the room meets exactly two optical
@@ -37,6 +37,11 @@ EDGE_DESIGNS = {
     # crossings, where R6 drew a line of 0.25 px, and stays dark under frontal light and the car;
     # one strip per side instead of 20 (NOTES.md, Round 4).
     "facet": (0.006, 0.001, (0, 90)),
+    # Round 5: the same facet with a 2.4 mm edge break where it meets the side face. The break
+    # bisects that 135 degree edge (normal 67.5 degrees off the street), so a frontal view
+    # mirrors the lit room through the next pane in it: one narrow light line along the post
+    # (NOTES.md, Round 5). Fourth value: width of the break (m).
+    "facet_break": (0.006, 0.001, (0, 90), 0.0024),
     # Round 3: R6 with even 5 degree strips and 2 degree support strips at both ends. The shading
     # normal turns at one rate across the round, without the weak spots of the wide 12-15 degree
     # strips, and the weakest car highlight is twice as wide, so 8 samples per pixel flicker less
@@ -46,8 +51,9 @@ EDGE_DESIGNS = {
     "chamfer": (0.005, 0.002, (0, 90)),                                 # flat 45 degree facet of round 1
 }
 EDGE_MODES = tuple(EDGE_DESIGNS)
-EDGE_DEFAULT = "facet"                                   # what build(ctx) renders
-CAP_EDGE, CAP_RIB, EDGE_ANGLES = EDGE_DESIGNS[EDGE_DEFAULT]
+EDGE_DEFAULT = "facet_break"                             # what build(ctx) renders
+CAP_EDGE, CAP_RIB, EDGE_ANGLES = EDGE_DESIGNS[EDGE_DEFAULT][:3]
+EDGE_BREAK = EDGE_DESIGNS["facet_break"][3]              # width of the round 5 edge break (m)
 CAP_GROOVE = 0.005   # 90 degree V groove: two facets, darkened by a double reflection
 GASKET_REVEAL = 0.006  # outer gasket beyond the 85 mm cap: >= 2 px at 960 on the near side, and on
                        # both sides in a frontal view; an oblique view hides the far one behind the cap
@@ -149,13 +155,16 @@ def _cap(s, edge=EDGE_DEFAULT):
     Across the 85 mm street face: a V groove, a 1 mm rib and a 6 x 6 mm corner
     on each side, then the side face toward the bay. Round 4 corner: one flat
     45 degree facet ("facet"), so the whole strip keeps one normal and mirrors
-    one direction along the facade. A corner of several strips is a round
-    ("edge", smooth shaded); EDGE_DESIGNS keeps the R6 round of round 3, the
-    round 2 edge and the chamfer of round 1 for the comparisons in NOTES.md.
+    one direction along the facade. Round 5 default ("facet_break"): the same
+    facet with a 2.4 mm break ("break") where it meets the side face. A corner of
+    several strips is a round ("edge", smooth shaded); EDGE_DESIGNS keeps the
+    round 4 facet, the R6 round of round 3, the round 2 edge and the chamfer of
+    round 1 for the comparisons in NOTES.md.
     """
     if edge not in EDGE_DESIGNS:
         raise ValueError("edge must be one of %s" % (EDGE_MODES,))
-    r, rib, angles = EDGE_DESIGNS[edge]
+    r, rib, angles = EDGE_DESIGNS[edge][:3]
+    brk = EDGE_DESIGNS[edge][3] if len(EDGE_DESIGNS[edge]) > 3 else 0.0
     p, f, i, w = s["post"], s["cap_face"], s["cap_in"], CAP_GROOVE
     g1 = p - r - rib
     g0 = g1 - w
@@ -165,6 +174,14 @@ def _cap(s, edge=EDGE_DEFAULT):
         t = math.radians(a)
         half.append((p - r + r * math.sin(t), f + r - r * math.cos(t)))
     tags += ["facet" if len(angles) == 2 else "edge"] * (len(angles) - 1)
+    if brk:
+        # equal cuts c along the facet and the side: the break bisects the corner, width 1.848 c
+        (u0, y0), (u1, y1) = half[-2], half[-1]
+        c = brk / math.sqrt(0.5 + (1 + math.sqrt(0.5)) ** 2)
+        d = math.hypot(u1 - u0, y1 - y0)
+        half[-1] = (u1 - (u1 - u0) * c / d, y1 - (y1 - y0) * c / d)
+        half.append((u1, y1 + c))
+        tags.append("break")
     half += [(p, i - 0.001), (p - 0.001, i)]
     tags += ["side", "corner"]
     loop = half + [(-u, y) for u, y in reversed(half)]
