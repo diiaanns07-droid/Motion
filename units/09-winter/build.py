@@ -100,7 +100,7 @@ CAP = (0.011, 0.0004, 0.0145)  # height above the ball top, inset below, radius
 RING = (0.0055, 0.0011)        # round 4 ring and cord: they only fix the hang height now,
 CORD = (0.045, 0.0007)         # so the carrier, its twigs and the halo stay where they were
 TWIG_AT_HANG = 0.004           # carrier twig radius at the hang point
-CARRIER_SIDES = 16             # round 16-gon: the hook rests on its top face
+CARRIER_SIDES = 16             # at least; more where the carrier is large on screen (SHOOT_SAG)
 
 # Round 5: the hanger chain carrier bark -> wire hook -> eyelet -> crimped cap
 # -> glass.  Each link presses PRESS into the next, so no gap opens at any zoom.
@@ -131,6 +131,23 @@ HERO_EDGE = (1.0, 0.93, 0.82)    # F82 tint toward grazing angles
 HERO_ROUGHNESS = 0.025
 HERO_SEGMENTS = (160, 80)        # sphere tessellation for a clean mirror at 432
 NEAR_DETAIL = (0.22, 0.10)       # single needles within 0.22 m of the hero, < 0.10 m behind it
+
+# Round 5: two needle layers, one set for every frame.  The near layer is the
+# branches with the largest screen length over frames 1..432 plus those that
+# carry tufts in the sharp zone right around the ball (NEAR_DETAIL); the far
+# layer keeps the flat rows, whose silhouette the near needles match.
+NEAR_BRANCHES = 12                   # branches ranked by screen length
+NEAR_NEEDLE = (0.00050, 0.00072)     # needle half width: 1.0-1.44 mm wide, older needles thicker
+NEAR_RINGS = (                       # (u along the needle, rhombus half-diagonals); the tip closes it
+    ((0.0, 1.0, 0.74), (1.0 / 3.0, 1.0, 0.74), (2.0 / 3.0, 0.82, 0.60)),   # tufts seen >= NEAR_FINE_PX
+    ((0.0, 1.0, 0.74), (0.5, 0.94, 0.70)))                                # the rest of the near layer
+NEAR_FINE_PX = 36.0                  # needle length on screen (960 px wide) that earns the third ring
+NEAR_BEND = (0.04, 0.12)             # tip offset of the forward-upward bend, share of the length
+NEAR_DENSITY = 0.400                 # needles per tuft = seg * sin(beta) / (NEAR_DENSITY * width): same
+                                     # mean silhouette area as the flat rows (measured in the tests)
+SHOOT_SIDES = {1: 10, 2: 8, 3: 6}    # bark tubes of near branches at least, round enough up close
+SHOOT_SAG = 0.25                     # px: more sides where a near branch is large on screen (one count per branch)
+SHOOT_YOUNG = (0.135, 0.062, 0.026)  # young shoot bark, linear: warm brown between the needle bases
 
 # Round 4: a clear band around the outer upper outline of the hero, so the
 # ball reads against a gap instead of merging with the nearest needles.
@@ -636,6 +653,8 @@ class Buf:
     def finish(self):
         for kind, data in self.attrs.values():
             data.extend([_DEFAULTS[kind]] * (len(self.verts) - len(data)))
+        for kind, data in self.face_attrs.values():
+            data.extend([_DEFAULTS[kind]] * (len(self.faces) - len(data)))
         return self
 
 
@@ -1095,6 +1114,108 @@ def hero_layout(center, radius, hang_twig_r=TWIG_AT_HANG):
             "cap": (seat, cap_top), "hang": (center[0], center[1], twig_axis)}
 
 
+def branch_units(branches, twigs, small):
+    """Branch units of the near layer: a primary axis with its own needles, a
+    lateral with its short shoots, a short shoot of the trunk."""
+    units = {}
+    for b in branches:
+        units[("axis",) + tuple(b["key"])] = [b]
+    for t in twigs:
+        units[unit_of(t["key"])] = [t]
+    for t in small:
+        units.setdefault(unit_of(t["key"]), []).append(t)
+    return units
+
+
+def unit_of(item_key):
+    """Branch unit of an item (or of a tuft through its item key)."""
+    k = tuple(item_key)
+    if k[0] == 77:
+        return ("shoot", 77, k[1])
+    if len(k) == 2:
+        return ("axis",) + k
+    return ("lateral",) + k[:3]
+
+
+def _clip_length(p, q, cam, near=0.05):
+    """Visible length of segment p-q on the image (share of its width)."""
+    eye, fwd, right, up, shift, k, lo, hi = cam
+    dp, dq = _sub(p, eye), _sub(q, eye)
+    zp, zq = _dot(dp, fwd), _dot(dq, fwd)
+    if zp < near and zq < near:
+        return 0.0
+    if zp < near:
+        dp, zp = _add(dp, _mul(_sub(dq, dp), (near - zp) / (zq - zp))), near
+    elif zq < near:
+        dq, zq = _add(dq, _mul(_sub(dp, dq), (near - zq) / (zp - zq))), near
+    aspect = 16.0 / 9.0
+    x0, y0 = 0.5 - shift + _dot(dp, right) * k / zp, 0.5 - _dot(dp, up) * k * aspect / zp
+    x1, y1 = 0.5 - shift + _dot(dq, right) * k / zq, 0.5 - _dot(dq, up) * k * aspect / zq
+    dx, dy = x1 - x0, y1 - y0
+    t0, t1 = 0.0, 1.0
+    for pp, qq in ((-dx, x0 - lo), (dx, hi - x0), (-dy, y0), (dy, 1.0 - y0)):
+        if pp == 0.0:
+            if qq < 0.0:
+                return 0.0
+        elif pp < 0.0:
+            t0 = max(t0, qq / pp)
+        else:
+            t1 = min(t1, qq / pp)
+    return (t1 - t0) * math.hypot(dx, dy / aspect) if t1 > t0 else 0.0
+
+
+def shot_cameras(spec, pose, frames):
+    """Per frame: eye, axes, shift, scale and the image span where the home
+    stage is drawn (the whole width after the hold); None when it is off."""
+    c = continuity(spec)
+    hold = c["marks"]["hold"]
+    edges = spec["panes"]["edges"]
+    out = []
+    for f in frames:
+        eye, fwd, shift, lens, _ = camera_at(f, spec, pose)
+        right, up = camera_axes(fwd)
+        lo, hi = 0.0, 1.0
+        if f <= hold:                                   # the tree is only drawn in the home pane
+            x, y, _, sh = pose(f)
+            k0 = spec["camera"]["lens"] / (-y * spec["camera"]["sensor"])
+            lo = _clamp(0.5 - sh + (edges[3] - x) * k0)
+            hi = _clamp(0.5 - sh + (edges[4] - x) * k0)
+        out.append(None if hi <= lo else (eye, fwd, right, up, shift, lens / spec["camera"]["sensor"], lo, hi))
+    return out
+
+
+def rank_branches(units, spec, pose, origin, count, width=960):
+    """Branch units by their largest screen length over every frame 1..432.
+
+    A coarse pass on every sixth frame keeps four times ``count`` candidates,
+    the fine pass measures them on every frame.  Returns (px at ``width``,
+    frame, unit) from the longest; lengths are those of each unit's own axis.
+    """
+    last = continuity(spec)["marks"]["closeup_last"]
+
+    def longest(line, cams, frames):
+        pts = [_add(q, origin) for q in line.points]
+        best = (0.0, 0)
+        for f, cam in zip(frames, cams):
+            if cam is not None:
+                length = sum(_clip_length(a, b, cam) for a, b in zip(pts, pts[1:]))
+                if length > best[0]:
+                    best = (length, f)
+        return best
+    coarse = list(range(1, last + 1, 6)) + [last]
+    cams = shot_cameras(spec, pose, coarse)
+    first = sorted(((longest(items[0]["line"], cams, coarse)[0], key) for key, items in units.items()), reverse=True)
+    keep = [key for _, key in first[:4 * count]]
+    fine = list(range(1, last + 1))
+    cams = shot_cameras(spec, pose, fine)
+    ranked = []
+    for key in keep:
+        length, f = longest(units[key][0]["line"], cams, fine)
+        ranked.append((length * width, f, key))
+    ranked.sort(key=lambda r: (-r[0], r[2]))
+    return ranked
+
+
 def tree_model(seed, front=-math.pi / 2, period=4.8, spec=None, density=None, cams=None, pose=None):
     """Spruce skeleton, needle tufts, garland path, bulbs and ornaments (local)."""
     H = tree_height(spec)
@@ -1265,9 +1386,46 @@ def tree_model(seed, front=-math.pi / 2, period=4.8, spec=None, density=None, ca
     # Needles of these tufts may still reach into the halo; tree_buffers combs them.
     combed = {t[-1] for t in tufts if math.dist(t[0], hero["center"]) < 0.40
               and halo.touches(t[0], t[3] + t[4])}
+    # Round 5: and those that could reach the hook or the eyelet (within the
+    # hook's swing around the plumb line), combed once the hook is built.
+    hanger = {t[-1] for t in tufts if _seg_dist(t[0], *cord) < t[3] + t[4] + HOOK[1] + 0.006}
+    # Round 5 near layer: branches by screen length, plus those around the ball.
+    units = branch_units(branches, twigs, small)
+    ranking = rank_branches(units, sp, pose, tc, NEAR_BRANCHES) if spec is not None else []
+    chosen = {key for _, _, key in ranking[:NEAR_BRANCHES]} | {unit_of(t[-1][1:-1]) for t in near if t[-1][0]}
+    near_items = [it for key in sorted(chosen) for it in units.get(key, [])]
+    near_keys = {(it["order"],) + tuple(it["key"]) for it in near_items}
+    near = [t for t in tufts if t[-1][:-1] in near_keys]
+    near_small = [it for it in near_items if it in small]
+    fine = set()
+    if near:
+        cams = [c for c in shot_cameras(sp, pose, range(1, continuity(sp)["marks"]["closeup_last"] + 1)) if c]
+        for it in near_items:                       # bark sides from the largest radius on screen
+            big = 0.0
+            for q, r in zip(it["line"].points, it["line"].radii):
+                q = _add(q, tc)
+                for eye, fwd, right, up, shift, k, lo, hi in cams:
+                    d = _sub(q, eye)
+                    z = _dot(d, fwd)
+                    if z > 0.05 and lo - 0.02 <= 0.5 - shift + _dot(d, right) * k / z <= hi + 0.02 \
+                            and -0.04 <= 0.5 - _dot(d, up) * k * 16.0 / 9.0 / z <= 1.04:
+                        big = max(big, r * k / z * 960.0)
+            low = CARRIER_SIDES if it.get("carrier") else SHOOT_SIDES[it["order"]]
+            need = math.pi / math.acos(1.0 - SHOOT_SAG / big) if big > SHOOT_SAG else 3.0
+            it["sides"] = int(min(24, max(low, math.ceil(need))))
+        for t in near:
+            q = _add(t[0], tc)
+            for eye, fwd, right, up, shift, k, lo, hi in cams:
+                d = _sub(q, eye)
+                z = _dot(d, fwd)
+                if z > 0.05 and lo - 0.02 <= 0.5 - shift + _dot(d, right) * k / z <= hi + 0.02 \
+                        and -0.04 <= 0.5 - _dot(d, up) * k * 16.0 / 9.0 / z <= 1.04 \
+                        and t[4] * k / z * 960.0 >= NEAR_FINE_PX:
+                    fine.add(t[-1])
+                    break
     profile = _crown_profile(tufts, envelope, asym)
     hold_eye = _sub(camera_at(continuity(spec)["marks"]["hold"], sp, pose)[0], tc)
-    wood_lines = [trunk] + [it["line"] for it in branches + twigs]
+    wood_lines = [trunk] + [it["line"] for it in branches + twigs + near_small]
     shoots = Capsules.of([it["line"] for it in branches + twigs + small])
     garland, bulbs, laid = _garland(profile, tufts, axis, trunk_r, rnd("garland"), front, period, seed,
                                     guard, hero, hold_eye, shoots=shoots, wood=Capsules.of(wood_lines))
@@ -1275,8 +1433,9 @@ def tree_model(seed, front=-math.pi / 2, period=4.8, spec=None, density=None, ca
     return {
         "trunk": trunk, "whorls": zs, "branches": branches, "twigs": twigs, "small": small,
         "tufts": tufts, "pruned_tufts": len(raw) - len(tufts), "window_pruned": window_pruned,
-        "near_tufts": near, "garland": garland, "bulbs": bulbs,
-        "halo": halo, "halo_turned": turned, "halo_tufts": combed,
+        "near_tufts": near, "near_ranking": ranking, "near_units": sorted(chosen), "near_items": near_items,
+        "near_small": near_small, "near_fine": fine, "garland": garland, "bulbs": bulbs,
+        "halo": halo, "halo_turned": turned, "halo_tufts": combed, "hanger_tufts": hanger,
         "garland_laid": laid, "ornaments": {"polished": hero, "matte": matte}, "front": front,
         "full_side": full_side, "needle_width": dens["needle_width"], "needle_mode": dens["needles"],
         "height": H, "radius": rmax,
@@ -1430,6 +1589,24 @@ def _drape(guide, ramps, shoots, wood, guard, step=0.005, gap=0.03, reach=(0.035
         if len(out) == len(path):
             break
         path, pinned, ramp = out, flags, ramps2
+    # Drop points the wire does not need: the chord past them stays within
+    # 0.3 mm of the dropped points and clear of the wood; supports stay.
+    keep = [0]
+    i = 1
+    while i < len(path) - 1:
+        j = i
+        while j < len(path) - 1 and not pinned[j] and j - keep[-1] < 12:
+            a, b = path[keep[-1]], path[j + 1]
+            if max(_seg_dist(path[k], a, b) for k in range(keep[-1] + 1, j + 1)) > 0.0003 \
+                    or wood.segment_clearance(a, b) < WIRE_RADIUS:
+                break
+            j += 1
+        keep.append(j)
+        i = j + 1
+    if keep[-1] != len(path) - 1:
+        keep.append(len(path) - 1)
+    keep = sorted(set(keep))
+    path, ramp, pinned = [path[k] for k in keep], [ramp[k] for k in keep], [pinned[k] for k in keep]
     return path, ramp, [i for i, f in enumerate(pinned) if f]
 
 
@@ -1440,7 +1617,7 @@ def _garland(profile, tufts, axis, trunk_r, g, front, period, seed, guard, hero,
     The guide spiral sits just inside the foliage surface; the wire rests on
     real shoots near it (supports), sags a little between them and never
     passes through wood.  Bulbs stand on the wire at supports only, so each
-    one sits on a shoot among the needles; their number follows the length.
+    one sits on a shoot among the needles; there are BULB_COUNT of them.
     """
     turns, z0, z1 = 6.0, 0.50, 2.08
     th0 = front + math.pi + g.uniform(-0.4, 0.4)
@@ -1781,70 +1958,141 @@ def _needle_rows(buf, tufts, seed, record=None):
     buf.face_attrs.setdefault("09_tint", ("FLOAT", []))[1].extend(tint)
 
 
-def _needles_fine(buf, tufts, seed, per_tuft=24, record=None):
-    """Single four-sided needles for the tufts next to the hero (close-up LOD).
+def _needles_near(buf, tufts, seed, record=None, fine=()):
+    """Curved, tapering four-sided needles of the near branches (round 5).
 
-    A rhombic root, a slimmer ring at 72 % and a sharp tip with a slight
-    upward curve; every needle rolls by its own angle, so neighbours turn
-    different faces to the light.  Only NEAR_DETAIL tufts use this.
+    The count per tuft follows the silhouette of the flat rows it replaces:
+    on average a needle covers NEAR_DENSITY times its width, so
+    seg * sin(beta) / (NEAR_DENSITY * width) needles cover what the rows do.
+    Every needle has its own age (older toward the shoot base: darker,
+    longer, thicker, more spread), tilt, thickness, roll and a forward and
+    upward bend resolved by three rhombic rings; its root sits in the bark,
+    so the brown shoot shows between the needle bases.  Face attributes
+    09_tint and 09_age feed the near needle material.
     """
     verts, faces = buf.verts, buf.faces
-    tint = []
+    tint, ages = [], []
     first = len(faces)
+    w_mid = 0.5 * (NEAR_NEEDLE[0] + NEAR_NEEDLE[1])
     for p, t, r, seg, nlen, count, beta, tnt, key in tufts:
-        g = Stream(seed, "09-needles-fine", *key)
-        tx, ty, tz = t
-        ux, uy, uz = (1.0, 0.0, 0.0) if abs(tz) > 0.95 else (0.0, 0.0, 1.0)
-        d = ux * tx + uy * ty + uz * tz
-        ux, uy, uz = ux - d * tx, uy - d * ty, uz - d * tz
-        n = math.sqrt(ux * ux + uy * uy + uz * uz)
-        ux, uy, uz = ux / n, uy / n, uz / n
-        sx, sy, sz = ty * uz - tz * uy, tz * ux - tx * uz, tx * uy - ty * ux
+        g = Stream(seed, "09-needles-near", *key)
+        n = max(8, int(round(seg * math.sin(beta) / (NEAR_DENSITY * 2.0 * w_mid))))
+        rings = NEAR_RINGS[0 if key in fine else 1]
+        nr = len(rings)
+        up_ref = (1.0, 0.0, 0.0) if abs(t[2]) > 0.95 else (0.0, 0.0, 1.0)
+        ux = _unit(_sub(up_ref, _mul(t, _dot(up_ref, t))))
+        sx = _cross(t, ux)
+        want = _unit(_add(t, (0.0, 0.0, 0.6)))
         phi0 = g.random() * TAU
-        for j in range(per_tuft):
-            a = (j + 0.5) / per_tuft * seg
-            phi = phi0 + j * GOLDEN
-            c, s = math.cos(phi), math.sin(phi)
-            radial = (ux * c + sx * s, uy * c + sy * s, uz * c + sz * s)
-            if c < 0.0:
-                radial = _unit(_add(radial, _mul((ux, uy, uz), -0.9 * c)))
-            b = beta + g.uniform(-0.16, 0.16)
-            dvec = _unit(_add(_mul(t, math.cos(b)), _mul(radial, math.sin(b))))
-            ln = nlen * g.uniform(0.82, 1.12) * (0.85 if c < -0.3 else 1.0)
-            root = _add(p, _add(_mul(t, a), _mul(radial, r * 0.8)))
-            e1 = _unit(_cross(t, radial), _frame_for(dvec)[0])
-            e1 = _unit(_sub(e1, _mul(dvec, _dot(e1, dvec))), _frame_for(dvec)[0])
-            e2 = _cross(dvec, e1)
+        for j in range(n):
+            a = (j + g.uniform(0.25, 0.75)) / n * seg
+            c, s_ = math.cos(phi0 + j * GOLDEN), math.sin(phi0 + j * GOLDEN)
+            radial = _add(_mul(ux, c), _mul(sx, s_))
+            if c < 0.0:                                   # underside needles swing up and aside
+                radial = _unit(_add(radial, _mul(ux, -0.9 * c)))
+            age = _clamp(1.0 - tnt + g.uniform(-0.15, 0.15))
+            b = beta + g.uniform(-0.22, 0.22) + 0.18 * (age - 0.5)
+            d = _unit(_add(_mul(t, math.cos(b)), _mul(radial, math.sin(b))))
+            ln = nlen * g.uniform(0.84, 1.10) * (0.86 + 0.14 * age) * (0.85 if c < -0.3 else 1.0)
+            w = g.uniform(*NEAR_NEEDLE) * (0.9 + 0.2 * age)
+            bend = g.uniform(*NEAR_BEND)
+            lift = _sub(want, _mul(d, _dot(want, d)))
+            lift = _unit(lift, _frame_for(d)[0])
+            e1 = _unit(_cross(t, radial), _frame_for(d)[0])
+            e1 = _unit(_sub(e1, _mul(d, _dot(e1, d))), _frame_for(d)[0])
             roll = g.uniform(0.0, math.pi / 2)
-            cr, sr = math.cos(roll), math.sin(roll)
-            ea = _add(_mul(e1, cr), _mul(e2, sr))
-            eb = _add(_mul(e2, cr), _mul(e1, -sr))
-            w = g.uniform(0.0005, 0.0007)
-            lift = _unit(_sub((ux, uy, uz), _mul(dvec, _dot((ux, uy, uz), dvec))), e2)
-            mid = _add(root, _add(_mul(dvec, 0.72 * ln), _mul(lift, 0.03 * ln)))
-            tip = _add(root, _add(_mul(dvec, ln), _mul(lift, 0.07 * ln)))
+            ea0 = _add(_mul(e1, math.cos(roll)), _mul(_cross(d, e1), math.sin(roll)))
+            root = _add(p, _add(_mul(t, a), _mul(radial, r * 0.85)))
             base = len(verts)
-            for q, (fa, fb) in ((root, (1.0, 0.75)), (mid, (0.8, 0.6))):
-                verts.extend([_add(q, _mul(ea, w * fa)), _add(q, _mul(eb, w * fb)),
-                              _add(q, _mul(ea, -w * fa)), _add(q, _mul(eb, -w * fb))])
-            verts.append(tip)
+            for u, ha, hb in rings:
+                q = _add(root, _add(_mul(d, ln * u), _mul(lift, ln * bend * u * u)))
+                tg = _unit(_add(d, _mul(lift, 2.0 * bend * u)))
+                ea = _unit(_sub(ea0, _mul(tg, _dot(ea0, tg))))
+                eb = _cross(tg, ea)
+                verts.extend([_add(q, _mul(ea, w * ha)), _add(q, _mul(eb, w * hb)),
+                              _add(q, _mul(ea, -w * ha)), _add(q, _mul(eb, -w * hb))])
+            verts.append(_add(root, _add(_mul(d, ln), _mul(lift, ln * bend))))
+            tip = base + 4 * nr
+            for ring in range(0, 4 * (nr - 1), 4):
+                for k in range(4):
+                    k1 = (k + 1) % 4
+                    faces.append((base + ring + k, base + ring + k1, base + ring + 4 + k1, base + ring + 4 + k))
+            last = base + 4 * (nr - 1)
             for k in range(4):
-                k1 = (k + 1) % 4
-                faces.append((base + k, base + k1, base + 4 + k1, base + 4 + k))
-                faces.append((base + 4 + k, base + 4 + k1, base + 8))
-            tint.extend([tnt] * 8)
+                faces.append((last + k, last + (k + 1) % 4, tip))
+            tint.extend([tnt] * (4 * nr))
+            ages.extend([age] * (4 * nr))
             if record is not None:
-                record.append((tuple(range(base, base + 4)), tuple(range(base + 4, base + 9))))
+                record.append((tuple(range(base, base + 4)), tuple(range(base + 4, tip + 1))))
     added = len(faces) - first
-    buf.mats.extend([0] * added)
+    buf.mats.extend([1] * added)
     buf.smooth.extend([True] * added)
     buf.face_attrs.setdefault("09_tint", ("FLOAT", []))[1].extend(tint)
+    data = buf.face_attrs.setdefault("09_age", ("FLOAT", []))[1]
+    data.extend([0.0] * (len(faces) - len(data) - added))     # rows carry no age
+    data.extend(ages)
 
 
 def _needle_probe(root, pts):
     """Points that stand for a needle: its moving vertices and its axis."""
     tip = pts[-1]
     return list(pts) + [_add(root, _mul(_sub(tip, root), k)) for k in (0.35, 0.7)]
+
+
+def _needle_line(verts, roots, movers):
+    """Centre line of a recorded needle: root, the centre of each ring, tip."""
+    pts = [verts[i] for i in movers]
+    line = [tuple(sum(verts[i][k] for i in roots) / len(roots) for k in range(3))]
+    for j in range(0, len(pts) - 1, 4):
+        ring = pts[j:j + 4]
+        line.append(tuple(sum(q[k] for q in ring) / len(ring) for k in range(3)))
+    return line + [pts[-1]]
+
+
+def clear_hanger(buf, record, keep, limit=85.0, step=5.0):
+    """Round 5: needles that the hook or the eyelet would pierce are pressed
+    aside about their root (up to ``limit``, as the wire pushes them along
+    the bark), then shortened; returns counts.  Thick needles (4 vertices per
+    ring) are tested as capsules of their half width, flat blades as lines."""
+    verts = buf.verts
+    turned = shortened = left = 0
+    for roots, movers in record:
+        line = _needle_line(verts, roots, movers) if len(movers) >= 5 else \
+            [tuple(sum(verts[i][k] for i in roots) / len(roots) for k in range(3)), verts[movers[-1]]]
+        half = 0.5 * max(math.dist(verts[roots[0]], verts[roots[2]]), 0.0) if len(roots) == 4 else 0.0002
+        if not keep.crosses(line, half):
+            continue
+        root, pts = line[0], [verts[i] for i in movers]
+        n = _unit(_sub(line[-1], root))
+        target = keep.outward(root)
+        axis = _cross(n, target)
+        axis = _unit(axis) if _dot(axis, axis) > 1e-18 else _unit(_cross(n, (0.0, 0.0, 1.0)), (1.0, 0.0, 0.0))
+        best = None
+        a = step
+        while a <= limit + 1e-9:
+            moved = [_rotate(q, root, axis, math.radians(a)) for q in pts]
+            test = [root] + [_rotate(q, root, axis, math.radians(a)) for q in line[1:]]
+            if not keep.crosses(test, half):
+                best = moved
+                turned += 1
+                break
+            a += step
+        if best is None:
+            moved = [_rotate(q, root, axis, math.radians(limit)) for q in pts]
+            for k in (0.7, 0.5, 0.35, 0.2):
+                short = [_add(root, _mul(_sub(q, root), k)) for q in moved]
+                test = [root] + [_add(root, _mul(_sub(_rotate(q, root, axis, math.radians(limit)), root), k))
+                                 for q in line[1:]]
+                if not keep.crosses(test, half):
+                    best = short
+                    shortened += 1
+                    break
+            else:
+                left += 1
+                best = [_add(root, _mul(_sub(q, root), 0.2)) for q in moved]
+        for i, q in zip(movers, best):
+            verts[i] = q
+    return {"turned": turned, "shortened": shortened, "left": left}
 
 
 def comb_needles(buf, record, halo):
@@ -1894,6 +2142,40 @@ def comb_needles(buf, record, halo):
         for i, q in zip(movers, best):
             verts[i] = q
     return {"turned": turned, "shortened": shortened, "left": left}
+
+
+class Keepout:
+    """Tubes around the hook and eyelet wires that needles keep out of.
+
+    Same interface as Halo for comb_needles: touches(p) and outward(p).
+    """
+
+    def __init__(self, lines, clearance=0.0004):
+        self.segs = [(a, b, r + clearance) for pts, r in lines for a, b in zip(pts, pts[1:])]
+        reach = max(r for _, _, r in self.segs)
+        pts = [q for a, b, _ in self.segs for q in (a, b)]
+        self.lo = tuple(min(q[k] for q in pts) - reach for k in range(3))
+        self.hi = tuple(max(q[k] for q in pts) + reach for k in range(3))
+
+    def touches(self, p, extent=0.0):
+        if any(p[k] < self.lo[k] - extent or p[k] > self.hi[k] + extent for k in range(3)):
+            return False
+        return any(_seg_dist(p, a, b) < r + extent for a, b, r in self.segs)
+
+    def crosses(self, line, extent):
+        """Does a needle (centre line, half thickness) come into the tubes?"""
+        lo = [min(q[k] for q in line) - extent for k in range(3)]
+        hi = [max(q[k] for q in line) + extent for k in range(3)]
+        if any(hi[k] < self.lo[k] or lo[k] > self.hi[k] for k in range(3)):
+            return False
+        return any(_seg_seg(p0, p1, a, b) < r + extent for p0, p1 in zip(line, line[1:]) for a, b, r in self.segs)
+
+    def outward(self, p):
+        a, b, _ = min(self.segs, key=lambda s: _seg_dist(p, s[0], s[1]) - s[2])
+        ab = _sub(b, a)
+        den = _dot(ab, ab)
+        q = _add(a, _mul(ab, _clamp(_dot(_sub(p, a), ab) / den) if den > 0.0 else 0.0))
+        return _unit(_sub(p, q), (0.0, 0.0, 1.0))
 
 
 def _cap(buf, o):
@@ -2178,11 +2460,17 @@ def tree_buffers(model, seed, spec=None):
     rmax = model.get("radius", TREE_RADIUS)
     wood = Buf(PREFIX + "spruce_wood")
     tube(wood, model["trunk"].points, model["trunk"].radii, 12)
+    young = wood.face_attrs.setdefault("09_young", ("FLOAT", []))[1]
+    young.extend([0.0] * len(wood.faces))
     carrier = (0, 0)
-    for item in model["branches"] + model["twigs"]:
-        sides = CARRIER_SIDES if item.get("carrier") else {1: 6, 2: 4, 3: 3}[item["order"]]
+    near_keys = {(it["order"],) + tuple(it["key"]) for it in model.get("near_items", [])}
+    for item in model["branches"] + model["twigs"] + model.get("near_small", []):
+        near = (item["order"],) + tuple(item["key"]) in near_keys
+        sides = item.get("sides") or (CARRIER_SIDES if item.get("carrier")
+                                      else (SHOOT_SIDES if near else {1: 6, 2: 4, 3: 3})[item["order"]])
         first = len(wood.faces)
         tube(wood, item["line"].points, item["line"].radii, sides)
+        young.extend([{1: 0.3, 2: 0.7, 3: 1.0}[item["order"]]] * (len(wood.faces) - first))   # bark colour
         if item.get("carrier"):
             carrier = (first, len(wood.faces))
 
@@ -2190,12 +2478,14 @@ def tree_buffers(model, seed, spec=None):
     record = []
     if model.get("needle_mode", "rows") == "rows":
         near = model.get("near_tufts", [])
-        fine = {t[-1] for t in near}
-        comb = model.get("halo_tufts", set())
-        _needle_rows(needles, [t for t in model["tufts"] if t[-1] not in fine and t[-1] not in comb], seed)
-        _needles_fine(needles, [t for t in near if t[-1] not in comb], seed)
-        _needle_rows(needles, [t for t in model["tufts"] if t[-1] not in fine and t[-1] in comb], seed, record)
-        _needles_fine(needles, [t for t in near if t[-1] in comb], seed, record=record)
+        own = {t[-1] for t in near}
+        comb = model.get("halo_tufts", set()) | model.get("hanger_tufts", set())
+        fine = model.get("near_fine", set())
+        far = [t for t in model["tufts"] if t[-1] not in own]
+        _needle_rows(needles, [t for t in far if t[-1] not in comb], seed)
+        _needles_near(needles, [t for t in near if t[-1] not in comb], seed, fine=fine)
+        _needle_rows(needles, [t for t in far if t[-1] in comb], seed, record)
+        _needles_near(needles, [t for t in near if t[-1] in comb], seed, record=record, fine=fine)
     else:
         _needles(needles, model["tufts"], seed, model.get("needle_width", DENSITY["needle_width"]))
 
@@ -2247,7 +2537,11 @@ def tree_buffers(model, seed, spec=None):
     across = (-math.sin(hero["dir"]), math.cos(hero["dir"]), 0.0)
     near = [f for f in wood.faces[carrier[0]:carrier[1]] if math.dist(wood.verts[f[0]], hang) < 0.03]
     bufs.append(_hero_buffer(hero, hang, plane_section(wood.verts, near, hang, along, across)))
-    return {b.name: b for b in bufs}, {"scale_z": kz, "scale_r": kr, "combing": combing, "carrier_faces": carrier}
+    # Round 5: needles pushed aside by the hook and the eyelet, like real ones.
+    clear = clear_hanger(needles, record, Keepout([(hero["hook"], HOOK[0]), (hero["eyelet"], EYELET[0])])) \
+        if record and hero.get("hook") else {}
+    return {b.name: b for b in bufs}, {"scale_z": kz, "scale_r": kr, "combing": combing, "carrier_faces": carrier,
+                                       "combing_hanger": clear}
 
 
 def mesh_stats(buf):
@@ -2454,8 +2748,40 @@ def tree_materials(bpy, shared, fps):
     _output(gr, _mix(gr, _sock(p.outputs, "BSDF"), _sock(tr.outputs, "BSDF"), 0.15))
     mats["needle"] = mat
 
+    # Round 5 near needles: colour by age, translucent at the silhouette edges.
+    mat, gr = _new_material(bpy, PREFIX + "needle_near", (0.03, 0.08, 0.03, 1.0))
+    age = gr.node("ShaderNodeAttribute", attribute_type="GEOMETRY", attribute_name="09_age")
+    ramp = gr.node("ShaderNodeValToRGB")
+    elements = ramp.color_ramp.elements
+    elements[0].position, elements[0].color = 0.0, (0.062, 0.120, 0.034, 1.0)    # this year's: light
+    elements[1].position, elements[1].color = 1.0, (0.012, 0.030, 0.017, 1.0)    # old: dark blue-green
+    elements.new(0.45).color = (0.026, 0.062, 0.026, 1.0)
+    gr.link(_sock(age.outputs, "Fac"), _sock(ramp.inputs, "Fac"))
+    p = _principled(gr, (0.03, 0.07, 0.03), 0.55, spec=0.35)
+    gr.link(_sock(ramp.outputs, "Color"), _sock(p.inputs, "Base Color"))
+    tr = gr.node("ShaderNodeBsdfTranslucent")
+    gr.link(_sock(ramp.outputs, "Color"), _sock(tr.inputs, "Color"))
+    edge = gr.node("ShaderNodeLayerWeight")
+    _sock(edge.inputs, "Blend").default_value = 0.35
+    rim = gr.math("POWER", _sock(edge.outputs, "Facing"), 1.5)
+    young_lit = gr.math("MULTIPLY_ADD", _sock(age.outputs, "Fac"), -0.15, 0.40)  # young needles let more through
+    _output(gr, _mix(gr, _sock(p.outputs, "BSDF"), _sock(tr.outputs, "BSDF"),
+                     gr.math("MULTIPLY_ADD", rim, young_lit, 0.08, clamp=True)))
+    mats["needle_near"] = mat
+
+    mat, gr = _new_material(bpy, PREFIX + "bark", (0.1, 0.07, 0.05, 1.0))
+    shoot = gr.node("ShaderNodeAttribute", attribute_type="GEOMETRY", attribute_name="09_young")
+    tone = gr.node("ShaderNodeValToRGB")
+    elements = tone.color_ramp.elements
+    elements[0].position, elements[0].color = 0.0, (0.050, 0.034, 0.024, 1.0)     # old grey-brown bark
+    elements[1].position, elements[1].color = 1.0, SHOOT_YOUNG + (1.0,)           # young shoot
+    gr.link(_sock(shoot.outputs, "Fac"), _sock(tone.inputs, "Fac"))
+    p = _principled(gr, (0.050, 0.034, 0.024), 0.80)
+    gr.link(_sock(tone.outputs, "Color"), _sock(p.inputs, "Base Color"))
+    _output(gr, _sock(p.outputs, "BSDF"))
+    mats["bark"] = mat
+
     for key, color, rough, metal, view in (
-            ("bark", (0.050, 0.034, 0.024), 0.86, 0.0, (0.1, 0.07, 0.05, 1.0)),
             ("wire", (0.010, 0.018, 0.011), 0.42, 0.0, (0.02, 0.04, 0.02, 1.0)),
             ("gold", HERO_GOLD, HERO_ROUGHNESS, 1.0, (0.96, 0.76, 0.44, 1.0)),
             ("brass", (0.70, 0.48, 0.20), 0.26, 1.0, (0.7, 0.5, 0.2, 1.0)),
@@ -2659,7 +2985,7 @@ def build_tree(bpy, collection, spec, contract, mats):
     bufs, _ = tree_buffers(model, spec["seed"], spec=spec)
     plan = (
         ("spruce_wood", [mats["bark"]]),
-        ("spruce_needles", [mats["needle"]]),
+        ("spruce_needles", [mats["needle"], mats["needle_near"]]),
         ("spruce_stand", [mats["oak"]]),
         ("garland_wire", [mats["wire"]]),
         ("garland_bulbs", [mats["bulb"]]),
@@ -2674,6 +3000,16 @@ def build_tree(bpy, collection, spec, contract, mats):
         ob["09_seed"] = spec["seed"]
         ob["09_tris"] = sum(len(f) - 2 for f in buf.faces)
         objects.append(ob)
+    # Anchors for the integrator's relief on the front hemisphere (read only;
+    # the ball keeps the spec centre and radius, material 0 is its glass).
+    hero = model["ornaments"]["polished"]
+    ball, radius = hero_ball(spec)
+    eye = camera_at(continuity(spec)["marks"]["closeup_last"], spec, contract.pose)[0]
+    polished = objects[-1]
+    polished["09_hero_center"] = tuple(ball)
+    polished["09_hero_radius"] = radius
+    polished["09_hero_front"] = _unit(_sub(eye, ball))
+    polished["09_hook_contact"] = tuple(a + b for a, b in zip(hero["chain"]["support_point"], center))
     return objects
 
 

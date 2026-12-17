@@ -20,6 +20,9 @@ previous stage is unlinked first), evaluates the dependency graph and checks:
 * no camera object is created and scene.camera is left as it was;
 * tree objects exist only in home; the gold ball sits at spec.continuity.hero
   with the spec radius; evaluated triangle and instance counts;
+* round 5: every tree mesh Blender built equals the buffer the Python tests
+  measured (vertex and face counts, mean coordinates), the needles carry the
+  near material slot and 09_age, the gold ball carries the relief anchors;
 * process memory before and after each stage (Linux /proc, approximate).
 
 Nothing is rendered.  A JSON summary goes to build/09-winter-check.json and
@@ -143,6 +146,44 @@ def hero_check(ob, failures, stage):
     return {"center": [round(v, 4) for v in center], "radius": round(radius, 4)}
 
 
+def mesh_match(coll, failures, stage):
+    """Round 5: Blender holds the meshes the Python tests measured (counts and mean coordinates).
+
+    The hanger chain, the near needles and the garland route are checked on
+    these buffers in test_winter.py; here they are compared with what the
+    real bpy built, plus the needle material slots and the relief anchors.
+    """
+    model = W.tree_model(SPEC["seed"], W.front_azimuth(SPEC, CONTRACT), SPEC["frames"] / SPEC["fps"],
+                         spec=SPEC, cams=W.hero_cameras(SPEC, CONTRACT))
+    bufs, _ = W.tree_buffers(model, SPEC["seed"], spec=SPEC)
+    out = {}
+    for ob in coll.objects:
+        name = base_name(ob.name)
+        buf = bufs.get(name)
+        if buf is None:
+            continue
+        me = ob.data
+        co = [0.0] * (3 * len(me.vertices))
+        me.vertices.foreach_get("co", co)
+        n = max(1, len(me.vertices))
+        mean = [sum(co[k::3]) / n for k in range(3)]
+        want = [sum(v[k] for v in buf.verts) / max(1, len(buf.verts)) for k in range(3)]
+        ok = (len(me.vertices) == len(buf.verts) and len(me.polygons) == len(buf.faces)
+              and max(abs(a - b) for a, b in zip(mean, want)) < 1e-5)
+        out[name] = {"verts": len(me.vertices), "faces": len(me.polygons), "match": ok}
+        if not ok:
+            failures.append("%s: %s differs from the tested buffer" % (stage, name))
+        if name == "09_spruce_needles":
+            slots = [base_name(m.name) for m in me.materials]
+            if slots != ["09_needle", "09_needle_near"] or me.attributes.get("09_age") is None:
+                failures.append("%s: needle materials %s or 09_age missing" % (stage, slots))
+        if name == "09_ornament_polished":
+            for key in ("09_hero_center", "09_hero_radius", "09_hero_front", "09_hook_contact"):
+                if key not in ob.keys():
+                    failures.append("%s: %s missing on the gold ball" % (stage, key))
+    return out
+
+
 def main():
     scene = bpy.context.scene
     materials = {k: bpy.data.materials.new("check_" + k) for k in SPEC["materials"]}
@@ -194,6 +235,7 @@ def main():
         hero = next((o for o in coll.objects if base_name(o.name) == "09_ornament_polished"), None)
         if hero is not None:
             info["hero"] = hero_check(hero, failures, stage)
+            info["mesh_match"] = mesh_match(coll, failures, stage)
         frames, order = {}, []
         for f in FRAMES:
             scene.frame_set(f)

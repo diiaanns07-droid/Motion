@@ -161,7 +161,7 @@ SHADER_ONLY = {"ShaderNodeOutputMaterial", "ShaderNodeBsdfPrincipled", "ShaderNo
                "ShaderNodeBlackbody", "ShaderNodeEmission", "ShaderNodeTexCoord", "ShaderNodeNewGeometry",
                "ShaderNodeLayerWeight", "ShaderNodeBsdfTransparent"}
 MATH_OPS = {"ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "MULTIPLY_ADD", "SINE", "COSINE", "FRACT", "EXPONENT",
-            "SQRT", "GREATER_THAN", "LESS_THAN", "MINIMUM", "MAXIMUM", "WRAP", "FLOOR"}
+            "SQRT", "GREATER_THAN", "LESS_THAN", "MINIMUM", "MAXIMUM", "WRAP", "FLOOR", "POWER"}
 VECTOR_OPS = {"ADD", "SUBTRACT", "MULTIPLY", "SCALE", "NORMALIZE", "LENGTH", "DOT_PRODUCT", "CROSS_PRODUCT"}
 NAMED_TYPES = {"FLOAT": V, "INT": I, "FLOAT_VECTOR": VEC, "FLOAT_COLOR": COL, "BOOLEAN": B}
 
@@ -559,7 +559,8 @@ def _math(op, a, b, c, clamp):
          "SINE": lambda: math.sin(a), "COSINE": lambda: math.cos(a), "FRACT": lambda: a - math.floor(a),
          "SQRT": lambda: math.sqrt(a) if a > 0 else 0.0, "GREATER_THAN": lambda: 1.0 if a > b else 0.0,
          "LESS_THAN": lambda: 1.0 if a < b else 0.0, "MINIMUM": lambda: min(a, b),
-         "MAXIMUM": lambda: max(a, b), "FLOOR": lambda: math.floor(a), "EXPONENT": lambda: math.exp(a)}[op]()
+         "MAXIMUM": lambda: max(a, b), "FLOOR": lambda: math.floor(a), "EXPONENT": lambda: math.exp(a),
+         "POWER": lambda: a ** b if a > 0 else 0.0}[op]()
     return min(1.0, max(0.0, r)) if clamp else r
 
 
@@ -1047,8 +1048,10 @@ class SpruceTests(unittest.TestCase):
                       tree_objects={k: (s["verts"], s["tris"]) for k, s in stats.items()})
         self.assertGreater(orders[1], 120)
         self.assertGreater(orders[2], 1000)
-        self.assertLess(tris, 320000)
-        self.assertLess(data + cache, 36_000_000)
+        # Round 5 adds single needles on the near branches (budget split in NearLayerTests);
+        # the far rows stay one triangle per blade.  Was < 320 000 and < 36 MB in round 4.
+        self.assertLess(tris, 520000)
+        self.assertLess(data + cache, 52_000_000)
 
     def test_meshes_valid_and_outward(self):
         for name, b in self.bufs.items():
@@ -1154,12 +1157,10 @@ class SpruceTests(unittest.TestCase):
         close = min(math.dist(v, c) for v in needles.verts if abs(v[2] - c[2]) < 0.2) - r
         REPORT["needle_clearance_mm"] = round(close * 1000, 2)
         self.assertGreater(close, 0.002)
-        # nearest tufts: single needles with sharp tips and their own roll
+        # nearest tufts: single needles (round 5: whole near branches, see NearLayerTests)
         near = self.model["near_tufts"]
         REPORT.update(near_tufts=len(near), window_pruned_tufts=self.model["window_pruned"])
-        self.assertTrue(20 <= len(near) <= 150, len(near))
-        rows = sum(len(t[-1]) for t in near)
-        self.assertGreater(rows, 0)
+        self.assertTrue(100 <= len(near) <= 500, len(near))
 
     def _halo_inside(self, np, halo, pts):
         """Vectorised Halo.touches(p) for many points (extent 0)."""
@@ -1231,8 +1232,9 @@ class SpruceTests(unittest.TestCase):
         self.assertGreater(before, 100)
         self.assertEqual(m0["halo_turned"], {})
         self.assertLessEqual(abs(len(m0["tufts"]) - len(self.model["tufts"])), 3)     # nothing removed
-        n0, n1 = len(b0["09_spruce_needles"].faces), len(self.bufs["09_spruce_needles"].faces)
-        self.assertLess(abs(n1 - n0) / n0, 0.005)
+        # round 5: near tufts carry 8-12 faces per needle, so compare tufts, not faces
+        keys0, keys1 = {t[-1] for t in m0["tufts"]}, {t[-1] for t in self.model["tufts"]}
+        self.assertLessEqual(len(keys0 ^ keys1), 6)
 
     def test_halo_turns_local_and_bounded(self):
         turned = self.model["halo_turned"]
@@ -1505,6 +1507,232 @@ class HangerTests(unittest.TestCase):
         bad.faces = list(needles.faces[:10]) + [(30, 31, 32)]
         bad.mats = [0] * len(bad.faces)
         self.assertEqual(MEASURE.needle_sphere_hits(np, bad, c, r)[0], 1)
+        # the hook and the eyelet: needles pressed aside, none through a wire
+        for key, radius in (("hook", W.HOOK[0]), ("eyelet", W.EYELET[0])):
+            hits, gap = MEASURE.needle_capsule_hits(np, needles, self.hero[key], radius)
+            REPORT["needles_through_" + key] = hits
+            self.assertEqual(hits, 0, key)
+        REPORT["hanger_combing"] = self.scale["combing_hanger"]
+        mid = self.hero["hook"][len(self.hero["hook"]) // 2]
+        cross = W.Buf("probe")
+        cross.verts = [(mid[0] - 0.01, mid[1], mid[2]), (mid[0] + 0.01, mid[1] + 0.0004, mid[2]),
+                       (mid[0] + 0.01, mid[1] - 0.0004, mid[2])]
+        cross.faces, cross.mats = [(0, 1, 2)], [0]
+        self.assertEqual(MEASURE.needle_capsule_hits(np, cross, self.hero["hook"], W.HOOK[0])[0], 1)
+
+
+class NearLayerTests(unittest.TestCase):
+    """Round 5: near branches by screen length get single bent needles; the far layer keeps rows."""
+
+    def setUp(self):
+        d = shared()
+        self.model, self.bufs, self.scale = d["model"], d["bufs"], d["scale"]
+
+    def test_selection_by_screen_length_every_frame(self):
+        """The ranked branches are the longest on screen over frames 1..432, checked frame by frame."""
+        np = _numpy()
+        if np is None:
+            self.skipTest("numpy is not available")
+        m = self.model
+        units = W.branch_units(m["branches"], m["twigs"], m["small"])
+        tc = W.tree_center(SPEC)
+        cams = W.shot_cameras(SPEC, CONTRACT.pose, range(1, LAST + 1))
+        lengths = {}
+        for key, items in units.items():
+            P = np.asarray(items[0]["line"].points) + np.asarray(tc)
+            best = 0.0
+            for cam in cams:
+                if cam is None:
+                    continue
+                eye, fwd, right, up, shift, k, lo, hi = (np.asarray(v) if isinstance(v, tuple) else v for v in cam)
+                d = P - eye
+                z = d @ fwd
+                u = 0.5 - shift + (d @ right) * k / np.maximum(z, 1e-9)
+                v = 0.5 - (d @ up) * k * 16 / 9 / np.maximum(z, 1e-9)
+                ok = (z > 0.05) & (u >= lo) & (u <= hi) & (v >= 0) & (v <= 1)
+                seg = ok[1:] & ok[:-1]
+                if seg.any():
+                    best = max(best, float(np.hypot(np.diff(u), np.diff(v) * 9 / 16)[seg].sum()))
+            lengths[key] = best * 960
+        top = sorted(lengths, key=lambda k: -lengths[k])[:W.NEAR_BRANCHES]
+        ranked = [k for _, _, k in m["near_ranking"][:W.NEAR_BRANCHES]]
+        # vertex-only projection differs from exact clipping only for branches cut by the frame edge
+        self.assertGreaterEqual(len(set(top) & set(ranked)), W.NEAR_BRANCHES - 2, (top, ranked))
+        for L, f, key in m["near_ranking"][:W.NEAR_BRANCHES]:
+            self.assertGreaterEqual(L + 1e-6, lengths[key] - 2.0)       # exact clip >= vertex-only estimate
+            self.assertIn(key, m["near_units"])
+        REPORT["near_ranking_top"] = [(round(L, 1), f, list(k)) for L, f, k in m["near_ranking"][:W.NEAR_BRANCHES]]
+        REPORT["near_branches"] = len(m["near_units"])
+
+    def test_near_needles_bent_tapered_varied(self):
+        nd = self.bufs["09_spruce_needles"]
+        self.assertEqual(set(nd.mats), {0, 1})
+        age = nd.face_attrs["09_age"][1]
+        self.assertEqual(len(age), len(nd.faces))
+        near_faces = [i for i, m in enumerate(nd.mats) if m == 1]
+        self.assertTrue(all(age[i] == 0.0 for i, m in enumerate(nd.mats) if m == 0))
+        ages = [age[i] for i in near_faces]
+        self.assertGreater(max(ages) - min(ages), 0.7)
+        # walk the needles: 4 vertices per ring, tip last
+        V = nd.verts
+        widths, bends, tapers = [], [], []
+        i = near_faces[0]
+        while i < len(nd.faces) and nd.mats[i] == 1 and len(widths) < 4000:
+            base = nd.faces[i][0]
+            nr = 3 if i + 12 <= len(nd.faces) and nd.faces[i + 8][2] == base + 12 else 2
+            rings = [[V[base + 4 * r + k] for k in range(4)] for r in range(nr)]
+            tip = V[base + 4 * nr]
+            cen = [tuple(sum(q[c] for q in ring) / 4 for c in range(3)) for ring in rings]
+            w0 = math.dist(rings[0][0], rings[0][2])
+            widths.append(w0)
+            tapers.append(math.dist(rings[-1][0], rings[-1][2]) / w0)
+            d = W._unit(W._sub(cen[1], cen[0]))
+            off = W._sub(tip, cen[0])
+            bends.append(math.sqrt(max(0.0, W._dot(off, off) - W._dot(off, d) ** 2)) / math.dist(tip, cen[0]))
+            i += 4 * nr
+        REPORT["near_needle_shape"] = {"width_mm": [round(min(widths) * 1000, 2), round(max(widths) * 1000, 2)],
+                                       "tip_taper": round(sum(tapers) / len(tapers), 3),
+                                       "bend_share": [round(min(bends), 3), round(max(bends), 3)]}
+        self.assertGreater(max(widths) / min(widths), 1.3)               # thickness varies
+        self.assertTrue(all(t < 0.99 for t in tapers))                   # every needle narrows to its tip
+        self.assertGreater(min(bends), 0.005)                            # every needle is bent
+        self.assertLess(max(bends), 0.2)
+
+    def test_brown_shoots_of_near_branches(self):
+        wood = self.bufs["09_spruce_wood"]
+        young = wood.face_attrs["09_young"][1]
+        self.assertEqual(len(young), len(wood.faces))
+        self.assertEqual(set(young), {0.0, 0.3, 0.7, 1.0})
+        small = self.model["near_small"]
+        self.assertTrue(small)                                            # short shoots get bark tubes
+        mesh = W.mesh_stats(wood)
+        REPORT["near_small_shoots"] = len(small)
+        self.assertGreater(mesh["faces"], len(small) * W.SHOOT_SIDES[3])
+
+    def test_same_silhouette_density(self):
+        """Near needles cover what the rows they replace cover (orthographic area, 18 directions)."""
+        np = _numpy()
+        if np is None:
+            self.skipTest("numpy is not available")
+        par = MEASURE.layer_parity(np, W, self.model, SPEC["seed"], samples=24, dirs=12, res=0.0002)
+        REPORT["layer_parity"] = par
+        self.assertTrue(0.9 <= par["mean"] <= 1.1, par)
+        self.assertGreater(par["p10"], 0.75)
+
+    def test_one_level_set_for_every_frame(self):
+        """The level of each tuft is fixed once; the build reads no frame and animates no mesh."""
+        again = W.tree_model(SPEC["seed"], shared()["front"], SPEC["frames"] / SPEC["fps"], spec=SPEC)
+        self.assertEqual({t[-1] for t in again["near_tufts"]}, {t[-1] for t in self.model["near_tufts"]})
+        self.assertEqual(again["near_fine"], self.model["near_fine"])
+        src = (HERE / "build.py").read_text(encoding="utf8")
+        self.assertNotIn("frame_current", src)
+        self.assertNotIn("keyframe_insert", src)
+
+    def test_budget_split(self):
+        nd = self.bufs["09_spruce_needles"]
+        near = sum(len(f) - 2 for f, m in zip(nd.faces, nd.mats) if m == 1)
+        far = sum(len(f) - 2 for f, m in zip(nd.faces, nd.mats) if m == 0)
+        REPORT["needle_tris"] = {"near": near, "far": far, "near_tufts": len(self.model["near_tufts"]),
+                                 "far_tufts": len(self.model["tufts"]) - len(self.model["near_tufts"])}
+        self.assertLess(near, 200000)
+        self.assertLess(far, 175000)              # the far rows never grow: round 4 had 174 556 blades in all
+        far_per_tuft = far / (len(self.model["tufts"]) - len(self.model["near_tufts"]))
+        self.assertLess(far_per_tuft, 12.5)        # one triangle per blade
+
+
+@unittest.skipUnless(_numpy(), "numpy is not available")
+class SweepTests(unittest.TestCase):
+    """Round 5: camera rays to the ball on every frame 288..432 and silhouette facets."""
+
+    def setUp(self):
+        d = shared()
+        self.np = _numpy()
+        self.model, self.bufs, self.scale = d["model"], d["bufs"], d["scale"]
+        self.hero = self.model["ornaments"]["polished"]
+        self.center = W.tree_center(SPEC)
+        self.ball = tuple(a + b for a, b in zip(self.hero["center"], self.center))
+
+    def occluders(self):
+        name = "09_ornament_polished"
+        pol = self.bufs[name]
+        hw = W.Buf("hardware")
+        lo, hi = self.hero["parts"]["ball"]
+        hw.verts, hw.faces, hw.mats = pol.verts, pol.faces[hi:], pol.mats[hi:]
+        parts = {k: b for k, b in self.bufs.items() if k != name}
+        parts["hardware"] = hw
+        return MEASURE.triangles(self.np, parts, self.center)
+
+    def test_central_zone_clear_288_432_negative(self):
+        """No tree part or hanger crosses a camera ray to the central zone (r <= 0.7 R); an injected needle does."""
+        np = self.np
+        V, T = self.occluders()
+        r = self.hero["radius"]
+        worst = []
+        for f in range(SPEC["frames"], LAST + 1):
+            cam = MEASURE.Camera(W, SPEC, CONTRACT, f, 960, 540)
+            ss = 2 if f > 360 else 4
+            occ, _, n, _ = MEASURE.central_occlusion(np, cam, self.ball, r, V, T, ss)
+            self.assertGreater(n, 100, f)
+            worst.append((occ, f))
+        REPORT["ray_sweep_288_432"] = {"frames": len(worst), "worst_central_occlusion": max(worst)[0],
+                                       "worst_frame": max(worst)[1]}
+        self.assertEqual(max(worst)[0], 0.0)
+        cam = MEASURE.Camera(W, SPEC, CONTRACT, 381, 960, 540)          # a needle across the line of sight
+        eye = np.asarray(cam.eye)
+        q = eye + 0.8 * (np.asarray(self.ball) - eye)
+        right, up = np.asarray(cam.right), np.asarray(cam.up)
+        extra = np.asarray([q - right * 0.01, q + right * 0.01 + up * 0.0008, q + right * 0.01 - up * 0.0008])
+        V2 = np.concatenate([V, extra])
+        T2 = np.concatenate([T, np.asarray([[len(V), len(V) + 1, len(V) + 2]])])
+        occ, _, _, _ = MEASURE.central_occlusion(np, cam, self.ball, r, V2, T2, 2)
+        self.assertGreater(occ, 0.001)
+
+    def test_silhouette_facets_round5_parts(self):
+        """Largest chord sag of the round-5 parts on screen (frames 1..432) stays under a third of a pixel."""
+        np = self.np
+        cams = [MEASURE.Camera(W, SPEC, CONTRACT, f, 960, 540) for f in range(1, LAST + 1)]
+
+        def zoom(pts):
+            P = np.asarray(pts, dtype=np.float64)
+            best = 0.0
+            for cam in cams:
+                k, inside = MEASURE.visible_scale(np, cam, P)
+                if inside.any():
+                    best = max(best, float(k[inside].max()))
+            return best
+        tc = self.center
+        hook = [tuple(a + b for a, b in zip(q, tc)) for q in self.hero["hook"]]
+        eye = [tuple(a + b for a, b in zip(q, tc)) for q in self.hero["eyelet"]]
+        z_ball = zoom([self.ball])
+        sag = {"ball": z_ball * self.hero["radius"] * (1 - math.cos(math.pi / W.HERO_SEGMENTS[0])),
+               "cap_bead": z_ball * W.CAP_BEAD[1] * (1 - math.cos(math.pi / 8)),
+               "hook": zoom(hook) * max(W.HOOK[0] * (1 - math.cos(math.pi / W.WIRE_SIDES)),
+                                        W.HOOK[1] * (1 - math.cos(math.radians(3.0)))),
+               "eyelet": zoom(eye) * max(W.EYELET[0] * (1 - math.cos(math.pi / W.WIRE_SIDES)),
+                                         W.EYELET[1] * (1 - math.cos(math.radians(3.0))))}
+        kz = self.scale["scale_z"]
+        worst_shoot = 0.0
+        for it in self.model["near_items"]:
+            if it.get("carrier"):
+                continue
+            for x, y, z_, r in zip(*zip(*it["line"].points), it["line"].radii):
+                worst_shoot = max(worst_shoot, zoom([(x + tc[0], y + tc[1], z_ * kz + tc[2])]) * r
+                                  * (1 - math.cos(math.pi / it["sides"])))
+        sag["near_shoots"] = worst_shoot
+        car = next(b for b in self.model["branches"] if b.get("carrier"))
+        pts = [(x + tc[0], y + tc[1], z * kz + tc[2]) for x, y, z in car["line"].points]
+        sag["carrier"] = max(zoom([p]) * r * (1 - math.cos(math.pi / car["sides"]))
+                             for p, r in zip(pts, car["line"].radii))
+        bend = 0.0
+        fine = self.model["near_fine"]
+        for t in self.model["near_tufts"]:
+            du = 1.0 / 3.0 if t[-1] in fine else 0.5
+            p = (t[0][0] + tc[0], t[0][1] + tc[1], t[0][2] * kz + tc[2])
+            bend = max(bend, zoom([p]) * t[4] * 1.10 * W.NEAR_BEND[1] * du * du / 4.0)
+        sag["near_needle_bend"] = bend
+        REPORT["silhouette_sag_px"] = {k: round(v, 3) for k, v in sag.items()}
+        for k, v in sag.items():
+            self.assertLess(v, 0.35, k)
 
 
 class FakeBlenderTests(unittest.TestCase):
@@ -1643,11 +1871,55 @@ class FakeBlenderTests(unittest.TestCase):
             self.assertLess(max(p[1] + sc[0] for _, p, sc in inst), W.SNOW_Y_LIMIT)    # no snow indoors
         REPORT["round_trip_frames"] = list(order)
 
+    def test_closeup_sweep_reverse_and_repeat(self):
+        """Round 5: 288..432 forward, then backward, then frames twice: the same lamps and snow."""
+        ctx, made = self.build("home")
+        by = {o.name: o for o in made}
+        snow, bulbs_ob = by["09_snow"], by["09_garland_bulbs"]
+        tree = bulbs_ob.data.materials[0].node_tree
+        em = next(n for n in tree.nodes if n.bl_idname == "ShaderNodeEmission")
+        (curve,) = tree.drivers
+        bulbs = shared()["model"]["bulbs"]
+        picks = [k for k, b in enumerate(bulbs) if b["team"]][:6] + [0, len(bulbs) // 2]
+        sweep = list(range(288, LAST + 1))
+        seen = {}
+        for f in sweep + sweep[::-1] + [365, 365, 381, 381]:
+            light = tuple(shader_value(em.inputs["Strength"], bulbs_ob.data, 12 * k, f, tree) for k in picks)
+            state = (light, run_driver(curve.driver.expression, f))
+            if f in seen:
+                self.assertEqual(seen[f], state, f)
+            seen[f] = state
+        flakes = {}
+        for f in (288, 365, 381, 432, 432, 381, 365, 288):
+            got = snow_instances(snow, f)["instances"]
+            if f in flakes:
+                self.assertEqual(flakes[f], got, f)
+            flakes[f] = got
+        for ob in made:
+            if ob.name != "09_snow":
+                self.assertEqual(ob.drivers, [])                      # the tree itself is still
+        hero = by["09_ornament_polished"]
+        self.assertEqual(tuple(hero["09_hero_center"]), W.hero_ball(SPEC)[0])
+        self.assertEqual(hero["09_hero_radius"], W.hero_ball(SPEC)[1])
+        self.assertAlmostEqual(math.hypot(*hero["09_hero_front"]), 1.0, places=12)
+        REPORT["closeup_sweep_checked_frames"] = len(seen)
+
     def test_materials_and_attributes(self):
         ctx, made = self.build("home")
         by = {o.name: o for o in made}
         needles = by["09_spruce_needles"].data
         self.assertEqual(needles.attributes["09_tint"].domain, "FACE")
+        self.assertEqual(needles.attributes["09_age"].domain, "FACE")
+        self.assertEqual([m.name for m in needles.materials], ["09_needle", "09_needle_near"])
+        self.assertEqual(set(needles.polygons.material_index), {0, 1})
+        near_nt = needles.materials[1].node_tree
+        kinds = {n.bl_idname for n in near_nt.nodes}
+        self.assertTrue({"ShaderNodeBsdfTranslucent", "ShaderNodeLayerWeight", "ShaderNodeMixShader"} <= kinds)
+        self.assertTrue(any(n.bl_idname == "ShaderNodeAttribute" and n.attribute_name == "09_age" for n in near_nt.nodes))
+        wood = by["09_spruce_wood"].data
+        self.assertEqual(wood.attributes["09_young"].domain, "FACE")
+        self.assertTrue(any(n.bl_idname == "ShaderNodeAttribute" and n.attribute_name == "09_young"
+                            for n in wood.materials[0].node_tree.nodes))
         nt = needles.materials[0].node_tree
         bsdf = next(n for n in nt.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
         self.assertIsNotNone(bsdf.inputs["Normal"].link)

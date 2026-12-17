@@ -728,6 +728,298 @@ def chain_mesh(np, w, model, bufs, scale, center=(0.0, 0.0, 0.0)):
     return out
 
 
+def needle_capsule_hits(np, buf, points, radius, mats=None, reach=0.03):
+    """Needle triangles that come closer than ``radius`` to a wire centre line (count, clearance m)."""
+    A, B, C = tri_arrays(np, buf, keep=mats)
+    P = np.asarray(points, dtype=np.float64)
+    lo, hi = P.min(axis=0) - reach, P.max(axis=0) + reach
+    cen = (A + B + C) / 3.0
+    sel = np.nonzero(((cen >= lo) & (cen <= hi)).all(axis=1))[0]
+    best, hits = np.inf, 0
+    if not len(sel):
+        return 0, best
+    samples = []
+    for wa, wb, wc in ((1, 0, 0), (0, 1, 0), (0, 0, 1), (.5, .5, 0), (0, .5, .5), (.5, 0, .5), (1 / 3, 1 / 3, 1 / 3)):
+        samples.append(A[sel] * wa + B[sel] * wb + C[sel] * wc)
+    S = np.stack(samples, axis=1)                         # (m, 7, 3) points on each triangle
+    d_min = np.full(len(sel), np.inf)
+    for a, b in zip(P[:-1], P[1:]):
+        ab = b - a
+        f = np.clip(((S - a) @ ab) / max(ab @ ab, 1e-24), 0, 1)
+        d = np.linalg.norm(S - (a + f[..., None] * ab), axis=-1).min(axis=1)
+        d_min = np.minimum(d_min, d)
+    return int((d_min < radius).sum()), float(d_min.min() - radius)
+
+
+def visible_scale(np, cam, pts, margin=0.0):
+    """Pixels per metre at each point and whether it is inside the image."""
+    P = np.asarray(pts, dtype=np.float64)
+    px, py, depth = cam.project(np, P)
+    inside = (depth > 0.05) & (px >= -margin) & (px <= cam.w + margin) & (py >= -margin) & (py <= cam.h + margin)
+    return np.where(depth > 0.05, cam.k * cam.w / np.maximum(depth, 1e-6), 0.0), inside
+
+
+def central_occlusion(np, cam, ball_center, radius, occ_v, occ_t, ss, zone=0.7):
+    """Share of the central zone (r <= zone of the disc radius) and of the whole disc hidden by geometry."""
+    box, (cx, cy), ray, disc, t = disc_samples(np, cam, ball_center, radius, ss, margin=1.02)
+    x0, y0, x1, y1 = box
+    gy, gx = np.mgrid[0:(y1 - y0) * ss, 0:(x1 - x0) * ss]
+    spx, spy = x0 + (gx + 0.5) / ss, y0 + (gy + 0.5) / ss
+    R = math.tan(math.asin(radius / math.dist(ball_center, cam.eye))) * cam.k * cam.w
+    centre = disc & ((spx - cx) ** 2 + (spy - cy) ** 2 <= (zone * R) ** 2)
+    # only geometry nearer than the far side of the ball can hide it
+    depth = (occ_v - np.asarray(cam.eye)) @ np.asarray(cam.fwd)
+    far = float((np.asarray(ball_center) - np.asarray(cam.eye)) @ np.asarray(cam.fwd)) + radius
+    occ_t = occ_t[depth[occ_t].min(axis=1) < far]
+    _, zbuf = raster(np, cam, occ_v, occ_t, box, ss, depth=True)
+    hidden = disc & (zbuf < t)
+    return (float((hidden & centre).sum() / max(1, centre.sum())), float(hidden.sum() / max(1, disc.sum())),
+            int(centre.sum()), R)
+
+
+def round5_report(np, w, rig, spec, contract, model, bufs, scale, center, frames=(288, 365, 381, 432),
+                  sweep=range(288, 433), width=960):
+    """Round 5 numbers: ray sweep, intersections, chain, staircase, budgets, layer parity."""
+    out = {}
+    hero = model["ornaments"]["polished"]
+    ball_c = tuple(hero["center"][i] + center[i] for i in range(3))
+    r = hero["radius"]
+    name = w.PREFIX + "ornament_polished"
+    pol = bufs[name]
+    lo, hi = hero["parts"]["ball"]
+    sub = {k: b for k, b in bufs.items() if k != name}
+    hw = w.Buf("hardware")
+    hw.verts = pol.verts
+    hw.faces = pol.faces[hi:]
+    hw.mats = pol.mats[hi:]
+    sub["hardware"] = hw
+    occ_v, occ_t = triangles(np, sub, center)
+    tree_v, tree_t = triangles(np, {k: b for k, b in bufs.items() if k != name}, center)
+    # 1. camera rays to the ball, every frame 288..432: the central zone against
+    # everything (tree and the ball's own hanger), the whole disc against the tree
+    rows = []
+    for f in sweep:
+        cam = Camera(rig, spec, contract, f, width, width * 9 // 16)
+        ss = 2 if math.tan(math.asin(r / math.dist(ball_c, cam.eye))) * cam.k * cam.w > 60 else 4
+        c_occ, _, n, R = central_occlusion(np, cam, ball_c, r, occ_v, occ_t, ss)
+        _, d_occ, _, _ = central_occlusion(np, cam, ball_c, r, tree_v, tree_t, ss)
+        rows.append((f, c_occ, d_occ, n, R))
+    worst = max(rows, key=lambda x: (x[1], x[2]))
+    out["sweep"] = {"frames": [sweep[0], sweep[-1]], "count": len(rows),
+                    "central_zone": 0.7, "worst_central": round(worst[1], 6), "worst_central_frame": worst[0],
+                    "worst_disc_by_tree": round(max(x[2] for x in rows), 6),
+                    "worst_disc_frame": max(rows, key=lambda x: x[2])[0],
+                    "samples_min": min(x[3] for x in rows)}
+    # 2. intersections
+    needles = bufs[w.PREFIX + "spruce_needles"]
+    n_ball, c_ball = needle_sphere_hits(np, needles, hero["center"], r)
+    n_hook, c_hook = needle_capsule_hits(np, needles, hero["hook"], w.HOOK[0])
+    n_eye, c_eye = needle_capsule_hits(np, needles, hero["eyelet"], w.EYELET[0])
+    out["intersections"] = {"needles_through_ball": n_ball, "needle_ball_clearance_mm": round(c_ball * 1000, 3),
+                            "needles_through_hook": n_hook, "needle_hook_clearance_mm": round(c_hook * 1000, 3),
+                            "needles_through_eyelet": n_eye, "needle_eyelet_clearance_mm": round(c_eye * 1000, 3)}
+    # 3. chain gaps, and the largest magnification at which each contact is in frame
+    gaps = chain_mesh(np, w, model, bufs, scale)
+    ch = hero["chain"]
+    spots = {"carrier_hook": ch["support_point"],
+             "hook_eyelet": (hero["center"][0], hero["center"][1], hero["center"][2] + r + w.CAP[0] + w.EYELET[2]
+                             + w.EYELET[3] + w.EYELET[1]),
+             "eyelet_cap": (hero["center"][0], hero["center"][1], hero["center"][2] + r + w.CAP[0]),
+             "bead_glass": (hero["center"][0] + w.CAP_BEAD[0], hero["center"][1], hero["cap"][0])}
+    zoom = {}
+    for key, p in spots.items():
+        pw = np.asarray([[p[i] + center[i] for i in range(3)]])
+        best = (0.0, None)
+        for f in sweep:
+            cam = Camera(rig, spec, contract, f, width, width * 9 // 16)
+            k, inside = visible_scale(np, cam, pw)
+            if inside[0] and k[0] > best[0]:
+                best = (float(k[0]), f)
+        zoom[key] = best
+    out["chain"] = {k: {"mesh_mm": round(gaps[k] * 1000, 4), "px_at_max_zoom": round(abs(gaps[k]) * zoom[k][0], 4),
+                        "max_zoom_frame": zoom[k][1], "px_per_mm": round(zoom[k][0] / 1000, 3)}
+                    for k in spots}
+    out["chain"]["hook_into_bark_mm"] = round(gaps["hook_into_bark"] * 1000, 4)
+    out["support_gap_design_mm"] = round(ch["support_gap"] * 1000, 4)
+    # 4. staircase: largest chord sag of each faceted part on screen, frames 1..432 where in frame
+    kz, kr = scale["scale_z"], scale["scale_r"]
+    allf = list(range(1, sweep[-1] + 1))
+    cams = [Camera(rig, spec, contract, f, width, width * 9 // 16) for f in allf]
+
+    def zoom_of(pts):
+        best = 0.0
+        P = np.asarray(pts, dtype=np.float64)
+        for cam in cams:
+            k, inside = visible_scale(np, cam, P)
+            if inside.any():
+                best = max(best, float(k[inside].max()))
+        return best
+
+    def world(pts):
+        return [(x * kr + center[0], y * kr + center[1], z * kz + center[2]) for x, y, z in pts]
+    near_keys = {(it["order"],) + tuple(it["key"]) for it in model.get("near_items", [])}
+    stair = {}
+    stair["ball"] = zoom_of([ball_c]) * r * (1 - math.cos(math.pi / w.HERO_SEGMENTS[0]))
+    stair["cap_bead"] = zoom_of([ball_c]) * w.CAP_BEAD[1] * (1 - math.cos(math.pi / 8))
+    stair["hook_wire"] = zoom_of([tuple(q[i] + center[i] for i in range(3)) for q in hero["hook"]]) * \
+        max(w.HOOK[0] * (1 - math.cos(math.pi / w.WIRE_SIDES)), w.HOOK[1] * (1 - math.cos(math.radians(3.0))))
+    stair["eyelet_wire"] = zoom_of([tuple(q[i] + center[i] for i in range(3)) for q in hero["eyelet"]]) * \
+        max(w.EYELET[0] * (1 - math.cos(math.pi / w.WIRE_SIDES)), w.EYELET[1] * (1 - math.cos(math.radians(3.0))))
+    groups = {"near_shoots": [], "far_wood": [], "carrier": []}
+    for it in model["branches"] + model["twigs"] + model.get("near_small", []):
+        key = (it["order"],) + tuple(it["key"])
+        if it.get("carrier"):
+            g, sides = "carrier", it.get("sides", w.CARRIER_SIDES)
+        elif key in near_keys:
+            g, sides = "near_shoots", it.get("sides", w.SHOOT_SIDES[it["order"]])
+        else:
+            g, sides = "far_wood", {1: 6, 2: 4, 3: 3}[it["order"]]
+        groups[g].append((it, sides))
+    for g, items in groups.items():
+        worst = 0.0
+        for it, sides in items:
+            pts = world(it["line"].points)
+            if g == "far_wood":                 # unchanged since round 4: one bound per branch
+                worst = max(worst, zoom_of(pts) * max(it["line"].radii) * (1 - math.cos(math.pi / sides)))
+                continue
+            for q, rad in zip(pts, it["line"].radii):
+                worst = max(worst, zoom_of([q]) * rad * (1 - math.cos(math.pi / sides)))
+        stair[g] = worst
+    # near needles: the polyline of the bent axis against the true parabola
+    fine = model.get("near_fine", set())
+    bend_px = 0.0
+    for tf in model.get("near_tufts", []):
+        p = world([tf[0]])
+        k = zoom_of(p)
+        du = 1.0 / 3.0 if tf[-1] in fine else 0.5
+        bend_px = max(bend_px, k * tf[4] * 1.12 * w.NEAR_BEND[1] * du * du / 4.0)
+    stair["near_needle_bend"] = bend_px
+    out["staircase_px"] = {k: round(v, 4) for k, v in stair.items()}
+    # 5. budgets of the two layers
+    wood = bufs[w.PREFIX + "spruce_wood"]
+    near_tris = sum(len(f) - 2 for f, m_ in zip(needles.faces, needles.mats) if m_ == 1)
+    far_tris = sum(len(f) - 2 for f, m_ in zip(needles.faces, needles.mats) if m_ == 0)
+    shoot_tris = 0
+    for it, sides in groups["near_shoots"] + groups["carrier"]:
+        n = len(it["line"].points)
+        shoot_tris += 2 * sides * (n - 1) + sides
+    stats = {k: w.mesh_stats(b) for k, b in bufs.items()}
+    out["budget"] = {"near_needles_tris": near_tris, "near_shoot_tris": shoot_tris,
+                     "far_needles_tris": far_tris, "far_wood_tris": stats[w.PREFIX + "spruce_wood"]["tris"] - shoot_tris,
+                     "near_tufts": len(model.get("near_tufts", [])), "far_tufts": len(model["tufts"]) - len(model.get("near_tufts", [])),
+                     "near_branches": len(model.get("near_units", [])), "near_fine_tufts": len(fine),
+                     "total_tris": sum(s["tris"] for s in stats.values()),
+                     "mesh_mb": round(sum(s["data_bytes"] + s["cache_bytes"] for s in stats.values()) / 1e6, 2)}
+    out["ranking_top"] = [[round(L, 1), f, list(k)] for L, f, k in model.get("near_ranking", [])[:w.NEAR_BRANCHES]]
+    # 6. compared frames
+    table = {}
+    for f in frames:
+        cam = Camera(rig, spec, contract, f, width, width * 9 // 16)
+        row = dict(next(({"central_occlusion": round(x[1], 6), "disc_occlusion_by_tree": round(x[2], 6),
+                          "disc_radius_px": round(x[4], 2)} for x in rows if x[0] == f), {}))
+        px, py, d = cam.project(np, np.asarray([ball_c]))
+        row["center_px"] = [round(float(px[0]), 1), round(float(py[0]), 1)]
+        tp = np.asarray([[tf[0][0] * kr + center[0], tf[0][1] * kr + center[1], tf[0][2] * kz + center[2]]
+                         for tf in model["tufts"]])
+        k, inside = visible_scale(np, cam, tp)
+        ln = np.asarray([tf[4] for tf in model["tufts"]]) * k
+        own = np.asarray([tf[-1] in {t[-1] for t in model.get("near_tufts", [])} for tf in model["tufts"]])
+        row["near_tufts_in_frame"] = int((inside & own).sum())
+        row["far_tufts_in_frame"] = int((inside & ~own).sum())
+        row["near_needle_px_median"] = round(float(np.median(ln[inside & own])), 1) if (inside & own).any() else None
+        row["far_blade_px_max"] = round(float(ln[inside & ~own].max()), 1) if (inside & ~own).any() else None
+        hk, hin = visible_scale(np, cam, np.asarray([tuple(q[i] + center[i] for i in range(3)) for q in hero["hook"]]))
+        row["hook_in_frame_share"] = round(float(hin.mean()), 3)
+        row["hook_px_per_mm"] = round(float(hk[hin].max()) / 1000, 3) if hin.any() else None
+        table[f] = row
+    out["frames"] = table
+    return out
+
+
+def layer_parity(np, w, model, seed, samples=40, dirs=18, res=0.00015):
+    """Mean silhouette area of the near needles over the rows they replace, on real near tufts."""
+    import random as _random
+    near = model.get("near_tufts", [])
+    if not near:
+        return None
+    pick = _random.Random(7).sample(near, min(samples, len(near)))
+    ratios = []
+    for tf in pick:
+        a, b = w.Buf("rows"), w.Buf("near")
+        w._needle_rows(a, [tf], seed)
+        w._needles_near(b, [tf], seed)
+        ra = np.mean([_ortho_area(np, a, d, res) for d in _sphere_dirs(np, dirs)])
+        rb = np.mean([_ortho_area(np, b, d, res) for d in _sphere_dirs(np, dirs)])
+        ratios.append(rb / ra)
+    r = np.asarray(ratios)
+    return {"tufts": len(r), "mean": round(float(r.mean()), 3), "p10": round(float(np.percentile(r, 10)), 3),
+            "p90": round(float(np.percentile(r, 90)), 3)}
+
+
+def _sphere_dirs(np, n):
+    i = np.arange(n) + 0.5
+    z = 1 - 2 * i / n
+    rr = np.sqrt(np.maximum(0, 1 - z * z))
+    th = i * math.pi * (3 - math.sqrt(5))
+    return np.stack([rr * np.cos(th), rr * np.sin(th), z], axis=1)
+
+
+def _ortho_area(np, buf, d, res):
+    """Union area (m^2) of a buffer's triangles projected along d (orthographic raster)."""
+    d = d / np.linalg.norm(d)
+    a = np.array([1.0, 0, 0]) if abs(d[0]) < 0.9 else np.array([0, 1.0, 0])
+    u = np.cross(d, a)
+    u /= np.linalg.norm(u)
+    v = np.cross(d, u)
+    V = np.asarray(buf.verts, dtype=np.float64)
+    X, Y = V @ u, V @ v
+    x0, y0 = X.min() - res, Y.min() - res
+    gw, gh = int((X.max() - x0) / res) + 2, int((Y.max() - y0) / res) + 2
+    img = np.zeros((gh, gw), dtype=bool)
+    for f in buf.faces:
+        for i in range(1, len(f) - 1):
+            idx = [f[0], f[i], f[i + 1]]
+            tx, ty = (X[idx] - x0) / res, (Y[idx] - y0) / res
+            lx, hx = max(0, int(tx.min())), min(gw - 1, int(math.ceil(tx.max())))
+            ly, hy = max(0, int(ty.min())), min(gh - 1, int(math.ceil(ty.max())))
+            area = (tx[1] - tx[0]) * (ty[2] - ty[0]) - (tx[2] - tx[0]) * (ty[1] - ty[0])
+            if hx < lx or hy < ly or abs(area) < 1e-12:
+                continue
+            gy, gx = np.mgrid[ly:hy + 1, lx:hx + 1]
+            px, py = gx + 0.5, gy + 0.5
+            s = np.sign(area)
+            w0 = ((tx[1] - tx[0]) * (py - ty[0]) - (ty[1] - ty[0]) * (px - tx[0])) * s
+            w1 = ((tx[2] - tx[1]) * (py - ty[1]) - (ty[2] - ty[1]) * (px - tx[1])) * s
+            w2 = ((tx[0] - tx[2]) * (py - ty[2]) - (ty[0] - ty[2]) * (px - tx[2])) * s
+            img[ly:hy + 1, lx:hx + 1] |= (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
+    return img.sum() * res * res
+
+
+def shoot_readability(np, cam, model, bufs, scale, center, w, ss=2):
+    """Share of the near shoots' image that no needle covers (brown shows between the needles)."""
+    near_keys = {(it["order"],) + tuple(it["key"]) for it in model.get("near_items", [])}
+    kz, kr = scale["scale_z"], scale["scale_r"]
+    shoots = w.Buf("shoots")
+    for it in model.get("near_items", []):
+        if it.get("carrier") or it["order"] == 1:
+            continue
+        w.tube(shoots, it["line"].points, it["line"].radii, it.get("sides", w.SHOOT_SIDES[it["order"]]))
+    shoots.verts = [(x * kr, y * kr, z * kz) for x, y, z in shoots.verts]
+    shoots.mats = [0] * len(shoots.faces)
+    sv, st = triangles(np, {"s": shoots}, center)
+    nv, nt = triangles(np, {"n": bufs[w.PREFIX + "spruce_needles"]}, center)
+    px, py, d = cam.project(np, sv)
+    ok = (d > 0.05) & (px > 0) & (px < cam.w) & (py > 0) & (py < cam.h)
+    if not ok.any():
+        return None
+    box = (max(0, int(px[ok].min())), max(0, int(py[ok].min())), min(cam.w, int(px[ok].max()) + 1),
+           min(cam.h, int(py[ok].max()) + 1))
+    cov, z_s = raster(np, cam, sv, st, box, ss, depth=True)
+    _, z_n = raster(np, cam, nv, nt, box, ss, depth=True)
+    seen = cov & (z_n >= z_s)
+    return round(float(seen.sum() / max(1, cov.sum())), 4)
+
+
 def read_png(np, path, rows=None):
     """Pixels of a non-interlaced 8/16 bit grey, grey+alpha, RGB or RGBA PNG.
 
@@ -837,6 +1129,8 @@ def main(argv=None, module=None, density=None, quiet=False):
     ap.add_argument("--png", type=Path)
     ap.add_argument("--variant", help="density preset of build.VARIANTS, e.g. fat or shoots")
     ap.add_argument("--image", type=Path, help="rendered PNG: medians of the region (see --at)")
+    ap.add_argument("--round5", action="store_true",
+                    help="round 5 report: ray sweep 288..432, intersections, chain, staircase, budgets")
     ap.add_argument("--at", type=float, nargs=3, metavar=("X", "Y", "R"),
                     help="region centre and radius in px of the image (default: frame 279 ball)")
     opt = ap.parse_args(argv)
@@ -897,6 +1191,13 @@ def main(argv=None, module=None, density=None, quiet=False):
     needle_v, needle_t = triangles(np, {needle_name: bufs[needle_name]}, center)
     rough = getattr(w, "HERO_ROUGHNESS", 0.07)
     last = rig.continuity(spec)["marks"]["closeup_last"]
+    if opt.round5:
+        report["round5"] = round5_report(np, w, rig, spec, contract, model, bufs, scale, center,
+                                         frames=tuple(opt.frames), width=opt.width)
+        report["round5"]["layer_parity"] = layer_parity(np, w, model, spec["seed"])
+        report["round5"]["shoot_readable"] = {f: shoot_readability(
+            np, Camera(rig, spec, contract, f, opt.width, opt.width * 9 // 16), model, bufs, scale, center, w)
+            for f in opt.frames if f > spec["frames"]}
     for f in opt.frames:
         cam = Camera(rig, spec, contract, f, opt.width, opt.width * 9 // 16)
         row = ball_metrics(np, cam, ball_c, ball["radius"], occ_v, occ_t, cap_v, cap_t, opt.ss)
