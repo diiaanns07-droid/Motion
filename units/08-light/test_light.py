@@ -1016,50 +1016,68 @@ def _bpy_python():
 
 @unittest.skipUnless(_bpy_python(), "needs Blender 5.2 as a bpy module (set MOTION_BPY_PYTHON); math tests cover the rest")
 class RenderTests(unittest.TestCase):
-    """Real Cycles on the synthetic stand-in (closeup_render.py), small and fast."""
+    """Real Cycles on the synthetic stand-in (closeup_render.py) at the review size 960x540
+    and 8 samples: the round-5 lamps alone, then with a test lamp aimed into the relief."""
 
     @classmethod
     def setUpClass(cls):
         import json
         import tempfile
         cls.tmp = tempfile.TemporaryDirectory()
-        cmd = [_bpy_python(), str(UNIT / "closeup_render.py"), "--out", cls.tmp.name, "--plans", "r5",
-               "--frames", "352", "432", "--samples", "8", "--width", "480", "--aimed", "--repeat"]
-        done = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, timeout=1800)
-        if done.returncode:
-            raise AssertionError(done.stdout[-2000:] + done.stderr[-2000:])
-        data = json.loads((Path(cls.tmp.name) / "measure.json").read_text())
-        cls.rows = {r["frame"]: r for r in data["results"]["r5"]}
-        cls.repeat = data["results"]["r5:repeat"]
-        cls.meta = data["meta"]
+        runs = {"base": ["--frames", "352", "432", "--repeat"], "aimed": ["--frames", "432", "--aimed"]}
+        cls.data = {}
+        for tag, extra in runs.items():
+            cmd = [_bpy_python(), str(UNIT / "closeup_render.py"), "--out", cls.tmp.name, "--plans", "r5",
+                   "--samples", "8", "--width", "960", "--tag", tag] + extra
+            done = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, timeout=1800)
+            if done.returncode:
+                raise AssertionError(done.stdout[-2000:] + done.stderr[-2000:])
+            cls.data[tag] = json.loads((Path(cls.tmp.name) / f"measure-{tag}.json").read_text())["results"]
+        cls.base = {r["frame"]: r for r in cls.data["base"]["r5-base"]}
+        cls.aimed = {r["frame"]: r for r in cls.data["aimed"]["r5-aimed"]}
 
     @classmethod
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def test_light_aimed_at_the_relief_is_found_in_the_render(self):
-        for f, row in self.rows.items():
+    @staticmethod
+    def on_the_relief(stats):
+        """A mirror-visible lamp whose own bright image lies on the relief: peak above 1.0
+        (scene-linear) with more than half of its light in the ball in the protected zones.
+        Room lamps seen only through lit surfaces stay below 0.5 of peak."""
+        return stats["peak"] > 1.0 and stats["protected"] > 0.5
+
+    def test_round5_lamps_keep_off_the_relief_in_the_render(self):
+        glossy = [i["name"] for i in light.plan("home", SPEC) if i["visible_glossy"]]
+        for f, row in self.base.items():
             lamps = row["lamps"]
-            self.assertGreater(lamps["08_test_aimed"]["protected"], 0.8, f"the aimed lamp lights the relief at {f}")
+            self.assertEqual([n for n in glossy if n in lamps and self.on_the_relief(lamps[n])], [], f)
             self.assertLess(lamps["08_ball_rim"]["protected"], 0.02, f)
             self.assertGreater(lamps["08_ball_rim"]["band"], 0.8, f)
             # The warm panel reaches the protected zone only on the sloped relief edges.
             self.assertLess(lamps["08_ball_warm"]["protected"], 0.15, f)
-            for name in ("08_tree_cold", "08_needle_tips", "08_tree_rim"):
-                if name in lamps:
-                    self.assertLess(lamps[name]["peak"], 0.5 * lamps["08_ball_rim"]["peak"], (f, name))
-        self.assertGreater(self.rows[432]["glint"]["08_test_aimed"]["grey_peak"], 245, "the aimed lamp clips")
-        self.assertLess(self.rows[432]["glint"]["08_ball_rim"]["grey_peak"], 250, "the rim line does not")
+            self.assertEqual(row["ball_clipped"], 0.0, f)
+            self.assertEqual(row["core_glare"], 0.0, f)
+            self.assertLess(row["glint"]["08_ball_rim"]["grey_peak"], 250, f)
+
+    def test_light_aimed_at_the_relief_is_found_in_the_render(self):
+        base, aimed = self.base[432], self.aimed[432]
+        self.assertTrue(self.on_the_relief(aimed["lamps"]["08_test_aimed"]), "the same rule finds it")
+        self.assertGreater(aimed["lamps"]["08_test_aimed"]["protected"], 0.8, "its light lands on the relief")
+        self.assertGreater(aimed["core_glare"], base["core_glare"] + 0.01, "glare in the central zone")
+        self.assertLess(aimed["relief"]["upper_contrast"], 0.7 * base["relief"]["upper_contrast"],
+                        "the pattern washes out in the upper third")
 
     def test_reverse_and_repeat_give_the_same_pixels(self):
-        self.assertEqual(sorted(r["frame"] for r in self.repeat), [352, 432])
-        for r in self.repeat:
+        again = self.data["base"]["r5-base:repeat"]
+        self.assertEqual(sorted(r["frame"] for r in again), [352, 432])
+        for r in again:
             self.assertEqual(r["max_abs"], 0, r)
 
     def test_render_matches_the_solver(self):
         rim = {i["name"]: i for i in light.plan("home", SPEC)}["08_ball_rim"]
-        for f, row in self.rows.items():
-            px, py = (c * 2 for c in row["glint"]["08_ball_rim"]["px"])      # 480 -> 960
+        for f, row in self.base.items():
+            px, py = row["glint"]["08_ball_rim"]["px"]
             pred = glint.footprint(f, rim)["centroid_px"]
             self.assertLess(math.hypot(px - pred[0], py - pred[1]), 0.08 * glint.Disc(f).radius_px + 2.0, f)
 

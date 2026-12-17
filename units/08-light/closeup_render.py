@@ -66,6 +66,8 @@ def parse(argv):
     a.add_argument("--keep-exr", action="store_true")
     a.add_argument("--save-blend", action="store_true")
     a.add_argument("--repeat", action="store_true", help="render the frames again in reverse order and compare")
+    a.add_argument("--clip", type=float, default=0.012,
+                   help="camera clip start; core/proof.py uses 0.012, which at 342 lies beyond the facade glass")
     return a.parse_args(argv)
 
 
@@ -409,7 +411,7 @@ def setup(opt):
     cam.sensor_fit = "HORIZONTAL"
     cam.sensor_width = SPEC["camera"]["sensor"]
     cam.lens = SPEC["camera"]["lens"]
-    cam.clip_start = 0.012
+    cam.clip_start = opt.clip
     cam.dof.aperture_blades = 9
     obj = bpy.data.objects.new("check camera", cam)
     scene.collection.objects.link(obj)
@@ -628,6 +630,13 @@ def measure(frame, png_path, exr_path, groups, index_override=None):
                 grey_median=float(np.median(g[core_px])) if core_px.any() else None, px_count=int(core_px.sum()),
                 protected_share=float(l[protected].sum()) / max(1e-12, s))
     out["lamps"] = shares
+    if "08_ball_warm" in groups and f"ViewLayer.Combined_{groups['08_ball_warm']}.R" in ch:
+        lw = lum(rgb(f"Combined_{groups['08_ball_warm']}"))
+        phi = np.degrees(np.arctan2(yn, xn)) % 360.0
+        sector = ball & (phi >= 190.0) & (phi <= 235.0)
+        bins = (0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85)
+        out["warm_profile"] = [float(lw[sector & (rho >= a) & (rho < b)].mean()) if (sector & (rho >= a) & (rho < b)).any()
+                               else None for a, b in zip(bins, bins[1:])]
     if index is not None:
         needles = (index == INDEX["deep"]) | (index == INDEX["tips"])
         near = needles & (rho > 1.05) & (rho < 3.0)
@@ -667,7 +676,7 @@ def relief_contrast(g, mask, core, upper, tile=12):
     shift of the reflection. Glare and clipping are counted on the relief pixels."""
     rel, base = core & (mask > 0.5), core & (mask < 0.02)
     h, w = g.shape
-    diffs, up = [], []
+    diffs, up, clean, glare = [], [], [], 0
     ys, xs = np.nonzero(core)
     if not len(ys):
         return None
@@ -679,11 +688,16 @@ def relief_contrast(g, mask, core, upper, tile=12):
                 gg = g[y0:y0 + tile, x0:x0 + tile]
                 d = float(gg[r].mean() - gg[b].mean())
                 diffs.append(d)
+                if gg[r | b].max() > 200:
+                    glare += 1
+                else:
+                    clean.append(d)
                 if upper[y0:y0 + tile, x0:x0 + tile].mean() > 0.5:
                     up.append(d)
     if not diffs:
         return dict(tiles=0)
     out = dict(tiles=len(diffs), contrast=float(np.median(np.abs(diffs))), signed=float(np.median(diffs)),
+               clean_contrast=float(np.median(np.abs(clean))) if clean else None, glare_tiles=glare / len(diffs),
                grey_relief=float(np.median(g[rel])), grey_base=float(np.median(g[base])),
                relief_glare=float((g[rel] > 200).mean()), relief_clipped=float((g[core & (mask > 0.02)] >= 250).mean()))
     if up:
@@ -786,7 +800,7 @@ def run(opt):
             print("REPEAT", tag, json.dumps(again), flush=True)
             results[tag + ":repeat"] = again
         results[tag] = rows
-    meta = dict(samples=opt.samples, width=opt.width, seed=opt.seed, base=opt.base, relief=not opt.no_relief,
+    meta = dict(samples=opt.samples, width=opt.width, seed=opt.seed, base=opt.base, relief=not opt.no_relief, clip=opt.clip,
                 aimed=opt.aimed, blender=bpy.app.version_string, exposure=CONT["exposure_ev"],
                 look="AgX - Medium High Contrast", camera="core/extension.py" if check.EXTENSION else "brief formula")
     path = out / ("measure" + (("-" + opt.tag) if opt.tag else "") + ".json")
