@@ -42,6 +42,34 @@ SOURCES = ("measured", "CTBUH", "OSM", "estimate")   # rank for equal heights on
 OUTSIDE = -1
 LIBRARY = {"wall": "concrete", "roof": "concrete", "frame": "aluminum", "belt": "stone"}
 
+# Facade detail is built only when facade=... is passed explicitly; these are its defaults.
+FACADE = dict(bay=1.5,       # target pitch of one pane plus one mullion along the facade (m)
+              floor=3.6,     # floor height from the ground line z=0 (m)
+              mullion=0.08,  # thin frame between panes (m)
+              sill=0.9,      # solid band under the glass of every floor (m)
+              head=0.4,      # solid band over the glass (m)
+              recess=0.15,   # glass set back into the wall at the relief level (m); reveals join it
+              pier=0.8,      # solid wall kept at each corner of a ring edge (m)
+              parapet=1.0,   # solid band under the roof line (m)
+              base=1,        # lowest floors kept solid
+              belt=0,        # every n-th floor is a solid belt instead of glass (0: none)
+              labels=None,   # only structures with these labels get the facade (None: all)
+              lod=None)      # force "body", "bands" or "relief"; None: chosen once for the drive
+LODS = ("body", "bands", "relief")
+MIN_PANE, MIN_MULLION, MIN_GAP, EDGE_MARGIN = 0.3, 0.02, 0.1, 0.05
+RELIEF_PX = 1.5               # recess or mullion at least this many px at the nearest point: relief
+FOCAL_PX = 1920 * 32 / 36     # the contract lens (32 mm on 36 mm) on a 1920 px frame
+TRI_BUDGET = 2_000_000        # estimated before any mesh; farthest relief buildings fall back to bands
+
+# Photo cameras of measured facades: [east, north, azimuth_deg, focal_px, horizon_px, tilt_deg].
+# azimuth: clockwise from north (+y) towards east (+x); horizon_px: row of the horizon below the
+# principal point (image centre), so the pitch is atan(horizon_px / focal_px), up when positive;
+# tilt: roll about the optical axis, counter-clockwise seen from behind the camera.
+EYE_Z = 1.6                   # camera height above the ground line when the record has none (m)
+W_NEAR = 0.1                  # optical plane clearance (m): samples nearer than this are behind it
+DEFAULT_FOV = 60.0            # horizontal field (deg, 4:3) assumed when view["image_px"] is absent
+SAMPLE_STEP = 3.0             # visibility samples on a wall about every 3 m, at least 2 x 2
+
 
 class DistrictError(RuntimeError):
     pass
@@ -834,7 +862,8 @@ class _Part:
     """Triangles of one building: vertices shared by key, UV on face corners."""
 
     def __init__(self):
-        self.key, self.verts, self.faces, self.uv, self.role, self.slot = {}, [], [], [], [], []
+        self.key, self.verts, self.faces, self.uv, self.role, self.slot, self.bay = {}, [], [], [], [], [], []
+        self.wall, self.current = [], -1                  # the wall each face belongs to (-1: roof, bottom)
 
     def vert(self, key, pos):
         i = self.key.get(key)
@@ -843,12 +872,29 @@ class _Part:
             self.verts.append(pos)
         return i
 
-    def tri(self, corners, role, slot):
-        """corners: three (key, position, uv)."""
-        self.faces.append(tuple(self.vert(k, p) for k, p, _ in corners))
-        self.uv.extend(uv for _, _, uv in corners)
+    def tri(self, corners, role, slot, bay=None):
+        """corners: three (key, position, uv, ...); bay: optional three (u, v) of the band UV map."""
+        self.faces.append(tuple(self.vert(c[0], c[1]) for c in corners))
+        self.uv.extend(c[2] for c in corners)
+        self.bay.extend(bay or ((0.0, 0.0),) * 3)
         self.role.append(role)
         self.slot.append(slot)
+        self.wall.append(self.current)
+
+    def poly(self, corners, role, slot, centre=None, bay=None):
+        """A convex planar polygon given counter-clockwise from outside; a fan from `centre` (a
+        corner tuple strictly inside) when it has more than four corners, so collinear corners on
+        its sides stay corners of the triangles."""
+        n = len(corners)
+        bay = bay or [(0.0, 0.0)] * n
+        if n <= 4:
+            for i in range(1, n - 1):
+                self.tri([corners[0], corners[i], corners[i + 1]], role, slot, [bay[0], bay[i], bay[i + 1]])
+            return
+        cb = (sum(b[0] for b in bay) / n, sum(b[1] for b in bay) / n)
+        for i in range(n):
+            j = (i + 1) % n
+            self.tri([centre, corners[i], corners[j]], role, slot, [cb, bay[i], bay[j]])
 
 
 def _perimeter(ring):
@@ -873,6 +919,308 @@ def _facade_s(ring, per, edge, p, q):
     return out
 
 
+# ------------------------------------------------------------------ facade detail (explicit only)
+def facade_params(facade, report=None):
+    """Explicit facade parameters merged over FACADE, or None (body only) for an empty value."""
+    report = [] if report is None else report
+    if not facade:
+        return None
+    if not isinstance(facade, dict):
+        report.append("facade ignored: expected a dict of parameters")
+        return None
+    f = dict(FACADE)
+    f.update({k: v for k, v in facade.items() if k in FACADE and v is not None})
+    for key in ("bay", "floor", "mullion", "sill", "head", "recess", "pier", "parapet", "base", "belt"):
+        value = _num(f[key])
+        if value is None or value < 0:
+            report.append("facade ignored: %s must be a number >= 0" % key)
+            return None
+        f[key] = value
+    f["base"], f["belt"] = int(f["base"]), int(f["belt"])
+    f["mullion"] = max(f["mullion"], MIN_MULLION)
+    f["head"] = max(f["head"], MIN_GAP - f["sill"])
+    f["bay"] = max(f["bay"], MIN_PANE + f["mullion"])
+    if f["floor"] < f["sill"] + f["head"] + MIN_PANE:
+        report.append("facade ignored: floor %.2f m leaves no glass between sill and head" % f["floor"])
+        return None
+    if f["lod"] not in (None,) + LODS:
+        report.append("facade lod %r unknown; chosen per building instead" % (f["lod"],))
+        f["lod"] = None
+    f["labels"] = None if f["labels"] is None else {str(x) for x in f["labels"]}
+    return f
+
+
+def _columns(length, f):
+    """Panes along one ring edge of `length` m: [(start, end)] from its first corner, and the pitch.
+
+    The pitch is fitted so that a whole number of bays fills the edge between the corner piers."""
+    span, m = length - 2 * f["pier"], f["mullion"]
+    n = int(round((span + m) / f["bay"])) if span > 0 else 0
+    while n > 0 and (span + m) / n - m < MIN_PANE:
+        n -= 1
+    if n <= 0:
+        return [], None
+    p = (span + m) / n
+    return [(f["pier"] + i * p, f["pier"] + i * p + p - m) for i in range(n)], p
+
+
+def _rows(height, f):
+    """Glass rows (and belts every `belt` floors) of one building, from the ground line z=0."""
+    rows, j = [], f["base"]
+    while f["floor"] > 0 and (j + 1) * f["floor"] <= height - f["parapet"] + 1e-9:
+        kind = "belt" if f["belt"] and (j + 1) % f["belt"] == 0 else "glass"
+        rows.append((j * f["floor"] + f["sill"], (j + 1) * f["floor"] - f["head"], kind))
+        j += 1
+    return rows
+
+
+def _seg_dist2(p, q, a, b):
+    """Squared plan distance between segments p-q and a-b (floats)."""
+    def pt(x, s0, s1):
+        dx, dy = s1[0] - s0[0], s1[1] - s0[1]
+        den = dx * dx + dy * dy
+        t = 0.0 if den == 0 else max(0.0, min(1.0, ((x[0] - s0[0]) * dx + (x[1] - s0[1]) * dy) / den))
+        return (s0[0] + t * dx - x[0]) ** 2 + (s0[1] + t * dy - x[1]) ** 2
+    d1, d2 = _orient(p, q, a), _orient(p, q, b)
+    d3, d4 = _orient(a, b, p), _orient(a, b, q)
+    if ((d1 > 0 > d2) or (d1 < 0 < d2)) and ((d3 > 0 > d4) or (d3 < 0 < d4)):
+        return 0.0
+    return min(pt(a, p, q), pt(b, p, q), pt(p, a, b), pt(q, a, b))
+
+
+def _clip_depth(poly, bound, above):
+    """The part of a plan polygon given as (s, d) points with d >= bound (above) or d <= bound."""
+    out = []
+    for k, q in enumerate(poly):
+        r = poly[(k + 1) % len(poly)]
+        q_in = q[1] >= bound if above else q[1] <= bound
+        r_in = r[1] >= bound if above else r[1] <= bound
+        if q_in:
+            out.append(q)
+        if q_in != r_in:
+            t = (bound - q[1]) / (r[1] - q[1])
+            out.append((q[0] + t * (r[0] - q[0]), bound))
+    return out
+
+
+def _blocked(w, walls, grid, depth):
+    """s-intervals of wall w where no pane may be set back.
+
+    Every other wall o owns a recess region: its segment swept `depth` into the body. Where that
+    region (or the wall itself) enters the strip of w (depth plus a margin inward), a recess of w
+    could meet the recess of o at a corner, cut through a thin part or an acute corner, or come
+    through the facing wall; the s-range of the overlap, widened by the margin, is blocked."""
+    (ux, uy), (tx, ty), (nx, ny) = w["xy_u"], w["t"], w["n"]
+    margin = w["margin"]
+    lim = depth + margin
+    out = []
+    for i in sorted({i for cell in w["cells"] for i in grid.get(cell, ())}):
+        o = walls[i]
+        if o is w:
+            continue
+        (ax, ay), (bx, by), (mx, my) = o["xy_u"], o["xy_v"], o["n"]
+        quad = [(ax, ay), (bx, by), (bx + depth * mx, by + depth * my), (ax + depth * mx, ay + depth * my)]
+        poly = [((px - ux) * tx + (py - uy) * ty, (px - ux) * nx + (py - uy) * ny) for px, py in quad]
+        poly = _clip_depth(_clip_depth(poly, 0.0, True), lim, False)
+        if poly:
+            out.append((min(q[0] for q in poly) - margin, max(q[0] for q in poly) + margin))
+    return out
+
+
+def _lods(f, recs, walls, view, roads, origin, report):
+    """One level of detail per building for the whole drive: never per frame, never per stage."""
+    lod = {k: "body" for k in range(len(recs))}
+    if f is None:
+        return lod, {}
+    chosen = [k for k in lod if f["labels"] is None or recs[k]["label"] in f["labels"]]
+    if f["lod"]:
+        lod.update({k: f["lod"] for k in chosen})
+        return lod, {}
+    path = _drive(view, roads, origin, report)
+    if not path:
+        lod.update({k: "bands" for k in chosen})
+        report.append("facade: no drive path, bands for all %d buildings" % len(chosen))
+        return lod, {}
+    focal = _num((view or {}).get("focal_px")) or FOCAL_PX
+    size = max(f["recess"], f["mullion"])
+    near = {}
+    for w in walls:
+        if w["k"] in chosen:
+            d2 = min(_seg_dist2(w["xy_u"], w["xy_v"], a, b) for a, b in zip(path, path[1:] or path))
+            near[w["k"]] = min(near.get(w["k"], float("inf")), d2)
+    for k in chosen:
+        d = math.sqrt(near.get(k, float("inf")))
+        lod[k] = "relief" if d < float("inf") and size * focal / max(d, 1.0) >= RELIEF_PX else "bands"
+    return lod, {k: math.sqrt(v) for k, v in near.items()}
+
+
+def _drive(view, roads, origin, report):
+    """The camera drive in local plan metres: view["path"] points, or the road named view["road"]."""
+    view = view or {}
+    pts = view.get("path")
+    if pts is None and view.get("road") is not None:
+        for road in roads or ():
+            if isinstance(road, (list, tuple)) and len(road) >= 3 and str(road[0]) == str(view["road"]):
+                pts = road[2]
+        if pts is None:
+            report.append("facade: road %r not found" % (view["road"],))
+    out = []
+    for p in pts or ():
+        x = _num(p[0]) if isinstance(p, (list, tuple)) and len(p) >= 2 else None
+        y = _num(p[1]) if x is not None else None
+        if y is not None:
+            out.append((x - origin[0], y - origin[1]))
+    return out
+
+
+# ------------------------------------------------------------------ photo projection
+def cameras(data, view=None, origin=(0.0, 0.0), report=None):
+    """Photo cameras in the local frame: position, basis (right, up, forward), focal and image size.
+
+    Homogeneous texture coordinates of a point X are (a, b, w) = (f x_c, -f y_c, z_c) with
+    (x_c, y_c, z_c) its coordinates in the camera frame: linear in X, so they interpolate exactly
+    across a planar triangle, and a/w, b/w are pixels right and down of the principal point."""
+    report = [] if report is None else report
+    recs = data.get("cameras") if isinstance(data, dict) else None
+    view = view or {}
+    sizes = view.get("image_px")
+    out = []
+    for k, rec in enumerate(recs or ()):
+        vals = [_num(v) for v in rec[:6]] if isinstance(rec, (list, tuple)) and len(rec) >= 6 else None
+        if not vals or None in vals or vals[3] <= 0:
+            report.append("camera %d skipped: expected [east, north, azimuth, focal_px, horizon_px, tilt]" % k)
+            out.append(None)
+            continue
+        east, north, az, f, horizon, tilt = vals
+        z = _num(rec[6]) if len(rec) > 6 else None
+        size = sizes[k] if isinstance(sizes, (list, tuple)) and sizes and isinstance(sizes[0], (list, tuple)) else sizes
+        if isinstance(size, (list, tuple)) and len(size) == 2 and all((_num(s) or 0) > 0 for s in size):
+            width, height = float(size[0]), float(size[1])
+        else:
+            width = 2 * f * math.tan(math.radians(DEFAULT_FOV / 2))
+            height = 0.75 * width
+        a, pitch, roll = math.radians(az), math.atan2(horizon, f), math.radians(tilt)
+        fwd = (math.cos(pitch) * math.sin(a), math.cos(pitch) * math.cos(a), math.sin(pitch))
+        r0 = (math.cos(a), -math.sin(a), 0.0)
+        u0 = _cross3(r0, fwd)
+        right = tuple(math.cos(roll) * r0[i] + math.sin(roll) * u0[i] for i in range(3))
+        up = tuple(-math.sin(roll) * r0[i] + math.cos(roll) * u0[i] for i in range(3))
+        out.append(dict(index=k, pos=(east - origin[0], north - origin[1], EYE_Z if z is None else z),
+                        right=right, up=up, fwd=fwd, f=f, width=width, height=height))
+    return out
+
+
+def project(cam, p):
+    """(a, b, w) of point p for camera cam; a/w, b/w only where w > W_NEAR (in front of the plane)."""
+    d = tuple(p[i] - cam["pos"][i] for i in range(3))
+    xc = sum(d[i] * cam["right"][i] for i in range(3))
+    yc = sum(d[i] * cam["up"][i] for i in range(3))
+    zc = sum(d[i] * cam["fwd"][i] for i in range(3))
+    return cam["f"] * xc, -cam["f"] * yc, zc
+
+
+def _occluded(cam, p, walls, own, grid):
+    """The segment camera -> p crosses a wall of the body within its height range (2.5D test)."""
+    c = cam["pos"]
+    dx, dy, dz = p[0] - c[0], p[1] - c[1], p[2] - c[2]
+    for i in _ray_walls(grid, c, p):
+        w = walls[i]
+        if w is own:
+            continue
+        (ax, ay), (bx, by) = w["xy_u"], w["xy_v"]
+        ex, ey = bx - ax, by - ay
+        den = dx * ey - dy * ex
+        if den == 0:
+            continue
+        t = ((ax - c[0]) * ey - (ay - c[1]) * ex) / den
+        s = ((ax - c[0]) * dy - (ay - c[1]) * dx) / den
+        if 1e-9 < t < 1 - 1e-6 and 0 <= s <= 1 and w["lo"] < c[2] + t * dz < w["hi"]:
+            return True
+    return False
+
+
+def _ray_walls(grid, a, b, cell=8.0):
+    """Wall indices in the 8 m buckets along the plan segment a-b, clipped to the buckets in use
+    (a camera far outside the district costs no more than one inside it)."""
+    if not grid:
+        return []
+    keys = grid.keys()
+    x0, x1 = (min(k[0] for k in keys) - 1) * cell, (max(k[0] for k in keys) + 2) * cell
+    y0, y1 = (min(k[1] for k in keys) - 1) * cell, (max(k[1] for k in keys) + 2) * cell
+    t0, t1 = 0.0, 1.0
+    for p, d, lo, hi in ((a[0], b[0] - a[0], x0, x1), (a[1], b[1] - a[1], y0, y1)):
+        if d == 0:
+            if not lo <= p <= hi:
+                return []
+            continue
+        ta, tb = (lo - p) / d, (hi - p) / d
+        t0, t1 = max(t0, min(ta, tb)), min(t1, max(ta, tb))
+    if t0 > t1:
+        return []
+    a, b = (a[0] + t0 * (b[0] - a[0]), a[1] + t0 * (b[1] - a[1])), (a[0] + t1 * (b[0] - a[0]), a[1] + t1 * (b[1] - a[1]))
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    steps = int(max(abs(dx), abs(dy)) / (cell / 2)) + 1
+    found = set()
+    for k in range(steps + 1):
+        cx, cy = int((a[0] + dx * k / steps) // cell), int((a[1] + dy * k / steps) // cell)
+        for gx in (cx - 1, cx, cx + 1):
+            for gy in (cy - 1, cy, cy + 1):
+                found.update(grid.get((gx, gy), ()))
+    return sorted(found)
+
+
+def _known(walls, recs, cams, report):
+    """Camera index for every wall of a measured structure that one photo shows whole and unhidden.
+
+    A wall is known only if it faces the camera, no visibility sample above the ground is hidden by
+    the body, and at least one sample lies in front of the optical plane inside the image; the
+    rest of the frustum and the optical plane are clipped exactly per shading sample by the
+    material. Back and side walls the photos do not show stay unknown; nothing is copied around."""
+    known = {}
+    cams = [c for c in cams if c is not None]
+    if not cams:
+        return known
+    grid = {}
+    for w in walls:
+        (xu, yu), (xv, yv) = w["xy_u"], w["xy_v"]
+        for gx in range(int(min(xu, xv) // 8), int(max(xu, xv) // 8) + 1):
+            for gy in range(int(min(yu, yv) // 8), int(max(yu, yv) // 8) + 1):
+                grid.setdefault((gx, gy), []).append(w["id"])
+    for w in walls:
+        if recs[w["k"]]["source"] != "measured" or w["hi"] <= 0.0:
+            continue
+        lo = max(w["lo"], 0.0)
+        ns = max(2, min(12, int(w["length"] / SAMPLE_STEP) + 1))
+        nz = max(2, min(12, int((w["hi"] - lo) / SAMPLE_STEP) + 1))
+        (ux, uy), (tx, ty) = w["xy_u"], w["t"]
+        out_n = (ty, -tx)
+        samples = [(ux + tx * w["length"] * (i + 0.5) / ns, uy + ty * w["length"] * (i + 0.5) / ns,
+                    lo + (w["hi"] - lo) * (j + 0.5) / nz) for i in range(ns) for j in range(nz)]
+        best = None
+        for cam in cams:
+            c = cam["pos"]
+            mid = ((w["xy_u"][0] + w["xy_v"][0]) / 2, (w["xy_u"][1] + w["xy_v"][1]) / 2)
+            if (c[0] - mid[0]) * out_n[0] + (c[1] - mid[1]) * out_n[1] <= 0:
+                continue                                   # the wall turns its back on the camera
+            framed, depth = 0, 0.0
+            for p in samples:
+                if _occluded(cam, p, walls, w, grid):
+                    framed = -1
+                    break
+                a, b, z = project(cam, p)
+                if z > W_NEAR and abs(a / z) <= cam["width"] / 2 and abs(b / z) <= cam["height"] / 2:
+                    framed += 1
+                    depth += z
+            if framed > 0:
+                score = (framed / len(samples), framed / depth * cam["f"])
+                if best is None or score > best[0]:
+                    best = (score, cam["index"])
+        if best is not None:
+            known[w["id"]] = best[1]
+    report.append("photo: %d walls of measured structures known from %d cameras" % (len(known), len(cams)))
+    return known
+
+
 def _ladder(left, right):
     """Triangles between two vertical chains (z ascending, same ends), counter-clockwise in (s, z)."""
     out, i, j = [], 0, 0
@@ -886,7 +1234,118 @@ def _ladder(left, right):
     return out
 
 
-def _body(recs, rings, below, report, exact=False):
+def _plain_wall(part, w, stack, XY):
+    """A wall without detail: a ladder between its two vertical chains (every meeting height)."""
+    u, v, lo, hi = w["u"], w["v"], w["lo"], w["hi"]
+    su, sv = w["s"]
+    left = [(z, u, su) for z in [lo] + sorted(z for z in stack[u] if lo < z < hi) + [hi]]
+    right = [(z, v, sv) for z in [lo] + sorted(z for z in stack[v] if lo < z < hi) + [hi]]
+    for tri in _ladder(left, right):
+        part.tri([((n, z), (XY[n][0], XY[n][1], z), (s, z)) for z, n, s in tri], "wall", "wall")
+
+
+def _quad(part, corners, want, role, slot):
+    """Two triangles of a planar quad, turned so that its normal follows `want`."""
+    a, b, c = (x[1] for x in corners[:3])
+    n = _cross3(tuple(b[i] - a[i] for i in range(3)), tuple(c[i] - a[i] for i in range(3)))
+    if sum(n[i] * want[i] for i in range(3)) < 0:
+        corners = corners[::-1]
+    part.tri([corners[0], corners[1], corners[2]], role, slot)
+    part.tri([corners[0], corners[2], corners[3]], role, slot)
+
+
+def _cross3(p, q):
+    return p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]
+
+
+def _detail_wall(part, w, f, lod, stack, XY):
+    """Horizontal bands over the whole wall: glass rows (panes with mullions and piers, recessed
+    with reveals at relief, one flush ribbon at bands), belts and solid spandrels. Every band edge
+    carries the cuts of both neighbouring bands and every side carries the vertical stack, so no
+    vertex lies on another triangle's edge. Detail only goes into the body: the silhouette and the
+    roof line stay those of the plain wall."""
+    u, v, lo, hi, L, wid = w["u"], w["v"], w["lo"], w["hi"], w["length"], w["id"]
+    (ux, uy), (tx, ty), (nx, ny) = w["xy_u"], w["t"], w["n"]
+    su, sv = w["s"]
+    depth = f["recess"] if lod == "relief" else 0.0
+    e0, sign = w["edge_s"][0], (1.0 if w["forward"] else -1.0)
+
+    def U(s):
+        return su + (sv - su) * s / L
+
+    def V(s, z, d=0.0, uv=None):
+        if d == 0.0 and s == 0.0:
+            return (u, z), (XY[u][0], XY[u][1], z), uv or (su, z), s, z
+        if d == 0.0 and s == L:
+            return (v, z), (XY[v][0], XY[v][1], z), uv or (sv, z), s, z
+        return ("w", wid, s, z, d), (ux + s * tx + d * nx, uy + s * ty + d * ny, z), uv or (U(s), z), s, z
+
+    def bay(s, z, z0, z1):
+        return ((e0 + sign * s - f["pier"]) / w["pitch"], (z - z0) / (z1 - z0))
+
+    def side(node, z0, z1):
+        return sorted(z for z in stack[node] if z0 < z < z1)
+
+    kinds = {(z0, z1): kind for z0, z1, kind in w["rows"]}
+    levels = sorted({lo, hi} | {z for z0, z1, _ in w["rows"] for z in (z0, z1)})
+    bands = [(levels[i], levels[i + 1], kinds.get((levels[i], levels[i + 1]), "plain")) for i in range(len(levels) - 1)]
+    cols = w["cols"]
+    panes = cols if lod == "relief" else ([(cols[0][0], cols[-1][1])] if cols else [])
+    cuts = sorted({s for p in panes for s in p})
+    glass = [kind == "glass" and bool(panes) for _, _, kind in bands]
+
+    def line(i):
+        """s positions on level i: the wall ends and the cuts of a glass band above or below."""
+        on = (i > 0 and glass[i - 1]) or (i < len(bands) and glass[i])
+        return [0.0] + (cuts if on else []) + [L]
+
+    def outline(a, b, z0, z1, bottom, top):
+        pts = [V(s, z0) for s in bottom]
+        pts += [V(L, z) for z in side(v, z0, z1)] if b == L else []
+        pts += [V(s, z1) for s in reversed(top)]
+        pts += [V(0.0, z) for z in reversed(side(u, z0, z1))] if a == 0.0 else []
+        return pts
+
+    for i, (z0, z1, kind) in enumerate(bands):
+        if not glass[i]:
+            pts = outline(0.0, L, z0, z1, line(i), line(i + 1))
+            centre = V(L / 2, (z0 + z1) / 2) if len(pts) > 4 else None
+            part.poly(pts, "belt" if kind == "belt" else "wall", "belt" if kind == "belt" else "wall", centre)
+            continue
+        bounds = [0.0] + cuts + [L]
+        for a, b in zip(bounds, bounds[1:]):
+            if (a, b) not in panes:
+                pts = outline(a, b, z0, z1, [a, b], [a, b])
+                centre = V((a + b) / 2, (z0 + z1) / 2) if len(pts) > 4 else None
+                slot = "frame" if 0.0 < a and b < L else "wall"
+                part.poly(pts, "mullion" if slot == "frame" else "wall", slot, centre)
+                continue
+            if depth <= 0.0:
+                corners = [V(a, z0), V(b, z0), V(b, z1), V(a, z1)]
+                if lod == "relief":
+                    part.poly(corners, "glass", "glass")
+                else:
+                    part.poly(corners, "band", "band", bay=[bay(c[3], c[4], z0, z1) for c in corners])
+                continue
+            part.poly([V(a, z0, depth), V(b, z0, depth), V(b, z1, depth), V(a, z1, depth)], "glass", "glass")
+            for z, want in ((z0, (0.0, 0.0, 1.0)), (z1, (0.0, 0.0, -1.0))):
+                _quad(part, [V(a, z), V(b, z), V(b, z, depth, (U(b), z + depth)), V(a, z, depth, (U(a), z + depth))],
+                      want, "reveal", "frame")
+            for s, want in ((a, (tx, ty, 0.0)), (b, (-tx, -ty, 0.0))):
+                _quad(part, [V(s, z0), V(s, z1), V(s, z1, depth, (U(s) + depth, z1)), V(s, z0, depth, (U(s) + depth, z0))],
+                      want, "reveal", "frame")
+
+
+def _estimate(w, lod):
+    """Triangles a detailed wall will take, counted from its layout before any mesh exists."""
+    rows = len(w["rows"])
+    n = len(w["cols"])
+    if lod == "relief":
+        return rows * (12 * n + 4) + (rows + 1) * (4 * n + 6)
+    return rows * 6 + (rows + 1) * 10
+
+
+def _body(recs, rings, below, report, exact=False, fac=None, view=None, roads=None, origin=(0.0, 0.0), cams=()):
     pieces, loops, origin_of, noding = _noding(rings, report, exact)
     ov = Overlay(pieces)
     P = ov.pts
@@ -951,15 +1410,93 @@ def _body(recs, rings, below, report, exact=False):
                 x = nb[x]
             loops.setdefault(reg(ov.left[h]), []).append(loop)
 
-    # vertical stacks: every height that meets at a plan vertex
-    stack = [set() for _ in P]
-    for h in range(nh):
-        stack[ov.org[h]].add(height(ov.left[h]))
-
     XY = [(float(Fraction(p[0], QDEN)), float(Fraction(p[1], QDEN))) for p in P]
     parts = {}
     per = [_perimeter(r) for r in rings]
     stats = Counter()
+
+    # walls: one per overlay edge with a height step, owned by the higher side
+    walls = []
+    for h in range(0, nh, 2):
+        zl, zr = height(ov.left[h]), height(ov.left[h + 1])
+        if zl == zr:
+            continue
+        hi_he = h if zl > zr else h + 1
+        k = owner[ov.left[hi_he]]
+        u, v = ov.org[hi_he], ov.dst(hi_he)
+        refs = sorted(e for kk, e in origin_of.get((P[u], P[v]) if P[u] < P[v] else (P[v], P[u]), ()) if kk == k)
+        (xu, yu), (xv, yv) = XY[u], XY[v]
+        length = math.hypot(xv - xu, yv - yu)
+        t = ((xv - xu) / length, (yv - yu) / length)
+        w = dict(id=len(walls), u=u, v=v, lo=min(zl, zr), hi=max(zl, zr), k=k, edge=refs[0] if refs else None,
+                 xy_u=XY[u], xy_v=XY[v], length=length, t=t, n=(-t[1], t[0]), rows=[], cols=[])
+        if refs:
+            w["s"] = _facade_s(rings[k], per[k][0], refs[0], P[u], P[v])
+            w["edge_s"] = tuple(x - per[k][0][refs[0]] for x in w["s"])
+            w["forward"] = w["edge_s"][1] >= w["edge_s"][0]
+        else:
+            w["s"], w["edge_s"], w["forward"] = (0.0, length), (0.0, length), True
+            stats["walls_off_ring"] += 1
+        walls.append(w)
+
+    # facade layout, decided once for the drive and estimated before any mesh exists
+    lod, near = _lods(fac, recs, walls, view, roads, origin, report)
+    if fac is not None:
+        grid = {}
+        for w in walls:
+            (xu, yu), (xv, yv), (nx_, ny_) = w["xy_u"], w["xy_v"], w["n"]
+            d = 2 * fac["recess"] + 2 * max(fac["mullion"], EDGE_MARGIN)
+            xs, ys = (xu, xv, xu + d * nx_, xv + d * nx_), (yu, yv, yu + d * ny_, yv + d * ny_)
+            w["margin"] = max(fac["mullion"], EDGE_MARGIN)
+            w["cells"] = {(gx, gy) for gx in range(int(min(xs) // 8), int(max(xs) // 8) + 1)
+                          for gy in range(int(min(ys) // 8), int(max(ys) // 8) + 1)}
+            for c in w["cells"]:
+                grid.setdefault(c, []).append(w["id"])
+        layout, rows_of = {}, {}
+        for w in walls:
+            k, e = w["k"], w["edge"]
+            if lod[k] == "body" or e is None:
+                continue
+            ring = rings[k]
+            if (k, e) not in layout:
+                a, b = ring[e], ring[(e + 1) % len(ring)]
+                layout[(k, e)] = _columns(math.hypot(b[0] - a[0], b[1] - a[1]) * Q, fac)
+            if k not in rows_of:
+                rows_of[k] = _rows(recs[k]["height"], fac)
+            cols, w["pitch"] = layout[(k, e)]
+            blocked = _blocked(w, walls, grid, fac["recess"]) if lod[k] == "relief" and fac["recess"] > 0 else []
+            a0 = w["edge_s"][0]
+            local = []
+            for c0, c1 in cols:
+                l0, l1 = (c0 - a0, c1 - a0) if w["forward"] else (a0 - c1, a0 - c0)
+                if l0 >= w["margin"] and l1 <= w["length"] - w["margin"] and \
+                        not any(b0 < l1 and l0 < b1 for b0, b1 in blocked):
+                    local.append((l0, l1))
+            w["cols"] = sorted(local)
+            w["rows"] = [(z0, z1, kind) for z0, z1, kind in rows_of[k]
+                         if z0 >= w["lo"] + EDGE_MARGIN and z1 <= w["hi"] - EDGE_MARGIN and (kind == "belt" or local)]
+            stats["blocked_panes"] += len(cols) - len(local) if lod[k] == "relief" else 0
+        estimate = Counter()
+        for w in walls:
+            if w["rows"]:
+                estimate[w["k"]] += _estimate(w, lod[w["k"]])
+        total = sum(estimate.values())
+        for k in sorted((k for k in lod if lod[k] == "relief"), key=lambda k: -near.get(k, 0.0)):
+            if total <= TRI_BUDGET:
+                break
+            cut = sum(_estimate(w, "relief") - _estimate(w, "bands") for w in walls if w["k"] == k and w["rows"])
+            lod[k], total = "bands", total - cut
+            report.append("facade: %s falls back to bands (triangle budget %d)" % (recs[k]["id"], TRI_BUDGET))
+        stats["estimate"] = sum(_estimate(w, lod[w["k"]]) for w in walls if w["rows"])
+
+    # vertical stacks: every height that meets at a plan vertex, band levels included
+    stack = [set() for _ in P]
+    for h in range(nh):
+        stack[ov.org[h]].add(height(ov.left[h]))
+    for w in walls:
+        for z0, z1, _ in w["rows"]:
+            stack[w["u"]].update((z0, z1))
+            stack[w["v"]].update((z0, z1))
 
     for r, lps in sorted(loops.items()):
         k = owner[r]
@@ -976,6 +1513,7 @@ def _body(recs, rings, below, report, exact=False):
                 inside = [g for g in groups if _inside([P[v] for v in g[0]], px, py)]
                 min(inside, key=lambda g: _area2([P[v] for v in g[0]]))[1].append(hole)
         part = parts.setdefault(k, _Part())
+        part.current = -1
         z = recs[k]["height"]
         for o, hs in groups:
             for a, b, c in triangulate(P, o, hs):
@@ -984,28 +1522,29 @@ def _body(recs, rings, below, report, exact=False):
                 stats["roof_tris"] += 1
         stats["regions"] += 1
 
-    for h in range(0, nh, 2):
-        zl, zr = height(ov.left[h]), height(ov.left[h + 1])
-        if zl == zr:
-            continue
-        hi_he = h if zl > zr else h + 1
-        lo, hi = min(zl, zr), max(zl, zr)
-        k = owner[ov.left[hi_he]]
-        u, v = ov.org[hi_he], ov.dst(hi_he)
-        refs = sorted(e for kk, e in origin_of.get((P[u], P[v]) if P[u] < P[v] else (P[v], P[u]), ()) if kk == k)
-        if refs:
-            su, sv = _facade_s(rings[k], per[k][0], refs[0], P[u], P[v])
+    for w in walls:
+        part = parts.setdefault(w["k"], _Part())
+        part.current = w["id"]
+        if w["rows"]:
+            _detail_wall(part, w, fac, lod[w["k"]], stack, XY)
+            stats["detailed_walls"] += 1
         else:
-            su, sv = 0.0, math.dist(XY[u], XY[v])
-            stats["walls_off_ring"] += 1
-        chain_u = [lo] + sorted(z for z in stack[u] if lo < z < hi) + [hi]
-        chain_v = [lo] + sorted(z for z in stack[v] if lo < z < hi) + [hi]
-        part = parts.setdefault(k, _Part())
-        left = [(z, u, su) for z in chain_u]
-        right = [(z, v, sv) for z in chain_v]
-        for tri in _ladder(left, right):
-            part.tri([((w, z), (XY[w][0], XY[w][1], z), (s, z)) for z, w, s in tri], "wall", "wall")
+            _plain_wall(part, w, stack, XY)
         stats["walls"] += 1
+    stats["lod"] = lod
+    stats["near"] = near
+
+    # photo projection: homogeneous (a, b, w) on the corners of every face of a known wall
+    known = _known(walls, recs, cams, report)
+    by_index = {c["index"]: c for c in cams if c is not None}
+    for part in parts.values():
+        part.cam = [known.get(wid, -1) for wid in part.wall]
+        part.uvw = None
+        if any(c >= 0 for c in part.cam):
+            part.uvw = []
+            for face, c in zip(part.faces, part.cam):
+                part.uvw.extend(project(by_index[c], part.verts[i]) if c >= 0 else (0.0, 0.0, 0.0) for i in face)
+    stats["known_walls"] = len(known)
     for key, value in noding.items():
         stats[key] = value
     return ov, owner, parts, stats
@@ -1015,13 +1554,19 @@ def _body(recs, rings, below, report, exact=False):
 def mesh_district(data, view=None, facade=None):
     """Meshes of every building of data, in metres relative to an integer origin.
 
+    view (optional dict): "origin" [x, y] to fix the local zero; "path" [[x, y], ...] or "road" id
+    of the camera drive (level of detail is chosen once for the whole drive); "focal_px" of the
+    film frame (default: the contract lens on 1920 px); "image_px" [w, h] of the photos.
+    facade (optional dict): explicit facade parameters (see FACADE); without it the plain body.
+
     Returns a dict:
       origin     (x, y) of the local zero in the input frame (integer metres)
       buildings  one entry per structure that keeps at least one face:
-                 id, index (record), label, source, height, height_from,
+                 id, index (record), label, source, height, height_from, lod,
                  verts [(x, y, z)], faces [(i, j, k)] counter-clockwise seen from outside,
                  uv (three per face: facade metres (s, z) on walls, plan metres on roofs),
-                 role and slot per face, source_id per face (the owner of the face)
+                 bay (three per face: pane units along the facade, height in the band; bands only),
+                 role, slot and source_id per face (source_id: the structure that owns the face)
       absorbed   ids whose footprint lies wholly under higher structures (no own faces)
       skipped    ids of records that could not be used
       report     text lines; stats counts
@@ -1030,17 +1575,22 @@ def mesh_district(data, view=None, facade=None):
     recs = _records(data, report, skipped)
     origin = _origin(recs, view)
     recs, rings = _rings(recs, origin, report, skipped)
+    f = facade_params(facade, report)
+    roads = data.get("roads") if isinstance(data, dict) else None
     below = BELOW
     out = dict(origin=origin, frame="city-local: x east, y north, z up, metres", buildings=[], absorbed=[],
-               skipped=skipped, report=report, stats={})
+               skipped=skipped, report=report, stats={}, facade=f)
     if not recs:
         report.append("no usable structures")
         return out
+    cams = cameras(data, view, origin, report)
+    out["cameras"] = [None if c is None else dict(c) for c in cams]
+    args = dict(fac=f, view=view, roads=roads, origin=origin, cams=cams)
     try:
-        ov, owner, parts, stats = _body(recs, rings, below, report)
+        ov, owner, parts, stats = _body(recs, rings, below, report, **args)
     except DistrictError as exc:                    # never seen in the fuzz runs; kept as a guard
         report.append("snap-rounded body failed (%s); exact overlay used" % exc)
-        ov, owner, parts, stats = _body(recs, rings, below, report, exact=True)
+        ov, owner, parts, stats = _body(recs, rings, below, report, exact=True, **args)
     triangles = 0
     for k, rec in enumerate(recs):
         part = parts.get(k)
@@ -1050,15 +1600,19 @@ def mesh_district(data, view=None, facade=None):
         triangles += len(part.faces)
         out["buildings"].append(dict(
             id=rec["id"], index=rec["index"], label=rec["label"], source=rec["source"], height=rec["height"],
-            height_from=rec["height_from"], verts=part.verts, faces=part.faces, uv=part.uv, role=part.role,
-            slot=part.slot, source_id=[rec["id"]] * len(part.faces)))
+            height_from=rec["height_from"], lod=stats["lod"][k], verts=part.verts, faces=part.faces, uv=part.uv,
+            bay=part.bay if "band" in part.slot else None, role=part.role, slot=part.slot,
+            source_id=[rec["id"]] * len(part.faces), near=stats["near"].get(k), cam=part.cam, uvw=part.uvw))
     if out["absorbed"]:
         report.append("%d structures lie wholly under higher ones: %s" % (len(out["absorbed"]), ", ".join(out["absorbed"])))
     out["stats"] = dict(structures=len(recs), buildings=len(out["buildings"]), triangles=triangles,
                         vertices=sum(len(b["verts"]) for b in out["buildings"]), overlay_vertices=len(ov.pts),
                         overlay_edges=len(ov.edges), faces=len(ov.faces), walls=stats["walls"],
-                        regions=stats["regions"], crossings=stats["crossings"], noding=stats["mode"],
-                        rounded=stats["rounded"], walls_off_ring=stats["walls_off_ring"],
+                        detailed_walls=stats["detailed_walls"], blocked_panes=stats["blocked_panes"],
+                        estimate=stats["estimate"], regions=stats["regions"], crossings=stats["crossings"],
+                        noding=stats["mode"], rounded=stats["rounded"], walls_off_ring=stats["walls_off_ring"],
+                        lod=dict(Counter(b["lod"] for b in out["buildings"])), known_walls=stats["known_walls"],
+                        known_faces=sum(1 for b in out["buildings"] for c in b["cam"] if c >= 0),
                         slots=sorted({s for b in out["buildings"] for s in b["slot"]}))
     return out
 
@@ -1068,34 +1622,166 @@ def _flat(seq):
     return [c for item in seq for c in item]
 
 
-def _own_material(bpy, name, colour):
+def _new_material(bpy, name, colour):
+    """(material, node tree) of a new material, or (existing material, None) to reuse it untouched."""
     mat = bpy.data.materials.get(name)
     if mat is not None:
-        return mat
+        return mat, None
     mat = bpy.data.materials.new(name)
     try:
-        mat.use_nodes = True
+        mat.use_nodes = True           # deprecated no-op in recent versions
     except (AttributeError, TypeError):
         pass
+    mat.diffuse_color = colour
     nt = mat.node_tree
     nt.nodes.clear()
-    out = nt.nodes.new("ShaderNodeOutputMaterial")
-    bsdf = nt.nodes.new("ShaderNodeBsdfDiffuse")
-    bsdf.inputs["Color"].default_value = colour
-    nt.links.new(bsdf.outputs[0], out.inputs["Surface"])
-    mat.diffuse_color = colour
+    return mat, nt
+
+
+def _plain(bpy, name, colour):
+    mat, nt = _new_material(bpy, name, colour)
+    if nt is not None:
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        bsdf = nt.nodes.new("ShaderNodeBsdfDiffuse")
+        bsdf.inputs["Color"].default_value = colour
+        nt.links.new(bsdf.outputs[0], out.inputs["Surface"])
     return mat
 
 
-def district_materials(bpy, library, slots):
-    """One datablock per slot, shared by every building; the room library is reused, never edited."""
+def _glass_nodes(nt):
+    """Opaque dark glass: Fresnel mix of a dark diffuse and a sharp gloss. Returns the shader output."""
+    fresnel = nt.nodes.new("ShaderNodeFresnel")
+    fresnel.inputs["IOR"].default_value = 1.45
+    dark = nt.nodes.new("ShaderNodeBsdfDiffuse")
+    dark.inputs["Color"].default_value = (0.012, 0.014, 0.018, 1.0)
+    gloss = nt.nodes.new("ShaderNodeBsdfGlossy")
+    gloss.inputs["Roughness"].default_value = 0.04
+    mix = nt.nodes.new("ShaderNodeMixShader")
+    nt.links.new(fresnel.outputs["Fac"], mix.inputs[0])
+    nt.links.new(dark.outputs[0], mix.inputs[1])
+    nt.links.new(gloss.outputs[0], mix.inputs[2])
+    return mix.outputs[0]
+
+
+def _glass(bpy):
+    mat, nt = _new_material(bpy, "03_d_glass", (0.05, 0.06, 0.07, 1.0))
+    if nt is not None:
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        nt.links.new(_glass_nodes(nt), out.inputs["Surface"])
+    return mat
+
+
+def _band(bpy, ratio):
+    """Flush glass ribbon: mullions drawn where frac(U of the 03_bay map) passes the glass ratio."""
+    mat, nt = _new_material(bpy, "03_d_band", (0.06, 0.07, 0.08, 1.0))
+    if nt is None:
+        return mat
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    uvmap = nt.nodes.new("ShaderNodeUVMap")
+    uvmap.uv_map = "03_bay"
+    split = nt.nodes.new("ShaderNodeSeparateXYZ")
+    fract = nt.nodes.new("ShaderNodeMath")
+    fract.operation = 'FRACT'
+    pane = nt.nodes.new("ShaderNodeMath")
+    pane.operation = 'LESS_THAN'
+    pane.inputs[1].default_value = ratio
+    frame = nt.nodes.new("ShaderNodeBsdfGlossy")
+    frame.inputs["Color"].default_value = (0.35, 0.36, 0.38, 1.0)
+    frame.inputs["Roughness"].default_value = 0.3
+    mix = nt.nodes.new("ShaderNodeMixShader")
+    nt.links.new(uvmap.outputs["UV"], split.inputs["Vector"])
+    nt.links.new(split.outputs["X"], fract.inputs[0])
+    nt.links.new(fract.outputs[0], pane.inputs[0])
+    nt.links.new(pane.outputs[0], mix.inputs[0])
+    nt.links.new(frame.outputs[0], mix.inputs[1])
+    nt.links.new(_glass_nodes(nt), mix.inputs[2])
+    nt.links.new(mix.outputs[0], out.inputs["Surface"])
+    return mat
+
+
+def _photo(bpy, cam, image):
+    """The integrator's photo projected through 03_uvw: a/w, b/w per shading sample, normalised by
+    the image size; behind the optical plane (w <= W_NEAR) or outside the frame (CLIP alpha) the
+    neutral wall shows. The image is used as given, never loaded or changed."""
+    mat, nt = _new_material(bpy, "03_d_photo_%d" % cam["index"], (0.2, 0.2, 0.21, 1.0))
+    if nt is None:
+        return mat
+    size = getattr(image, "size", None)
+    width, height = (float(size[0]), float(size[1])) if size and size[0] and size[1] else (cam["width"], cam["height"])
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    attr = nt.nodes.new("ShaderNodeAttribute")
+    attr.attribute_name = "03_uvw"
+    if hasattr(attr, "attribute_type"):
+        attr.attribute_type = 'GEOMETRY'
+    split = nt.nodes.new("ShaderNodeSeparateXYZ")
+    nt.links.new(attr.outputs["Vector"], split.inputs["Vector"])
+    coords = []
+    for axis, scale in (("X", 1.0 / width), ("Y", -1.0 / height)):
+        div = nt.nodes.new("ShaderNodeMath")
+        div.operation = 'DIVIDE'
+        nt.links.new(split.outputs[axis], div.inputs[0])
+        nt.links.new(split.outputs["Z"], div.inputs[1])
+        fit = nt.nodes.new("ShaderNodeMath")
+        fit.operation = 'MULTIPLY_ADD'
+        nt.links.new(div.outputs[0], fit.inputs[0])
+        fit.inputs[1].default_value = scale
+        fit.inputs[2].default_value = 0.5
+        coords.append(fit)
+    join = nt.nodes.new("ShaderNodeCombineXYZ")
+    nt.links.new(coords[0].outputs[0], join.inputs["X"])
+    nt.links.new(coords[1].outputs[0], join.inputs["Y"])
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = image
+    tex.extension = 'CLIP'
+    nt.links.new(join.outputs["Vector"], tex.inputs["Vector"])
+    front = nt.nodes.new("ShaderNodeMath")
+    front.operation = 'GREATER_THAN'
+    nt.links.new(split.outputs["Z"], front.inputs[0])
+    front.inputs[1].default_value = W_NEAR
+    mask = nt.nodes.new("ShaderNodeMath")
+    mask.operation = 'MULTIPLY'
+    nt.links.new(front.outputs[0], mask.inputs[0])
+    nt.links.new(tex.outputs["Alpha"], mask.inputs[1])
+    emit = nt.nodes.new("ShaderNodeEmission")
+    nt.links.new(tex.outputs["Color"], emit.inputs["Color"])
+    base = nt.nodes.new("ShaderNodeBsdfDiffuse")
+    base.inputs["Color"].default_value = (0.2, 0.2, 0.21, 1.0)
+    mix = nt.nodes.new("ShaderNodeMixShader")
+    nt.links.new(mask.outputs[0], mix.inputs[0])
+    nt.links.new(base.outputs[0], mix.inputs[1])
+    nt.links.new(emit.outputs[0], mix.inputs[2])
+    nt.links.new(mix.outputs[0], out.inputs["Surface"])
+    return mat
+
+
+def _images(bpy, view):
+    """Camera index -> image given by the integrator in view["images"] (an image or the name of one
+    already in the file). Nothing is read from disk here."""
+    found = {}
+    given = (view or {}).get("images") or {}
+    library = getattr(getattr(bpy, "data", None), "images", None)
+    for key, image in (given.items() if isinstance(given, dict) else enumerate(given)):
+        if isinstance(image, str):
+            image = library.get(image) if library is not None else None
+        if image is not None and getattr(image, "size", None):
+            found[int(key)] = image
+    return found
+
+
+def district_materials(bpy, library, slots, f=None):
+    """One datablock per slot, shared by every building. The room library is reused for wall,
+    roof, frame and belt and never edited; glass and the flush ribbon are this unit's own."""
     mats = {}
     for slot in slots:
         name = LIBRARY.get(slot)
         if name and library.get(name) is not None:
             mats[slot] = library[name]
+        elif slot == "glass":
+            mats[slot] = _glass(bpy)
+        elif slot == "band":
+            mats[slot] = _band(bpy, 1.0 - f["mullion"] / f["bay"] if f else 0.95)
         else:
-            mats[slot] = _own_material(bpy, "03_d_" + slot, (0.18, 0.18, 0.19, 1.0))
+            mats[slot] = _plain(bpy, "03_d_" + slot, (0.18, 0.18, 0.19, 1.0))
     return mats
 
 
@@ -1105,23 +1791,38 @@ def build_district(ctx, data, view=None, facade=None):
     if ctx["stage"] not in spec["panes"]["states"]:
         raise ValueError("unknown stage %r" % ctx["stage"])
     res = mesh_district(data, view, facade)
-    mats = district_materials(bpy, ctx.get("materials") or {}, res["stats"].get("slots", []))
+    mats = district_materials(bpy, ctx.get("materials") or {}, res["stats"].get("slots", []), res.get("facade"))
+    images = _images(bpy, view)
+    for cam in res.get("cameras") or ():
+        if cam is not None and cam["index"] in images:
+            mats["photo:%d" % cam["index"]] = _photo(bpy, cam, images[cam["index"]])
     root = bpy.data.objects.new("03_district", None)
     coll.objects.link(root)
     root["03_origin"] = [float(v) for v in res["origin"]]
     root["03_frame"] = res["frame"]
-    objects = 1
+    objects, used = 1, set()
     for b in res["buildings"]:
         name = "03_d%04d" % b["index"]
         me = bpy.data.meshes.new(name)
         me.from_pydata(b["verts"], [], b["faces"])
-        slots = sorted(set(b["slot"]))
+        face_slots = [("photo:%d" % c) if c >= 0 and ("photo:%d" % c) in mats else slot
+                      for slot, c in zip(b["slot"], b["cam"])]
+        slots = sorted(set(face_slots))
         for s in slots:
             me.materials.append(mats[s])
-        me.polygons.foreach_set("material_index", [slots.index(s) for s in b["slot"]])
+            used.add(id(mats[s]))
+        me.polygons.foreach_set("material_index", [slots.index(s) for s in face_slots])
         me.polygons.foreach_set("use_smooth", [False] * len(b["faces"]))
         uv = me.uv_layers.new(name="UVMap")
         uv.data.foreach_set("uv", _flat(b["uv"]))
+        if b.get("bay"):
+            bay = me.uv_layers.new(name="03_bay")
+            bay.data.foreach_set("uv", _flat(b["bay"]))
+        if b.get("uvw"):
+            uvw = me.attributes.new("03_uvw", 'FLOAT_VECTOR', 'CORNER')
+            uvw.data.foreach_set("vector", _flat(b["uvw"]))
+            cam = me.attributes.new("03_cam", 'INT', 'FACE')
+            cam.data.foreach_set("value", list(b["cam"]))
         me.update()
         ob = bpy.data.objects.new(name, me)
         coll.objects.link(ob)
@@ -1129,9 +1830,10 @@ def build_district(ctx, data, view=None, facade=None):
         ob["03_source_id"] = b["id"]
         ob["03_source"] = b["source"]
         ob["03_height"] = float(b["height"])
+        ob["03_lod"] = b["lod"]
         objects += 1
     for line in res["report"]:
         print("03_district:", line)
-    return dict(path="district", buildings=len(res["buildings"]), objects=objects,
-                materials=len({id(m) for m in mats.values()}), triangles=res["stats"].get("triangles", 0),
-                origin=res["origin"], report=list(res["report"]))
+    return dict(path="district", buildings=len(res["buildings"]), objects=objects, materials=len(used),
+                triangles=res["stats"].get("triangles", 0), lod=res["stats"].get("lod", {}),
+                known_walls=res["stats"].get("known_walls", 0), origin=res["origin"], report=list(res["report"]))

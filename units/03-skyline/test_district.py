@@ -172,27 +172,28 @@ def coplanar_overlaps(tris, min_area=1e-6):
         n = key[:3]
         axis = max(range(3), key=lambda i: abs(n[i]))
         keep = [i for i in range(3) if i != axis]
-        flat = []
+        flat, cells = [], {}
         for t, tn in group:
             p = [(v[keep[0]], v[keep[1]]) for v in t]
             if _area(p) < 0:
                 p = p[::-1]
-            flat.append((p, t))
-        for i in range(len(flat)):
-            pi = flat[i][0]
-            bi = (min(x for x, _ in pi), min(y for _, y in pi), max(x for x, _ in pi), max(y for _, y in pi))
-            for j in range(i + 1, len(flat)):
-                pj = flat[j][0]
-                if max(x for x, _ in pj) <= bi[0] or min(x for x, _ in pj) >= bi[2] or \
-                        max(y for _, y in pj) <= bi[1] or min(y for _, y in pj) >= bi[3]:
-                    continue
-                poly = pi
-                for k in range(3):
-                    poly = _clip2(poly, pj[k], pj[(k + 1) % 3])
-                    if not poly:
-                        break
-                if poly and _area(poly) > min_area:
-                    hits.append((flat[i][1], flat[j][1]))
+            box = (min(x for x, _ in p), min(y for _, y in p), max(x for x, _ in p), max(y for _, y in p))
+            for gx in range(math.floor(box[0] / 2), math.floor(box[2] / 2) + 1):
+                for gy in range(math.floor(box[1] / 2), math.floor(box[3] / 2) + 1):
+                    cells.setdefault((gx, gy), []).append(len(flat))
+            flat.append((p, t, box))
+        pairs = {(i, j) for ks in cells.values() for x, i in enumerate(ks) for j in ks[x + 1:]}
+        for i, j in sorted(pairs):
+            pi, pj, bi, bj = flat[i][0], flat[j][0], flat[i][2], flat[j][2]
+            if bj[2] <= bi[0] or bj[0] >= bi[2] or bj[3] <= bi[1] or bj[1] >= bi[3]:
+                continue
+            poly = pi
+            for k in range(3):
+                poly = _clip2(poly, pj[k], pj[(k + 1) % 3])
+                if not poly:
+                    break
+            if poly and _area(poly) > min_area:
+                hits.append((flat[i][1], flat[j][1]))
     return hits
 
 
@@ -318,6 +319,13 @@ SOCKETS = {   # inputs, outputs as named in Blender 4.x / 5.x documentation
     "ShaderNodeBsdfTransparent": (("Color", "Weight"), ("BSDF",)),
     "ShaderNodeBsdfGlossy": (("Color", "Roughness", "Anisotropy", "Rotation", "Normal", "Tangent", "Weight"),
                              ("BSDF",)),
+    # round 5: flush ribbon and photo projection
+    "ShaderNodeUVMap": ((), ("UV",)),
+    "ShaderNodeSeparateXYZ": (("Vector",), ("X", "Y", "Z")),
+    "ShaderNodeCombineXYZ": (("X", "Y", "Z"), ("Vector",)),
+    "ShaderNodeMath": (("Value", "Value", "Value"), ("Value",)),
+    "ShaderNodeTexImage": (("Vector",), ("Color", "Alpha")),
+    "ShaderNodeValue": ((), ("Value",)),
 }
 
 
@@ -442,8 +450,14 @@ class IDs(dict):
         return self[name]
 
 
+class Image:
+    def __init__(self, name, width=1600, height=1200):
+        self.name, self.size = name, (width, height)
+
+
 def fake_bpy():
-    return SimpleNamespace(data=SimpleNamespace(meshes=IDs(Mesh), objects=IDs(Object), materials=IDs(Material)))
+    return SimpleNamespace(data=SimpleNamespace(meshes=IDs(Mesh), objects=IDs(Object), materials=IDs(Material),
+                                                images=IDs(Image)))
 
 
 def fake_ctx(stage="home", district_data=None, **extra):
@@ -719,6 +733,276 @@ class Robust(unittest.TestCase):
         self.assertIn("L", {b["id"] for b in res["buildings"]})
 
 
+FACADE = dict(bay=1.5, floor=3.6, mullion=0.08, sill=0.9, head=0.4, recess=0.15, pier=0.8, parapet=1.0,
+              base=1, belt=4)
+FAR = [["F", sq(0, 600, 30, 30), 50.0, "", "OSM"]]                        # 600 m north of the towers
+PATH = [[OFF[0] - 30, OFF[1] - 10], [OFF[0] + 90, OFF[1] - 10]]          # drive 10 m south of the podium
+
+
+def by_role(res, role):
+    return [tuple(b["verts"][i] for i in f) for b in res["buildings"] for f, r in zip(b["faces"], b["role"]) if r == role]
+
+
+def inside_closed(rings, p, eps=1e-3):
+    """p lies in the closed body (within eps of an input edge counts as on it)."""
+    h = max([hh for r, hh in rings if _pip(r, p[0], p[1]) or min(_seg_dist(r, p[0], p[1])) <= eps], default=None)
+    return h is not None and -district.BELOW - 1e-9 <= p[2] <= h + 1e-9
+
+
+class Facade(unittest.TestCase):
+    def test_detail_only_with_explicit_parameters(self):
+        plain = district.mesh_district({"structures": shift(TOWERS)})
+        self.assertEqual({r for b in plain["buildings"] for r in b["role"]}, {"wall", "roof", "bottom"})
+        for empty in (None, {}, "relief", [1, 2], dict(FACADE, floor=1.0)):
+            res = district.mesh_district({"structures": shift(TOWERS)}, facade=empty)
+            self.assertEqual(canon(res), canon(plain), empty)
+        res = district.mesh_district({"structures": shift(TOWERS)}, facade=dict(FACADE, lod="relief"))
+        self.assertTrue({"glass", "reveal", "mullion", "belt"} <= {r for b in res["buildings"] for r in b["role"]})
+
+    def test_closed_with_exact_volume(self):
+        """Bands keep the volume; relief takes exactly the recessed boxes out of it."""
+        for data in (shift(TOWERS), shift(LSHAPE), shift(OVERLAP), shift(SHARED)):
+            vb = volume(triangles(district.mesh_district({"structures": data})))
+            for lod in ("bands", "relief"):
+                res = district.mesh_district({"structures": data}, facade=dict(FACADE, lod=lod))
+                tris = triangles(res)
+                self.assertEqual(unbalanced_edges(tris), [])
+                self.assertEqual(t_junctions(tris), [])
+                self.assertEqual(coplanar_overlaps(tris), [])
+                glass = sum(normal(t)[1] for t in by_role(res, "glass"))
+                expect = vb - glass * FACADE["recess"] if lod == "relief" else vb
+                self.assertAlmostEqual(volume(tris), expect, delta=1e-9 * vb)
+                self.assertTrue(all(normal(t)[1] > 1e-9 for t in tris))
+
+    def test_silhouette_and_roof_line_kept(self):
+        """Detail only cuts into the body: every vertex stays in it, the roofs are the same triangles,
+        every building keeps its top and outline, and the glass faces outwards behind the wall."""
+        data = shift(TOWERS + OVERLAP)
+        plain = district.mesh_district({"structures": data})
+        rings = local_rings(plain, data)
+        for lod in ("bands", "relief"):
+            res = district.mesh_district({"structures": data}, facade=dict(FACADE, lod=lod))
+            self.assertTrue(all(inside_closed(rings, p) for t in triangles(res) for p in t))
+            self.assertEqual(sorted(by_role(res, "roof")), sorted(by_role(plain, "roof")))
+            for a, b in zip(plain["buildings"], res["buildings"]):
+                self.assertEqual(max(v[2] for v in a["verts"]), max(v[2] for v in b["verts"]))
+                outline = lambda bb: {(round(v[0], 9), round(v[1], 9)) for v in bb["verts"] if v[2] == -district.BELOW}
+                self.assertEqual(outline(a), outline(b))
+            for t in by_role(res, "glass"):
+                n, _ = normal(t)
+                c = [sum(v[i] for v in t) / 3 for i in range(3)]
+                probe = [c[i] + 1e-3 * n[i] for i in range(3)]
+                self.assertTrue(abs(n[2]) < 1e-9)
+                self.assertEqual(inside_closed(rings, probe, eps=0.0), lod == "relief")
+
+    def test_recess_stops_at_acute_corners_and_thin_parts(self):
+        acute = [["acute", [[0, 0], [40, 0], [40, 6]], 30.0, "", "OSM"]]        # 8.5 degree corner
+        thin = [["thin", sq(50, 0, 0.25, 30), 30.0, "", "OSM"]]                 # 25 cm slab
+        data = shift(acute + thin)
+        res = district.mesh_district({"structures": data}, facade=dict(FACADE, lod="relief", pier=0.3))
+        self.assertGreater(res["stats"]["blocked_panes"], 0)
+        rings = local_rings(res, data)
+        tris = triangles(res)
+        self.assertTrue(all(inside_closed(rings, p, eps=1e-6) for t in tris for p in t))
+        self.assertEqual(unbalanced_edges(tris), [])
+        self.assertEqual(coplanar_overlaps(tris), [])
+        thin_glass = [t for t in by_role(res, "glass") if t[0][0] > 45 + OFF[0] - res["origin"][0]]
+        self.assertEqual([t for t in thin_glass if abs(normal(t)[0][0]) > 0.5], [], "no recess through the slab")
+
+    def test_markup_matches_the_relief(self):
+        """The ribbon of bands carries the same pane grid as the relief: frac(U) of the 03_bay map is
+        below the glass ratio at every relief pane centre and above it at every mullion centre."""
+        data = shift(TOWERS)
+        bands = district.mesh_district({"structures": data}, facade=dict(FACADE, lod="bands"))
+        relief = district.mesh_district({"structures": data}, facade=dict(FACADE, lod="relief"))
+        t1b = [b for b in bands["buildings"] if b["id"] == "T1"][0]
+        t1r = [b for b in relief["buildings"] if b["id"] == "T1"][0]
+        ratio = 1 - FACADE["mullion"] / FACADE["bay"]
+        south = lambda p: abs(p[1] - (OFF[1] - relief["origin"][1])) < 1e-9
+        ribbon = [(t1b["verts"][i], t1b["bay"][3 * k + j]) for k, f in enumerate(t1b["faces"]) if t1b["role"][k] == "band"
+                  for j, i in enumerate(f) if south(t1b["verts"][i])]
+        z0 = min(p[2] for p, _ in ribbon)
+        row = [(p, uv) for p, uv in ribbon if p[2] in (z0,)]
+        (xa, ua), (xb, ub) = min((p[0], uv[0]) for p, uv in row), max((p[0], uv[0]) for p, uv in row)
+        to_u = lambda x: ua + (x - xa) * (ub - ua) / (xb - xa)
+        self.assertAlmostEqual(ua, 0.0, places=9)
+        checked = Counter()
+        for k, f in enumerate(t1r["faces"]):
+            vs = [t1r["verts"][i] for i in f]
+            if t1r["role"][k] in ("glass", "mullion") and all(south(v) or t1r["role"][k] == "glass" for v in vs):
+                zc = sum(v[2] for v in vs) / 3
+                if not z0 <= zc <= z0 + 2.3 or abs(normal(vs)[0][1]) < 0.999:
+                    continue
+                u = to_u(sum(v[0] for v in vs) / 3) % 1.0
+                if t1r["role"][k] == "glass":
+                    self.assertLess(u, ratio)
+                else:
+                    self.assertGreater(u, ratio)
+                checked[t1r["role"][k]] += 1
+        self.assertGreater(checked["glass"], 10)
+        self.assertGreater(checked["mullion"], 10)
+
+
+class Drive(unittest.TestCase):
+    def lods(self, **view):
+        res = district.mesh_district({"structures": shift(TOWERS + FAR), "roads": [["r1", "street", PATH]]},
+                                     view=view or None, facade=FACADE)
+        return {b["id"]: b["lod"] for b in res["buildings"]}, res
+
+    def test_level_chosen_once_from_the_nearest_point(self):
+        lods, res = self.lods(path=PATH)
+        self.assertEqual(lods, {"P": "relief", "T1": "relief", "T2": "relief", "F": "bands"})
+        self.assertEqual(self.lods(path=PATH[::-1])[0], lods)                       # reverse drive
+        dense = [[PATH[0][0] + (PATH[1][0] - PATH[0][0]) * i / 50, PATH[0][1]] for i in range(51)]
+        self.assertEqual(self.lods(path=dense)[0], lods)                           # sampling free
+        self.assertEqual(self.lods(road="r1")[0], lods)                            # the same street by id
+        none, res2 = self.lods()
+        self.assertEqual(set(none.values()), {"bands"})
+        self.assertTrue(any("no drive path" in line for line in res2["report"]))
+
+    def test_labels_and_forced_level(self):
+        res = district.mesh_district({"structures": shift(TOWERS)}, facade=dict(FACADE, labels=["tower"], lod="relief"))
+        self.assertEqual({b["id"]: b["lod"] for b in res["buildings"]}, {"P": "body", "T1": "relief", "T2": "relief"})
+
+    def test_budget_falls_back_from_the_far_end(self):
+        keep = district.TRI_BUDGET
+        district.TRI_BUDGET = 30000
+        try:
+            lods, res = self.lods(path=[[OFF[0] - 30, OFF[1] + 50], [OFF[0] + 70, OFF[1] + 50]])
+        finally:
+            district.TRI_BUDGET = keep
+        self.assertIn("bands", {lods["T1"], lods["T2"], lods["P"]})
+        self.assertTrue(any("triangle budget" in line for line in res["report"]))
+        self.assertLessEqual(res["stats"]["estimate"], 30000)
+
+    def test_same_scene_in_every_stage(self):
+        digests = set()
+        for stage in STATES:
+            ctx = fake_ctx(stage)
+            district.build_district(ctx, {"structures": shift(TOWERS + FAR)}, {"path": PATH}, FACADE)
+            digests.add(scene_digest(ctx))
+        self.assertEqual(len(digests), 1)
+
+
+CAM = [OFF[0], OFF[1], 0.0, 1200.0, 0.0, 0.0]          # at the far origin, looking north, level
+PHOTO = shift([
+    ["front", sq(-10, 20, 20, 10), 30.0, "", "measured"],                # 20 m ahead, square to the photo
+    ["oblique", [[14, 18], [24, 28], [17, 35], [7, 25]], 24.0, "", "measured"],   # turned 45 degrees
+    ["behind", sq(-10, -40, 20, 10), 30.0, "", "measured"],              # wholly behind the camera
+    ["side", sq(-27, -15, 2, 60), 12.0, "", "measured"],                 # beside it, across the optical plane
+    ["plain", sq(-40, 20, 10, 10), 30.0, "", "OSM"],                     # not measured: never projected
+])
+
+
+def photo(structures=PHOTO, cams=(CAM,), **view):
+    return district.mesh_district({"structures": structures, "cameras": list(cams)},
+                                  view=dict(dict(image_px=[1600, 1200]), **view))
+
+
+def facing(b, f):
+    n, _ = normal(tuple(b["verts"][i] for i in f))
+    return n
+
+
+class Photo(unittest.TestCase):
+    def test_only_the_photographed_side_is_known(self):
+        res = photo()
+        ids = {b["id"]: b for b in res["buildings"]}
+        for bid, want in (("front", {(0, -1)}), ("side", {(1, 0)}), ("oblique", None)):
+            b = ids[bid]
+            got = {(round(facing(b, f)[0]), round(facing(b, f)[1])) for f, c, r in zip(b["faces"], b["cam"], b["role"])
+                   if c >= 0}
+            self.assertTrue(got, bid)
+            if want is not None:
+                self.assertEqual(got, want, bid)
+        for bid in ("behind", "plain"):
+            self.assertTrue(all(c < 0 for c in ids[bid]["cam"]), bid)
+            self.assertIsNone(ids[bid]["uvw"])
+        for b in res["buildings"]:
+            for f, c, r in zip(b["faces"], b["cam"], b["role"]):
+                if c >= 0:
+                    n = facing(b, f)
+                    self.assertLess(n[1] * 1 + 0 * n[0], 1.0)              # never a face turned away (north)
+                    self.assertNotEqual(r, "roof")
+
+    def test_no_side_is_cloned(self):
+        """Back and hidden sides carry no camera and zero (a, b, w); a lone measured box shows one side."""
+        res = photo(shift([["box", sq(-5, 20, 10, 10), 20.0, "", "measured"]]))
+        b = res["buildings"][0]
+        sides = {tuple(round(c) for c in facing(b, f)[:2]) for f, c in zip(b["faces"], b["cam"]) if c >= 0}
+        self.assertEqual(sides, {(0, -1)})
+        for k, c in enumerate(b["cam"]):
+            if c < 0:
+                self.assertEqual(b["uvw"][3 * k: 3 * k + 3], [(0.0, 0.0, 0.0)] * 3)
+
+    def test_homogeneous_coordinates_are_perspective_exact(self):
+        """Interpolated (a, b, w), divided per sample, equals the projection of the point; dividing
+        per vertex and interpolating (affine UV) is off by many pixels on the oblique wall."""
+        res = photo()
+        cam = res["cameras"][0]
+        rng = random.Random(1)
+        worst_h, worst_naive = 0.0, 0.0
+        b = [b for b in res["buildings"] if b["id"] == "oblique"][0]
+        for k, (f, c) in enumerate(zip(b["faces"], b["cam"])):
+            if c < 0:
+                continue
+            V = [b["verts"][i] for i in f]
+            H = b["uvw"][3 * k: 3 * k + 3]
+            for _ in range(10):
+                lam = [rng.random() for _ in range(3)]
+                lam = [x / sum(lam) for x in lam]
+                p = [sum(lam[i] * V[i][j] for i in range(3)) for j in range(3)]
+                a, bb, w = district.project(cam, p)
+                ia, ib, iw = (sum(lam[i] * H[i][j] for i in range(3)) for j in range(3))
+                worst_h = max(worst_h, abs(ia / iw - a / w), abs(ib / iw - bb / w))
+                na = sum(lam[i] * H[i][0] / H[i][2] for i in range(3))
+                worst_naive = max(worst_naive, abs(na - a / w))
+        self.assertLess(worst_h, 1e-6)
+        self.assertGreater(worst_naive, 5.0)
+
+    def test_point_behind_the_camera(self):
+        """A known wall crossing the optical plane keeps finite (a, b, w) with w <= 0 behind it; the
+        naive per-vertex division would mirror that corner to the other side of the image."""
+        res = photo()
+        side = [b for b in res["buildings"] if b["id"] == "side"][0]
+        cam = res["cameras"][0]
+        behind = [(side["verts"][f[j]], side["uvw"][3 * k + j]) for k, f in enumerate(side["faces"])
+                  if side["cam"][k] >= 0 for j in range(3) if side["uvw"][3 * k + j][2] <= 0]
+        self.assertTrue(behind)
+        for p, (a, b, w) in behind:
+            self.assertTrue(all(math.isfinite(x) for x in (a, b, w)))
+            self.assertLess(p[0], 0)                          # the point is left of the camera ...
+            self.assertLess(a, 0)                             # ... and so is its a
+            if w < 0:
+                self.assertGreater(a / w, 0)                  # dividing here would put it on the right
+        for b in res["buildings"]:
+            for h in b["uvw"] or ():
+                self.assertTrue(all(math.isfinite(x) for x in h))
+        self.assertTrue(all(c < 0 for c in [b for b in res["buildings"] if b["id"] == "behind"][0]["cam"]))
+        self.assertLess(district.project(cam, (0.0, -5.0, 1.6))[2], 0)
+
+    def test_hidden_wall_stays_unknown(self):
+        """A measured wall behind a taller plain block is not given the block's pixels."""
+        data = shift([["hidden", sq(-10, 40, 20, 10), 20.0, "", "measured"],
+                      ["screen", sq(-20, 20, 40, 5), 40.0, "", "OSM"]])
+        res = photo(data)
+        hidden = [b for b in res["buildings"] if b["id"] == "hidden"][0]
+        self.assertTrue(all(c < 0 for c in hidden["cam"]))
+        res2 = photo(data[:1])
+        self.assertTrue(any(c >= 0 for c in res2["buildings"][0]["cam"]))
+
+    def test_projection_with_relief_and_bad_cameras(self):
+        res = photo(cams=(CAM, ["x", 0, 0, 1000, 0, 0], [0, 0, 0, -5, 0, 0], [0, 0]), facade=None)
+        self.assertEqual(sum(1 for line in res["report"] if line.startswith("camera")), 3)
+        rel = district.mesh_district({"structures": PHOTO, "cameras": [CAM]}, view={"image_px": [1600, 1200]},
+                                     facade=dict(FACADE, lod="relief"))
+        front = [b for b in rel["buildings"] if b["id"] == "front"][0]
+        roles = Counter(r for r, c in zip(front["role"], front["cam"]) if c >= 0)
+        self.assertTrue({"wall", "glass", "reveal"} <= set(roles))
+        none = district.mesh_district({"structures": PHOTO})
+        self.assertTrue(all(b["uvw"] is None and set(b["cam"]) == {-1} for b in none["buildings"]))
+
+
 class Blender(unittest.TestCase):
     def test_build_district_data_api(self):
         ctx = fake_ctx()
@@ -732,6 +1016,45 @@ class Blender(unittest.TestCase):
         self.assertEqual(out["materials"], len(mats))
         self.assertLessEqual(len(mats), 2)
         self.assertTrue(all(o.data.materials[0] is ctx["materials"]["concrete"] for o in objs if o.data))
+
+    def test_facade_and_photo_in_blender(self):
+        """Shared materials per slot, the band UV map, the projected attribute and the per-camera
+        photo material (only when the integrator hands over an image)."""
+        ctx = fake_ctx()
+        image = ctx["bpy"].data.images.new("shot_a", 2000, 1500)
+        data = {"structures": PHOTO + shift(FAR), "cameras": [CAM]}
+        out = district.build_district(ctx, data, {"image_px": [2000, 1500], "images": {0: "shot_a"}, "path": PATH},
+                                      dict(FACADE, lod=None))
+        objs = [o for o in ctx["collection"].objects.linked if o.data is not None]
+        mats = {m.name: m for o in objs for m in o.data.materials}
+        self.assertEqual(out["materials"], len(mats))
+        self.assertEqual(set(mats), {"lib_concrete", "lib_aluminum", "lib_stone", "03_d_glass", "03_d_band", "03_d_photo_0"})
+        front = [o for o in objs if o.props["03_source_id"] == "front"][0]
+        layers = {lay.name: lay for lay in front.data.layers}
+        self.assertEqual((layers["03_uvw"].kind, layers["03_uvw"].domain), ("FLOAT_VECTOR", "CORNER"))
+        self.assertEqual((layers["03_cam"].kind, layers["03_cam"].domain), ("INT", "FACE"))
+        photo_slot = [m.name for m in front.data.materials].index("03_d_photo_0")
+        idx = front.data.polygons.values["material_index"]
+        cams = layers["03_cam"].values
+        self.assertTrue(all((i == photo_slot) == (c == 0) for i, c in zip(idx, cams)))
+        self.assertTrue(any(c == 0 for c in cams) and any(c == -1 for c in cams))
+        nodes = {n.bl_idname: n for n in mats["03_d_photo_0"].node_tree.nodes}
+        self.assertEqual(nodes["ShaderNodeAttribute"].attribute_name, "03_uvw")
+        self.assertIs(nodes["ShaderNodeTexImage"].image, image)
+        self.assertEqual(nodes["ShaderNodeTexImage"].extension, 'CLIP')
+        ops = sorted(n.operation for n in mats["03_d_photo_0"].node_tree.nodes if n.bl_idname == "ShaderNodeMath")
+        self.assertEqual(ops, ["DIVIDE", "DIVIDE", "GREATER_THAN", "MULTIPLY", "MULTIPLY_ADD", "MULTIPLY_ADD"])
+        fits = [n for n in mats["03_d_photo_0"].node_tree.nodes if getattr(n, "operation", "") == "MULTIPLY_ADD"]
+        self.assertEqual(sorted(n.inputs[1].default_value for n in fits), [-1 / 1500, 1 / 2000])
+        band = [n for n in mats["03_d_band"].node_tree.nodes]
+        self.assertEqual([n.uv_map for n in band if n.bl_idname == "ShaderNodeUVMap"], ["03_bay"])
+        less = [n for n in band if getattr(n, "operation", "") == "LESS_THAN"][0]
+        self.assertAlmostEqual(less.inputs[1].default_value, 1 - FACADE["mullion"] / FACADE["bay"])
+        far = [o for o in objs if o.props["03_lod"] == "bands"]
+        self.assertTrue(far and all("03_bay" in {lay.name for lay in o.data.layers} for o in far))
+        nothing = fake_ctx()
+        district.build_district(nothing, data, {"image_px": [2000, 1500]})
+        self.assertFalse([m for m in nothing["bpy"].data.materials if m.startswith("03_d_photo")])
 
     def test_build_dispatch_and_old_path(self):
         build = _load("build_03d", HERE / "build.py")
@@ -860,7 +1183,27 @@ def fuzz(trials=60, seed=5):
         print("hard seed %d: 300 trials, %d with problems, overlay %s, %.1f s"
               % (seed, bad, dict(modes), time.perf_counter() - t0))
         failures += bad
-    return failures
+    rng, bad, t0, panes = random.Random(9), 0, time.perf_counter(), Counter()
+    for trial in range(60):
+        data = hard_case(rng) if trial % 2 else shift([["S%d" % k, random_ring(rng, rng.uniform(-30, 30), rng.uniform(-30, 30)),
+                                                       rng.uniform(8, 80), "", "OSM"] for k in range(rng.randint(2, 7))])
+        vb = volume(triangles(district.mesh_district({"structures": data})))
+        for lod in ("bands", "relief"):
+            res = district.mesh_district({"structures": data}, facade=dict(FACADE, lod=lod, pier=rng.uniform(0.2, 1.2),
+                                                                            recess=rng.uniform(0.05, 0.4)))
+            tris = triangles(res)
+            rings = local_rings(res, data)
+            glass = sum(normal(t)[1] for t in by_role(res, "glass"))
+            expect = vb - glass * res["facade"]["recess"] if lod == "relief" else vb
+            found = (len(unbalanced_edges(tris)), len(t_junctions(tris)), len(coplanar_overlaps(tris)),
+                     sum(1 for t in tris for p in t if not inside_closed(rings, p)), abs(volume(tris) - expect) > 1e-6 * vb)
+            panes[lod] += len(by_role(res, "glass")) + len(by_role(res, "band"))
+            if found != (0, 0, 0, 0, False):
+                bad += 1
+                print("facade trial %d %s: %s" % (trial, lod, found))
+    print("facade: 60 layouts x 2 levels, %d with problems, %s detail triangles, %.1f s"
+          % (bad, dict(panes), time.perf_counter() - t0))
+    return failures + bad
 
 
 if __name__ == "__main__":
