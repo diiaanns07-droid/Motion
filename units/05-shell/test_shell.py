@@ -19,7 +19,7 @@ from types import SimpleNamespace  # noqa: E402
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "core"))
-from contract import SPEC, pose  # noqa: E402
+from contract import SPEC, pose, spans  # noqa: E402
 
 
 def _load(name, path):
@@ -217,18 +217,30 @@ def neighbours():
 
 
 def allowances():
-    """Parts that stand in the room by design: site traces in shell, ribs in finish."""
+    """Parts that stand in the room by design: the site group in shell and drawing, ribs in finish."""
     site, rel, (zc0, zc1) = L["site"], L["relief"], L["cladding"]["z"]
-    (_, sy0), (sx1, sy1) = site["stack"]
-    (sa, sb), (_, sh, _) = site["sample"]["x"], site["sample"]["size"]
+    (gx0, gy0), (gx1, _) = site["stack"]
+    sm = site["sample"]
     return {
-        "05_stack": ((X0, sy0 - 0.05, Z0), (sx1 + 0.05, sy1 + 0.05, 0.10)),
-        "05_sample": ((sa, Y1 - 0.10, Z0), (sb, Y1, sh)),
+        "05_stack": ((gx0, gy0, Z0 - B.EMBED), (gx1, Y1 + B.EMBED, site["sheet"]["top"])),
+        "05_sample": ((sm["x"][0], gy0, Z0), (sm["x"][1], Y1 + B.EMBED, sm["top"])),
         "05_relief": ((rel["ribs"][0][0], rel["face_y"], zc0), (rel["ribs"][-1][1], Y1, zc1)),
     }
 
 
+def bbox(points):
+    points = list(points)
+    return ([min(p[k] for p in points) for k in range(3)], [max(p[k] for p in points) for k in range(3)])
+
+
+def local(fr, p):
+    """Coordinates of p in an orthonormal Frame of build.py."""
+    d = [a - b for a, b in zip(p, fr.o)]
+    return tuple(sum(x * y for x, y in zip(d, axis)) for axis in (fr.u, fr.v, fr.w))
+
+
 GEOM = {stage: all_faces(stage) for stage in B.STATES}
+SITE = L["site"]
 COMMON = ("05_slab_floor", "05_slab_ceiling", "05_walls", "05_soffit")
 EXPECTED = {   # no aluminium: the shadow gaps end in a concrete light trap
     "shell": {"concrete", "oak", "stone"}, "drawing": {"concrete", "oak", "stone"},
@@ -748,62 +760,204 @@ class BaseTests(unittest.TestCase):
 
 
 class SiteTests(unittest.TestCase):
-    def test_sheets_stay_by_the_left_wall(self):
-        isl = M.cont("island")
-        verts = GEOM["shell"]["05_stack"][1].verts
-        lo = [min(v[k] for v in verts) for k in range(3)]
-        hi = [max(v[k] for v in verts) for k in range(3)]
-        self.assertGreaterEqual(lo[0], X0 - 0.001)
-        self.assertLess(hi[0], X0 + 0.80)
-        self.assertGreaterEqual(lo[1], isl["y"][1] - EPS)       # behind the island line
-        self.assertLess(hi[1], Y1 - 0.10)
-        self.assertGreaterEqual(isl["x"][0] - hi[0], 1.20)      # the passage stays open
-        stack = GEOM["shell"]["05_stack"]
-        self.assertEqual(len(set(stack[1].element)), 4)          # two bearers, two sheets
-        tops = sorted({round(c[2], 6) for _, n, _, c in stack[2] if n[2] > 0.999})
-        self.assertLess(tops[-1], 0.10)
+    """Round 4: one group left of the joint replaces the sheets by the left wall and the lone sample."""
+
+    def test_group_stands_left_of_the_joint_behind_the_island(self):
+        """Was: sheets by the left wall, a sample 1.20 m behind the island (rounds 1-3, see NOTES)."""
+        isl, main = M.cont("island"), L["formwork"]["main_axis"]
+        lo, hi = bbox(v for name in M.GROUP for v in GEOM["shell"][name][1].verts)
+        (gx0, gy0), (gx1, _) = SITE["stack"]
+        self.assertAlmostEqual(lo[0], gx0)
+        self.assertAlmostEqual(hi[0], gx1)
+        self.assertAlmostEqual(lo[1], gy0)
+        self.assertAlmostEqual(hi[1], Y1 + B.EMBED)                    # heads bite into the formwork
+        self.assertGreaterEqual(main - B.MAIN_BEVEL - hi[0], 0.05)     # the joint and its chamfer stay clear
+        self.assertGreaterEqual(lo[1] - isl["y"][1], 1.0)              # 1.04 m behind the island
+        self.assertTrue(isl["x"][0] - 0.10 < lo[0] and hi[0] < isl["x"][1])
+        self.assertGreaterEqual(lo[0] - X0, 2.0)                       # the left wall stays free
+        self.assertLess(Y1 - lo[1], 0.30)
+        self.assertEqual(len(set(GEOM["shell"]["05_stack"][1].element)), 4)   # two pads, two sheets
 
     def test_sample_leans_on_the_back_wall_by_the_joint(self):
-        """Round 3 moved the sample from the left wall to the joint (the requirement changed)."""
-        isl, sm, main = M.cont("island"), L["site"]["sample"], L["formwork"]["main_axis"]
+        """Round 3 moved the sample to the joint; round 4 sets it on the base sheet (changed: base
+        instead of the floor bay, 8-15° instead of 4-10°, 1.0 m instead of 1.20 m behind the
+        island, 0.15 m instead of 0.10 m deep; see NOTES)."""
+        isl, sm, main = M.cont("island"), SITE["sample"], L["formwork"]["main_axis"]
         verts = GEOM["shell"]["05_sample"][1].verts
-        lo = [min(v[k] for v in verts) for k in range(3)]
-        hi = [max(v[k] for v in verts) for k in range(3)]
+        lo, hi = bbox(verts)
         self.assertEqual((round(lo[0], 6), round(hi[0], 6)), sm["x"])
-        self.assertAlmostEqual(lo[2], Z0 - sm["embed"])           # stands on the floor bay
+        self.assertAlmostEqual(lo[2], SITE["base"]["z"][1] - sm["embed"])   # stands on the base
         self.assertAlmostEqual(hi[1], Y1 + sm["embed"])           # its head bites into the formwork
-        bays = GEOM["shell"]["05_floor_concrete"][1].verts
-        self.assertLess(hi[1] - sm["size"][1] * math.sin(math.radians(sm["lean"])), max(v[1] for v in bays))
-        foot = hi[1] - max(v[1] for v in verts if v[2] < Z0 + 0.001)
-        self.assertTrue(4 < math.degrees(math.atan2(foot, hi[2])) < 10)
+        foot = hi[1] - max(v[1] for v in verts if v[2] < lo[2] + 0.001)
+        self.assertTrue(8 < math.degrees(math.atan2(foot, hi[2] - lo[2])) < 15)
         self.assertGreaterEqual(main - B.MAIN_BEVEL - hi[0], 0.05)   # the joint and its chamfer stay clear
-        self.assertGreaterEqual(lo[1] - isl["y"][1], 1.20)            # clear of the island assembly
+        self.assertGreaterEqual(lo[1] - isl["y"][1], 1.0)             # clear of the island assembly
         self.assertTrue(isl["x"][0] < lo[0] and hi[0] < isl["x"][1])  # behind the island, off the passage
-        self.assertLess(Y1 - lo[1], 0.10)                             # 1.22 m of passage stay free
+        self.assertLess(Y1 - lo[1], 0.15)
+
+    def test_parts_rest_on_their_supports(self):
+        """Pads on the floor bays, base on the pads, leaning parts on the base and the formwork."""
+        S = M.site_parts(B)
+        self.assertEqual(sorted(S), ["base", "pad L", "pad R", "sample", "sheet"])
+        rests = {("pad L", "base"), ("pad R", "base"), ("sheet", "base"), ("sample", "base")}
+        for a in S:
+            self.assertTrue(M.convex(S[a]), a)
+            for b in S:
+                if a == b or (b, a) in rests:
+                    continue
+                depth = M.penetration(S[a], S[b])
+                if (a, b) in rests:
+                    self.assertAlmostEqual(depth, B.EMBED, places=9, msg=(a, b))
+                else:
+                    self.assertLess(depth, -0.002, (a, b))              # no other contact
+        self.assertGreater(M.clearance(S["sample"], S["sheet"]), 0.005)
+        pads, base = SITE["pads"], SITE["base"]
+        bays = max(v[1] for v in GEOM["shell"]["05_floor_concrete"][1].verts)
+        for name in ("pad L", "pad R"):
+            lo, hi = bbox(p for f in S[name] for p in f)
+            self.assertAlmostEqual(lo[2], Z0 - B.EMBED)                 # bites into the floor bay
+            self.assertLess(hi[1], bays)
+            self.assertTrue(base["x"][0] + 0.10 < lo[0] and hi[0] < base["x"][1] - 0.10, name)
+        self.assertLess(base["y"][1], Y1 - 0.010)                       # the base stays off the formwork
+        for name in ("sheet", "sample"):
+            part = SITE[name]
+            lo, hi = bbox(p for f in S[name] for p in f)
+            self.assertAlmostEqual(hi[1], Y1 + B.EMBED)                 # head on the formwork
+            self.assertAlmostEqual(lo[2], base["z"][1] - B.EMBED)       # back lower arris on the base
+            foot = [part["foot"][0], part["front_foot"][0]]
+            self.assertTrue(all(base["y"][0] < y < base["y"][1] for y in foot), name)
+            over = min(part["x"][1], base["x"][1]) - max(part["x"][0], base["x"][0])
+            self.assertGreaterEqual(over / part["size"][0], 0.90, name)
+        sm = SITE["sample"]
+        self.assertTrue(8.0 <= sm["lean"] <= 15.0)                      # was 4-10° on the floor
+        self.assertTrue(pads["x"][0][1] < sum(sm["x"]) / 2 < pads["x"][1][0])   # its weight between the pads
+
+    def test_heads_rest_on_the_formwork_face(self):
+        """The back upper arris meets the flat panel face along most of its width and at both ends."""
+        faces = M.Faces([p for p in B.geometry(SPEC, "shell") if p[0] == "05_formwork"])
+        for name in ("sheet", "sample"):
+            (x0, x1), (_, z) = SITE[name]["x"], SITE[name]["back_top"]
+            items = faces.near((x0 - 0.01, Y1 - 0.01, z - 0.01), (x1 + 0.01, Y1 + 0.05, z + 0.01))
+            on = [abs(M.first_hit(items, (x0 + (x1 - x0) * (k + 0.5) / 100, Y1 - 0.5, z),
+                                  (0.0, 1.0, 0.0), 1.0)[0] - 0.5) < 1e-9 for k in range(100)]
+            self.assertGreaterEqual(sum(on), 95, name)
+            self.assertTrue(on[0] and on[-1], name)
+
+    def test_thicknesses_and_the_open_slot(self):
+        S, pads, base = M.site_parts(B), SITE["pads"], SITE["base"]
+        for name, t in (("sample", 0.030), ("sheet", 0.018), ("base", 0.018)):
+            faces = sorted(S[name], key=lambda f: -math.sqrt(sum(c * c for c in M._newell(f))))
+            n = M._unit(M._newell(faces[0]))
+            self.assertAlmostEqual(abs(sum(a * (p - q) for a, p, q in zip(n, faces[1][0], faces[0][0]))), t,
+                                   places=9, msg=name)
+        for name in ("pad L", "pad R"):
+            lo, hi = bbox(p for f in S[name] for p in f)
+            self.assertAlmostEqual(hi[0] - lo[0], 0.045)
+            self.assertAlmostEqual(hi[2] - Z0, 0.045)                   # 45 mm above the floor bay
+        slot = ((pads["x"][0][1], base["y"][0] - 0.10, Z0), (pads["x"][1][0], base["y"][1], base["z"][0]))
+        self.assertGreaterEqual(slot[1][2] - Z0, 0.040)                 # dark slot under the open edge
+        self.assertGreaterEqual(slot[1][0] - slot[0][0], 0.60)
+        for stage in B.RAW:
+            for name, (_, _, faces) in GEOM[stage].items():
+                bad = [p for p in probe_points(faces) if in_box(p, *slot)]
+                self.assertEqual(bad[:3], [], f"{stage} {name} closes the slot")
+
+    def test_first_frame_shows_more_than_one_end_face(self):
+        """390x844 cover, 43 %: on frame 1 more than one narrow face reads (round 3: none)."""
+        r = M.first_frames(B, (1,))[1]
+        reads = M.distinct(r["ends"])
+        kinds = {(e["part"], M._face_kind(e)) for e in reads}
+        self.assertGreater(len(reads), 1)
+        self.assertLessEqual({("base", "front edge"), ("pad L", "end grain"), ("pad R", "end grain"),
+                              ("sample", "bevel")}, kinds)
+        self.assertGreaterEqual(r["area"] / (390 * 844), 0.04)          # round 3: 2.70 %
+        self.assertGreater(r["width"], 150)                             # CSS px; round 3: 109
+
+    def test_heights_step_and_the_bevel_runs_with_the_island_edge(self):
+        isl, main, sm, sh = M.cont("island"), L["formwork"]["main_axis"], SITE["sample"], SITE["sheet"]
+        tops = {n: max(v[2] for v in GEOM["shell"][n][1].verts) for n in M.GROUP}
+        self.assertAlmostEqual(tops["05_stack"], sh["top"])
+        self.assertAlmostEqual(tops["05_sample"], sm["top"])
+        self.assertGreaterEqual(sm["top"] - sh["top"], 0.10)            # plates of different height
+        self.assertGreaterEqual(sh["top"] - SITE["base"]["z"][1], 0.20)
+        a, b = M.bevel_line(L)
+        self.assertEqual((a[1], a[2]), (b[1], b[2]))                    # the bevel runs along x
+        bevel = [pts for pts, n, _, _ in GEOM["shell"]["05_sample"][2]
+                 if n[1] < -0.3 and n[2] > 0.3 and max(p[0] for p in pts) - min(p[0] for p in pts) > 0.5]
+        self.assertEqual(len(bevel), 1)
+        self.assertEqual(len({(round(p[1], 9), round(p[2], 9)) for p in bevel[0]}), 2)   # two level arrises
+        for frame in (1, 66, 81, 95, 110, 115, 122):
+            (ua, va), (ub, vb) = M.project(frame, a), M.project(frame, b)
+            edge = M.project(frame, (main, isl["y"][0], isl["top_z"]))[1]
+            self.assertAlmostEqual(va, vb, places=12)                   # horizontal like the island edge
+            self.assertGreater(va - edge, 10 / 540, frame)              # and below it
+            self.assertLess((M.project(frame, (main, Y1, a[2]))[0] - ub) * 960, 15, frame)   # ends at the joint
+        self.assertTrue(L["handoff"]["chip_z"][0] < a[2] < L["handoff"]["chip_z"][1])
+
+    def test_chip_is_on_the_free_corner_only(self):
+        """The chip widens the bevel at the free top left corner; the carrying arrises stay whole."""
+        sm = SITE["sample"]
+        (x0, x1), (_, length, thick), c = sm["x"], sm["size"], sm["bevel"]
+        pts = [local(B._slab_frame(sm), v) for v in GEOM["shell"]["05_sample"][1].verts]
+
+        def run(v, w):
+            us = [p[0] for p in pts if abs(p[1] - v) < 1e-9 and abs(p[2] - w) < 1e-9]
+            return min(us), max(us)
+
+        for v, w in ((0.0, 0.0), (length, 0.0), (0.0, thick)):          # on the base, on the formwork, front foot
+            self.assertAlmostEqual(run(v, w)[0], x0)
+            self.assertAlmostEqual(run(v, w)[1], x1)
+        front = {}
+        for u, v, w in pts:
+            if abs(w - thick) < 1e-9:
+                front[round(u, 6)] = max(front.get(round(u, 6), -1.0), v)
+        zone = max(dx for dx, _ in sm["chip"])
+        self.assertLessEqual(zone, 0.05)
+        for u, top in front.items():
+            if u > x0 + zone + 1e-9:
+                self.assertAlmostEqual(top, length - c, msg=u)          # the regular bevel
+        self.assertGreater(length - c - front[round(x0, 6)], 0.005)     # the chip at the corner
+        self.assertEqual(sm["chip"][-1][1], 0.0)                        # it runs out into the bevel
+        self.assertLess(c + max(e for _, e in sm["chip"]), thick - 0.003)   # a top end face remains
 
     def test_sample_is_inside_the_portrait_crop(self):
-        """390x844 cover, object-position-x 43 %: the sample is whole on frames 1 and 81."""
-        sm, sh = L["site"]["sample"], L["site"]["sample"]["size"]
-        scale = 844 * 16 / 9
-        left = (scale - 390) * 0.43 / scale
-        right = left + 390 / scale
-        for frame in (1, 81):
-            us = [M.project(frame, (x, Y1 - 0.06, z))[0] for x in sm["x"] for z in (Z0, sh[1])]
+        """390x844 cover, object-position-x 43 %: the sample is whole on frames 1 and 81 (by its
+        vertices since round 4), the whole group on frame 1."""
+        (left, right), _, _ = M.crop_portrait(0.43)
+        for frame, names in ((1, M.GROUP), (1, ("05_sample",)), (81, ("05_sample",))):
+            us = [M.project(frame, v)[0] for n in names for v in GEOM["shell"][n][1].verts]
             self.assertTrue(left < min(us) and max(us) < right, (frame, min(us), max(us), left, right))
 
     def test_sample_stays_below_the_island_line_on_115(self):
-        """In drawing the island is only lines: the sample keeps below its front top edge."""
-        isl, sm = M.cont("island"), L["site"]["sample"]
-        verts = GEOM["shell"]["05_sample"][1].verts
+        """In drawing the island is only lines: the sample, and since round 4 the whole group, keeps
+        10 px below its front top edge."""
+        isl = M.cont("island")
+        verts = [v for n in M.GROUP for v in GEOM["drawing"][n][1].verts]
         for frame in (110, 115, 122):
-            edge = M.project(frame, (sum(sm["x"]) / 2, isl["y"][0], isl["top_z"]))[1]
+            edge = M.project(frame, (sum(isl["x"]) / 2, isl["y"][0], isl["top_z"]))[1]
             top = min(M.project(frame, v)[1] for v in verts)
             self.assertGreater(top - edge, 10 / 540, frame)   # at least 10 px at 960x540
+
+    def test_group_only_in_shell_and_drawing_and_never_cut_in_the_portrait(self):
+        """Finish and home have no group; where finish meets it, the portrait crop has lost it."""
+        for stage in B.STATES:
+            have = {n for n in GEOM[stage] if n in M.GROUP}
+            self.assertEqual(have, set(M.GROUP) if stage in B.RAW else set(), stage)
+        verts = [v for n in M.GROUP for v in GEOM["shell"][n][1].verts]
+        (left, _), _, _ = M.crop_portrait(0.43)
+        met = []
+        for f in range(1, 289):
+            us = [M.project(f, v)[0] for v in verts]
+            for state, (p, q) in spans(f).items():
+                if state not in B.RAW and p < max(us) and q > min(us):
+                    met.append(f)
+                    self.assertLess(max(us), left, f)
+        self.assertTrue(met)
 
 
 class TraceTests(unittest.TestCase):
     def test_joint_chip_and_trace_are_identical_in_shell_and_drawing(self):
-        for name in ("05_formwork", "05_sample"):
+        for name in ("05_formwork", "05_stack", "05_sample"):
             self.assertEqual(digest(GEOM["shell"][name][1]), digest(GEOM["drawing"][name][1]))
 
     def test_main_joint_is_a_closed_v(self):

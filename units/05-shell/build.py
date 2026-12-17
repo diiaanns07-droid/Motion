@@ -3,12 +3,16 @@
 Concrete envelope with window reveals, a glazing pocket in the head and a cast
 ceiling niche for the hidden back-wall light. Shell and drawing show formwork
 with one construction joint on the mullion axis x=-2.4, plugged and open tie
-cones, the slab edge (kicker) at the foot of the walls and two stacked sheets by
-the left wall. Next to the joint a stone sample leans on the back wall, the
-right arris of the joint is chipped and one removed tie left a shallow, wide
-trace. Finish and home show parquet, stone with a deep rounded reveal at
-x=-0.72, five oak ribs on a recessed backing, oak veneer and a light trap at the
-foot of every wall. The floor of every state runs up to the inner pane.
+cones and the slab edge (kicker) at the foot of the walls. Left of the joint
+stands one site group on the back wall: two timber pads carry a plywood base
+whose open front edge sits over a dark slot, a low sheet leans on the formwork
+and in front of it a taller stone sample. The bevelled top arris of the sample
+runs along x like the front edge of the island in the drawing, its free left
+corner is chipped. The right arris of the joint is chipped and one removed tie
+left a shallow, wide trace. Finish and home show parquet, stone with a deep
+rounded reveal at x=-0.72, five oak ribs on a recessed backing, oak veneer and a
+light trap at the foot of every wall. The floor of every state runs up to the
+inner pane.
 
 Only bpy.data is used: no operators, files, network or clock. Every random
 value comes from a hash of spec.seed, so a surface is identical in every state
@@ -67,9 +71,16 @@ RIBS, RIB_W, RIB_ZONE = 5, 0.050, (0.10, 0.75)  # zone measured from the stone e
 RIB_FACE, BACKING_SET = 0.030, 0.060    # rib face before, backing behind the wall plane
 RIB_CHAMFER, GROOVE, STONE_ROUND = 0.003, (0.012, 0.008), 0.016
 
-SAMPLE = (0.60, 0.45, 0.020)  # stone sample: width along the wall, height of the face, thickness
-SAMPLE_LEAN, SAMPLE_SET = 7.0, 0.07   # degrees from vertical; right edge clear of the joint axis
-EMBED = 0.0005       # a leaning part bites into floor and wall: contact without a gap
+# site group of shell and drawing: the stone sample and two plywood sheets on timber pads
+PAD, PAD_IN, PAD_OUT = (0.045, 0.045), 0.15, 0.03   # pad section; inset from the base ends; run-out
+PLY = 0.018          # plywood sheets
+BASE, BASE_BACK, BASE_SET = (1.02, 0.218), 0.012, 0.03   # base: length, depth; off the formwork; short of the stone
+SHEET = (0.85, 0.30, 5.0)    # leaning sheet: width, face length, lean in degrees (stands left of the stone)
+SAMPLE = (0.60, 0.45, 0.030)  # stone sample: width along the wall, face length, thickness
+SAMPLE_LEAN, SAMPLE_SET = 12.0, 0.10  # degrees from vertical; right edge clear of the joint axis
+SAMPLE_BEVEL = 0.017  # 45° bevel on the top front arris, parallel to the island front edge: the light face
+SAMPLE_CHIP = ((0.0, 0.009), (0.016, 0.005), (0.042, 0.0))  # extra bevel width from the free left corner
+EMBED = 0.0005       # a resting part bites into its support: contact without a gap
 ISLAND = {"x": (-3.5, -0.9), "y": (3.0, 4.3), "top_z": 0.92}   # fallback for continuity.island
 
 
@@ -231,16 +242,76 @@ def _layout(spec):
                    "pitch": pitch, "width": RIB_W, "face_y": y1 - RIB_FACE,
                    "backing_y": y1 + BACKING_SET, "depth": RIB_FACE + BACKING_SET,
                    "chamfer": RIB_CHAMFER, "groove": GROOVE, "round": STONE_ROUND},
-        "site": {"stack": ((x0 + 0.20, y1 - 1.30), (x0 + 0.76, y1 - 0.15)), "shift": (0.012, 0.018),
-                 "bearers": (y1 - 1.20, y1 - 0.25), "sheet": 0.018,
-                 "sample": {"x": (main - SAMPLE_SET - SAMPLE[0], main - SAMPLE_SET), "wall_y": y1,
-                            "size": SAMPLE, "lean": SAMPLE_LEAN, "embed": EMBED}},
+        "site": _site(main, y1, z0),
         # where drawing 10 picks up the island: the vertical plane of the construction joint
         # meets the front edges of the island; the floor saw cut meets the foot at the same x
         "handoff": {"axis_x": main, "island_top": (main, isl["y"][0], isl["top_z"]),
                     "island_floor": (main, isl["y"][0], z0), "chip_z": (CHIP[0][0], CHIP[-1][0]),
                     "trace": trace},
     }
+
+
+def _site(main, y1, z0):
+    """One group by the back wall, left of the joint, in shell and drawing.
+
+    Two timber pads carry a plywood base sheet with an open front edge. On the
+    base a second sheet leans on the formwork, and in front of it the taller
+    stone sample, whose bevelled top arris runs along x like the front edge of
+    the island. Every leaning part rests on its back lower arris and its back
+    upper arris; each contact bites EMBED into the support.
+    """
+    sx1 = main - SAMPLE_SET
+    bx1 = sx1 - BASE_SET
+    bx0, by1 = bx1 - BASE[0], y1 - BASE_BACK
+    by0 = by1 - BASE[1]
+    pad_top = z0 + PAD[1]
+    base_z = (pad_top - EMBED, pad_top - EMBED + PLY)
+    foot = base_z[1] - EMBED
+
+    def leaning(x, size, deg, bevel=0.0):
+        width, length, thick = size
+        th = math.radians(deg)
+        back_top = (y1 + EMBED, foot + length * math.cos(th))
+        return {"x": x, "size": size, "lean": deg, "foot": (y1 + EMBED - length * math.sin(th), foot),
+                "back_top": back_top, "top": back_top[1] + (thick - bevel) * math.sin(th),
+                "front_foot": (y1 + EMBED - length * math.sin(th) - thick * math.cos(th),
+                               foot + thick * math.sin(th))}
+
+    sheet = leaning((bx0 + 0.03, bx0 + 0.03 + SHEET[0]), (SHEET[0], SHEET[1], PLY), SHEET[2])
+    sample = leaning((sx1 - SAMPLE[0], sx1), SAMPLE, SAMPLE_LEAN, SAMPLE_BEVEL)
+    sample.update({"wall_y": y1, "embed": EMBED, "bevel": SAMPLE_BEVEL, "chip": SAMPLE_CHIP})
+    return {
+        "stack": ((bx0, by0 - PAD_OUT), (sx1, by1)),    # plan of the whole group
+        "pads": {"x": [(c - PAD[0] / 2, c + PAD[0] / 2) for c in (bx0 + PAD_IN, bx1 - PAD_IN)],
+                 "y": (by0 - PAD_OUT, by1), "z": (z0 - EMBED, pad_top), "size": PAD},
+        "base": {"x": (bx0, bx1), "y": (by0, by1), "z": base_z, "thickness": PLY},
+        "sheet": sheet,
+        "sample": sample,
+        "embed": EMBED,
+    }
+
+
+def _slab_frame(part):
+    """Frame of a leaning part: u along x, v up the slab, w out of its front face."""
+    th = math.radians(part["lean"])
+    (y, z) = part["foot"]
+    return Frame((0.0, y, z), (1, 0, 0), (0, math.sin(th), math.cos(th)), (0, -math.cos(th), math.sin(th)))
+
+
+def _slab_rings(part, chip=()):
+    """(u, profile) rings of a leaning part; profile points are (v, w), bevel on the top front arris."""
+    (x0, x1), (_, length, thick) = part["x"], part["size"]
+    bevel = part.get("bevel", 0.0)
+
+    def profile(c):
+        if c <= 0:
+            return [(0.0, 0.0), (0.0, thick), (length, thick), (length, 0.0)]
+        return [(0.0, 0.0), (0.0, thick), (length - c, thick), (length, thick - c), (length, 0.0)]
+
+    rings = [(round(x0 + dx, 9), profile(bevel + extra)) for dx, extra in chip]
+    if not rings:
+        rings = [(x0, profile(bevel))]
+    return rings + [(x1, profile(bevel))]
 
 
 def _form_plan(fw, seed):
@@ -559,6 +630,42 @@ class Builder:
             emit([(rings[0][0][i][0], v0, rings[0][0][i][1]) for i in poly], (0.0, -1.0, 0.0))
             emit([(rings[-1][0][i][0], v1, rings[-1][0][i][1]) for i in poly], (0.0, 1.0, 0.0))
 
+    def loft(self, fr, rings, rand=0.0, offset=(0.0, 0.0)):
+        """Closed solid through convex (v, w) profiles placed at increasing u.
+
+        All profiles have the same number of points; a quad between two rings
+        that is not planar is split into two triangles.
+        """
+        self.part += 1
+
+        def emit(local, want):
+            self.face([fr(*p) for p in local], [_uv(p, want, offset) for p in local],
+                      fr.vec(*want), rand)
+
+        n = len(rings[0][1])
+        cv, cw = (sum(p[i] for p in rings[0][1]) / n for i in (0, 1))
+        for (ua, pa), (ub, pb) in zip(rings, rings[1:]):
+            for k in range(n):
+                (va, wa), (vb, wb) = pa[k], pa[(k + 1) % n]
+                ln = math.hypot(vb - va, wb - wa)
+                nv, nw = (wb - wa) / ln, (va - vb) / ln
+                if nv * ((va + vb) / 2 - cv) + nw * ((wa + wb) / 2 - cw) < 0:
+                    nv, nw = -nv, -nw
+                quad = [(ua,) + pa[k], (ua,) + pa[(k + 1) % n], (ub,) + pb[(k + 1) % n], (ub,) + pb[k]]
+                if _planar([fr(*p) for p in quad]):
+                    emit(quad, (0.0, nv, nw))
+                else:
+                    emit(quad[:3], (0.0, nv, nw))
+                    emit([quad[0], quad[2], quad[3]], (0.0, nv, nw))
+        emit([(rings[0][0],) + p for p in rings[0][1]], (-1.0, 0.0, 0.0))
+        emit([(rings[-1][0],) + p for p in rings[-1][1]], (1.0, 0.0, 0.0))
+
+
+def _planar(pts, tol=1e-9):
+    n = _newell(list(pts))
+    ln = math.sqrt(sum(c * c for c in n))
+    return all(abs(sum(c * (p - q) for c, p, q in zip(n, r, pts[0]))) <= tol * ln for r in pts[3:])
+
 
 def _frames(L):
     (x0, x1), y1, z0 = L["room"]["x"], L["room"]["y"][1], L["room"]["z"][0]
@@ -671,30 +778,20 @@ def _raw(L, seed):
         form.tile(F[frame], u0, u1, v0, v1, SKIN, bev, holes=holes, chip=chip,
                   rand=rand01(seed, name, i, j), offset=_offset(seed, name, i, j))
 
-    stack = Builder()   # two sheets on bearers, square to the left wall
-    (sx0, sy0), (sx1, sy1) = site["stack"]
-    t = site["sheet"]
-    for k, y in enumerate(site["bearers"]):
-        stack.box((sx0 - 0.03, y - 0.0225, z0 - 0.001), (sx1 + 0.03, y + 0.0225, z0 + 0.0445),
-                  rand=rand01(seed, "bearer", k))
-    for k, (dx, dy) in enumerate(((0.0, 0.0), site["shift"])):
-        zt = z0 + 0.044 + (k + 1) * t - 0.0005 * k
-        fr = Frame((0.0, 0.0, zt), (1, 0, 0), (0, 1, 0), (0, 0, 1))
-        stack.tile(fr, sx0 + dx, sx1 + dx, sy0 + dy, sy1 + dy, t, CLAD_BEVEL, back=True,
-                   rand=rand01(seed, "sheet", k), offset=_offset(seed, "sheet", k))
+    stack = Builder()   # two pads, the base sheet with its open front edge, a leaning sheet
+    pads, base = site["pads"], site["base"]
+    for k, (a, b) in enumerate(pads["x"]):
+        stack.box((a, pads["y"][0], pads["z"][0]), (b, pads["y"][1], pads["z"][1]), rand=rand01(seed, "pad", k))
+    fr = Frame((0.0, 0.0, base["z"][1]), (1, 0, 0), (0, 1, 0), (0, 0, 1))
+    stack.tile(fr, *base["x"], *base["y"], base["thickness"], CLAD_BEVEL, back=True,
+               rand=rand01(seed, "sheet", 0), offset=_offset(seed, "sheet", 0))
+    stack.loft(_slab_frame(site["sheet"]), _slab_rings(site["sheet"]),
+               rand=rand01(seed, "sheet", 1), offset=_offset(seed, "sheet", 1))
 
-    sample = Builder()  # stone sample on the floor bay, its head on the back formwork by the joint
+    sample = Builder()  # stone sample in front, its bevelled arris along x, its free corner chipped
     sm = site["sample"]
-    (xa, xb), (_, h, t), th = sm["x"], sm["size"], math.radians(sm["lean"])
-    yw, zb = sm["wall_y"] + sm["embed"], z0 - sm["embed"]
-    corners = []
-    for k in (0, 1):            # wall side, room side
-        for j in (0, 1):        # foot, head
-            for i in (0, 1):    # left, right
-                y = yw - (0.0 if j else h * math.sin(th)) - k * t * math.cos(th)
-                z = zb + (h * math.cos(th) if j else 0.0) + k * t * math.sin(th)
-                corners.append(((xa, xb)[i], y, z))
-    sample.hexa(corners, rand=rand01(seed, "sample"))
+    sample.loft(_slab_frame(sm), _slab_rings(sm, sm["chip"]), rand=rand01(seed, "sample"),
+                offset=_offset(seed, "sample"))
     return [("05_floor_concrete", "concrete", floor), ("05_kicker", "concrete", cast),
             ("05_formwork", "concrete", form), ("05_stack", "oak", stack),
             ("05_sample", "stone", sample)]

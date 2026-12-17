@@ -1,13 +1,13 @@
-"""Unit 05 · reproducible calculations for rounds 2 and 3 (no Blender, standard library only).
+"""Unit 05 · reproducible calculations for rounds 2 to 4 (no Blender, standard library only).
 
 Run from the repository root:
 
     python units/05-shell/measure.py
-    python units/05-shell/measure.py --before build/r2_build.py   # side by side
-    python units/05-shell/measure.py --before build/r2_build.py --only phone dims traces
+    python units/05-shell/measure.py --before build/r3_build.py   # side by side
+    python units/05-shell/measure.py --before build/r3_build.py --only first site edge light
 
-`--before` takes an older build.py, for example the round 2 version:
-git show d14a24d:units/05-shell/build.py > build/r2_build.py
+`--before` takes an older build.py, for example the round 3 version:
+git show 3916def:units/05-shell/build.py > build/r3_build.py
 
 Every number printed here is a calculation on the module geometry and on the
 contract camera. It is not a render: materials 07 and lights 08 are replaced by
@@ -25,7 +25,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "core"))
-from contract import SPEC, pose, spans  # noqa: E402
+from contract import SPEC, pose, screen_x, spans  # noqa: E402
 
 K = SPEC["camera"]["lens"] / SPEC["camera"]["sensor"]
 ASPECT = 16 / 9
@@ -1077,27 +1077,29 @@ def island_edges():
 
 
 def section_dims(mods):
-    print("## 10. Sample against the drawing of 10 on 110, 115 and 122\n")
+    print("## 10. Site objects against the drawing of 10 on 110, 115 and 122\n")
     isl = cont("island")
     rows = []
     for label, m in mods:
         parts = m.geometry(SPEC, "drawing")
         for frame in (110, 115, 122):
-            smp, ss = visible(parts, posts(), frame, "05_sample")
             segs = _segments_px(frame, island_edges())
             band = [project(frame, p) for p in ((isl["x"][0], isl["y"][0], BAND[0]), (isl["x"][1], isl["y"][0], BAND[0]),
                                                  (isl["x"][1], isl["y"][0], BAND[1]), (isl["x"][0], isl["y"][0], BAND[1]))]
             band = [(a * 960, b * 540) for a, b in band]
-            near = min((_dist_seg(u * 960, v * 540, sg) for u, v in smp for sg in segs), default=None)
-            inband = sum(_inside2(band, u * 960, v * 540) for u, v in smp)
-            gap_band = min((v * 540 - max(y for _, y in band) for u, v in smp), default=None)
-            on_lines = sum(1 for u, v in smp if any(_dist_seg(u * 960, v * 540, sg) < 3.0 for sg in segs))
-            rows.append((label, frame, "%.0f" % (len(smp) / ss ** 2), f1(near), on_lines, inband, f1(gap_band)))
-    table(rows, ("version", "frame", "sample px²", "min px to island edges", "subsamples within 3 px",
-                 "in dimension band", "px below the band"))
+            for target in ("05_stack", "05_sample"):
+                smp, ss = visible(parts, posts(), frame, target)
+                near = min((_dist_seg(u * 960, v * 540, sg) for u, v in smp for sg in segs), default=None)
+                inband = sum(_inside2(band, u * 960, v * 540) for u, v in smp)
+                gap_band = min((v * 540 - max(y for _, y in band) for u, v in smp), default=None)
+                on_lines = sum(1 for u, v in smp if any(_dist_seg(u * 960, v * 540, sg) < 3.0 for sg in segs))
+                rows.append((label, frame, target, "%.0f" % (len(smp) / ss ** 2), f1(near), on_lines, inband,
+                             f1(gap_band)))
+    table(rows, ("version", "frame", "object", "visible px²", "min px to island edges",
+                 "subsamples within 3 px", "in dimension band", "px below the band"))
     print("Island edges: the 12 edges of continuity.island as 10 draws them; dimension band: the "
           "front plane y=%.2f between z=%.2f and %.2f over the island length (assumed place of the "
-          "main chain and its digits, above the front top edge). The sample is the same object in "
+          "main chain and its digits, above the front top edge). The site objects are the same in "
           "shell and drawing.\n" % (isl["y"][0], BAND[0], BAND[1]))
 
 
@@ -1362,6 +1364,418 @@ def section_reflection(mods, frame=432, n=480):
           % (n, n, "core/extension.py" if _has_extension() else "brief formula", where, *mods[-1][1].layout(SPEC)["reveals"]["jambs"]))
 
 
+# --------------------------------------------------------------------------- 15  round 4
+GROUP = ("05_stack", "05_sample")      # the site group of shell and drawing
+FIRST = (1, 12, 30, 60, 81)            # frames of the brief, measured at 60 fps
+DISTINCT = (1.5, 4.0)                  # a narrow face reads: px wide at 960 and px² visible in the crop
+PART_NAMES = {("05_stack", 1): "pad L", ("05_stack", 2): "pad R", ("05_stack", 3): "base",
+              ("05_stack", 4): "sheet", ("05_sample", 1): "sample"}
+
+
+def _unit(n):
+    ln = math.sqrt(sum(c * c for c in n))
+    return tuple(c / ln for c in n)
+
+
+def group_polys(parts, extra=()):
+    """All polygons; faces of the site group are labelled 'object#face'."""
+    return [("%s#%d" % (name, k) if name in GROUP else name, [b.verts[i] for i in ids])
+            for name, _, b in parts for k, ids in enumerate(b.faces)] + list(extra)
+
+
+def end_faces(parts):
+    """{(object, face): (part, area, unit normal)} for the narrow faces of the site group.
+
+    A narrow face has less than a quarter of the area of the largest face of its
+    part and turns more than 10° from it: sheet edges, end grain, bevel, chip.
+    """
+    out = {}
+    for name, _, b in parts:
+        if name not in GROUP:
+            continue
+        faces = []
+        for k, (ids, part) in enumerate(zip(b.faces, b.element)):
+            n = _newell([b.verts[i] for i in ids])
+            faces.append((k, part, 0.5 * math.sqrt(sum(c * c for c in n)), _unit(n)))
+        big = {}
+        for k, part, area, n in faces:
+            if area > big.get(part, (0.0, None))[0]:
+                big[part] = (area, n)
+        for k, part, area, n in faces:
+            am, nm = big[part]
+            if area < 0.25 * am and abs(sum(a * c for a, c in zip(n, nm))) < math.cos(math.radians(10)):
+                out[(name, k)] = (part, area, n)
+    return out
+
+
+def face_width(frame, pts, width=960):
+    """Mean projected width of a narrow face in px: projected area over the longest projected edge."""
+    q = [project(frame, p) for p in pts]
+    q = [(a * width, b * width / ASPECT) for a, b in q]
+    area = abs(sum(a * d - c * b for (a, b), (c, d) in zip(q, q[1:] + q[:1]))) / 2
+    edge = max(math.hypot(q[i][0] - q[i - 1][0], q[i][1] - q[i - 1][1]) for i in range(len(q)))
+    return area / edge if edge else 0.0
+
+
+def first_frames(m, frames=FIRST, crop=None, ss=2, stage="shell"):
+    """Visible site group inside a screen crop; the unit and the posts of 02 occlude.
+
+    Per frame: area in CSS px², visible box and width in CSS px, and every narrow
+    face seen inside the crop with its projected width (px of 960) and its
+    visible area (px² of 960).
+    """
+    (a, b), scale, offset = crop or crop_portrait(0.43)
+    parts = m.geometry(SPEC, stage)
+    polys = group_polys(parts, posts())
+    ends = end_faces(parts)
+    faces = {(name, k): [g.verts[i] for i in ids] for name, _, g in parts if name in GROUP
+             for k, ids in enumerate(g.faces)}
+    verts = [p for pts in faces.values() for p in pts]
+    out = {}
+    for f in frames:
+        r = Raster(f, window_of(f, verts), ss=ss)
+        r.add(polys)
+        inside = [((i + 0.5) / r.W, (j + 0.5) / r.H, n) for (i, j), n in r.name.items()
+                  if n.split("#")[0] in GROUP and a <= (i + 0.5) / r.W <= b]
+        res = {"area": len(inside) / ss ** 2 * scale ** 2, "box": None, "width": 0.0, "ends": []}
+        if inside:
+            us, vs = [u for u, _, _ in inside], [v for _, v, _ in inside]
+            res["box"] = (min(us) * 960 * scale - offset, max(us) * 960 * scale - offset,
+                          min(vs) * 540 * scale, max(vs) * 540 * scale)
+            res["width"] = res["box"][1] - res["box"][0]
+        count = {}
+        for _, _, n in inside:
+            name, k = n.split("#")
+            if (name, int(k)) in ends:
+                count[(name, int(k))] = count.get((name, int(k)), 0) + 1
+        for key, c in sorted(count.items(), key=lambda kv: -kv[1]):
+            part, _, normal = ends[key]
+            res["ends"].append({"object": key[0], "face": key[1], "normal": normal, "px2": c / ss ** 2,
+                                "part": PART_NAMES.get((key[0], part), "%s/%d" % (key[0], part)),
+                                "width": face_width(f, faces[key]),
+                                "dx": max(p[0] for p in faces[key]) - min(p[0] for p in faces[key])})
+        out[f] = res
+    return out
+
+
+def distinct(ends):
+    return [e for e in ends if e["width"] >= DISTINCT[0] and e["px2"] >= DISTINCT[1]]
+
+
+def _face_kind(e):
+    n, part = e["normal"], e["part"]
+    if abs(n[0]) > 0.9:
+        return "side end"
+    if n[1] < -0.9:
+        return "end grain" if part.startswith("pad") else "front edge"
+    if n[2] > 0.9:
+        return "top edge"
+    if n[1] < -0.2 and n[2] > 0.2:
+        return "chip" if e["dx"] < 0.05 else "bevel"
+    return "(%.2f, %.2f, %.2f)" % n
+
+
+def section_first(mods):
+    print("## 15. Frames 1…81: the site group in the portrait crop and on a 1440×900 screen\n")
+    rows, ends = [], {}
+    crops = (("390×844, 43 %", crop_portrait(0.43), 390 * 844),
+             ("1440×900, 43 %", crop_portrait(0.43, (1440, 900)), 1440 * 900),
+             ("1440×900, 50 %", crop_portrait(0.50, (1440, 900)), 1440 * 900))
+    for label, m in mods:
+        for cname, crop, screen in crops:
+            frames = FIRST if cname.startswith("390") else (1, 30, 81)
+            for f, r in first_frames(m, frames, crop).items():
+                box = ("x %.0f–%.0f, y %.0f–%.0f" % r["box"]) if r["box"] else "—"
+                rows.append((label, cname, f, "%.0f" % r["area"], "%.2f %%" % (100 * r["area"] / screen),
+                             "%.1f" % r["width"], box, len(distinct(r["ends"]))))
+                if cname.startswith("390") and f == 1:
+                    ends[label] = r["ends"]
+    table(rows, ("version", "screen, object-position-x", "frame", "CSS px²", "share of screen",
+                 "visible width CSS px", "box CSS px", "narrow faces that read"))
+    rows = []
+    for label, es in ends.items():
+        for e in es:
+            rows.append((label, e["object"], e["part"], e["face"], _face_kind(e), "%.2f" % e["width"],
+                         "%.1f" % (e["width"] * 844 * ASPECT / 960), "%.1f" % e["px2"],
+                         "yes" if e in distinct(es) else "no"))
+    table(rows, ("version", "object", "part", "face", "kind", "width px of 960", "width CSS px",
+                 "visible px² of 960", "reads"))
+    print("Cover crop: the video is scaled to the screen height and object-position-x picks the "
+          "visible strip (390×844 at 43 %%: u %.4f…%.4f; 1440×900 at 43 %%: u %.4f…%.4f). Area and "
+          "box count 2×2 subsamples per pixel whose nearest surface belongs to 05_stack or "
+          "05_sample; the unit and the posts of 02 occlude. A narrow face is smaller than a quarter "
+          "of the largest face of its part and turns more than 10° from it; it reads when it is at "
+          "least %.1f px wide at 960 (%.1f CSS px on the phone) and %.0f px² of it are visible "
+          "inside the crop. Geometry only: whether a face reads in the render also depends on "
+          "07 and 08.\n" % (*crop_portrait(0.43)[0], *crop_portrait(0.43, (1440, 900))[0],
+                            DISTINCT[0], DISTINCT[0] * 844 * ASPECT / 960, DISTINCT[1]))
+
+
+# --------------------------------------------------------------------------- 16
+def site_parts(m, stage="shell"):
+    """{label: faces} of the convex parts of the site group."""
+    out = {}
+    for name, _, b in m.geometry(SPEC, stage):
+        if name in GROUP:
+            for ids, part in zip(b.faces, b.element):
+                out.setdefault(PART_NAMES.get((name, part), "%s/%d" % (name, part)), []).append(
+                    [b.verts[i] for i in ids])
+    return out
+
+
+def _planes(faces):
+    allv = [p for f in faces for p in f]
+    c = tuple(sum(p[k] for p in allv) / len(allv) for k in range(3))
+    out = []
+    for f in faces:
+        n = _unit(_newell(f))
+        d = sum(a * b for a, b in zip(n, f[0]))
+        if sum(a * b for a, b in zip(n, c)) > d:
+            n, d = tuple(-x for x in n), -d
+        out.append((n, d))
+    return out
+
+
+def _probes(faces):
+    for f in faces:
+        yield from f
+        yield tuple(sum(p[k] for p in f) / len(f) for k in range(3))
+        for p, q in zip(f, f[1:] + f[:1]):
+            yield tuple((a + b) / 2 for a, b in zip(p, q))
+
+
+def penetration(a, b):
+    """Deepest probe point of the faces a inside the convex solid b, m; negative: a lower bound of the gap."""
+    pl = _planes(b)
+    return max(-max(sum(x * y for x, y in zip(n, p)) - d for n, d in pl) for p in _probes(a))
+
+
+def convex(faces, tol=1e-9):
+    pl = _planes(faces)
+    return all(sum(x * y for x, y in zip(n, p)) - d <= tol for p in _probes(faces) for n, d in pl)
+
+
+def _seg_dist(p, a, b):
+    d = [y - x for x, y in zip(a, b)]
+    t = max(0.0, min(1.0, sum((x - y) * z for x, y, z in zip(p, a, d)) / (sum(z * z for z in d) or 1.0)))
+    return math.dist(p, [x + t * z for x, z in zip(a, d)])
+
+
+def _one_way(a, b):
+    edges = [(p, q) for f in b for p, q in zip(f, f[1:] + f[:1])]
+    pts = list(_probes(a)) + [tuple(p + (q - p) * k / 20 for p, q in zip(e0, e1))
+                              for f in a for e0, e1 in zip(f, f[1:] + f[:1]) for k in range(1, 20)]
+    best = min(_seg_dist(p, *e) for p in pts for e in edges)
+    for f in b:      # points of a over the faces of b
+        n = _unit(_newell(f))
+        ax = max(range(3), key=lambda k: abs(n[k]))
+        i, j = [k for k in range(3) if k != ax]
+        poly = [(v[i], v[j]) for v in f]
+        for p in pts:
+            h = sum(x * (pc - fc) for x, pc, fc in zip(n, p, f[0]))
+            q = [pc - h * nc for pc, nc in zip(p, n)]
+            if _inside2(poly, q[i], q[j]):
+                best = min(best, abs(h))
+    return best
+
+
+def clearance(a, b):
+    """Smallest distance between two separate solids, m: vertices, sampled edges and faces both ways."""
+    return min(_one_way(a, b), _one_way(b, a))
+
+
+def section_site(mods):
+    print("## 16. Supports, contacts and clearances of the site group\n")
+    label, m = mods[-1]
+    L = m.layout(SPEC)
+    site, y1, z0 = L["site"], L["room"]["y"][1], L["room"]["z"][0]
+    S = site_parts(m)
+    rows = []
+    for a, b in ((x, y) for x in S for y in S if x != y):
+        d = penetration(S[a], S[b])
+        if d > -0.002:
+            rows.append((a, b, "%.5f" % d))
+    table(rows, ("part", "rests in", "depth m"))
+    pads, base, sh, sm = site["pads"], site["base"], site["sheet"], site["sample"]
+    rows = [
+        ("pads on the floor bays (z=%.3f)" % z0, "%.4f" % (z0 - pads["z"][0])),
+        ("sheet head in the formwork (y=%.3f)" % y1, "%.4f" % (sh["back_top"][0] - y1)),
+        ("sample head in the formwork", "%.4f" % (sm["back_top"][0] - y1)),
+        ("slot under the base: height", "%.4f" % (base["z"][0] - z0)),
+        ("slot under the base: open length between the pads",
+         "%.3f" % (pads["x"][1][0] - pads["x"][0][1])),
+        ("base behind: off the formwork", "%.4f" % (y1 - base["y"][1])),
+        ("sample to sheet: smallest distance", "%.4f" % clearance(S["sample"], S["sheet"])),
+        ("sample overhang past the right end of the base", "%.3f" % (sm["x"][1] - base["x"][1])),
+        ("sample right edge to the joint axis", "%.3f" % (L["formwork"]["main_axis"] - sm["x"][1])),
+        ("group front to the back of the island", "%.3f" % (site["stack"][0][1] - cont("island")["y"][1])),
+        ("group front to the inner pane", "%.3f" % (site["stack"][0][1] - L["threshold"]["glass_y"][1])),
+        ("sample top above the sheet top", "%.3f" % (sm["top"] - sh["top"])),
+        ("thickness: sample, sheets, pads", "%.3f, %.3f, %.3f×%.3f" % (sm["size"][2], base["thickness"],
+                                                                    *pads["size"])),
+        ("lean: sample, sheet (degrees from vertical)", "%.1f, %.1f" % (sm["lean"], sh["lean"])),
+        ("sample convex (chip included)", "yes" if convex(S["sample"]) else "NO"),
+    ]
+    table(rows, ("check, current version", "m"))
+    print("Depth: the deepest vertex, face centre or edge midpoint of one part inside the convex "
+          "solid of another; every pair closer than 2 mm is listed, so an unlisted pair stands "
+          "at least 2 mm apart. Pads bite into the floor bays and the heads of the leaning parts "
+          "bite into the formwork by the same EMBED; their back lower arrises rest on the base. "
+          "The base rests on the two pads only; the centre of the sample (x=%.3f) lies between "
+          "the pads (x=%.3f and %.3f), and its right end passes the shorter base by %.3f m, so "
+          "the base corner stays off the joint on screen.\n"
+          % (sum(sm["x"]) / 2, sum(pads["x"][0]) / 2, sum(pads["x"][1]) / 2, sm["x"][1] - base["x"][1]))
+
+
+# --------------------------------------------------------------------------- 17
+def bevel_line(L):
+    """Lower arris of the light bevel of the sample: two points along x, outside the chip."""
+    sm = L["site"]["sample"]
+    th = math.radians(sm["lean"])
+    (y, z), (_, length, thick), c = sm["foot"], sm["size"], sm["bevel"]
+    vv, ww = length - c, thick
+    p = (y + vv * math.sin(th) - ww * math.cos(th), z + vv * math.cos(th) + ww * math.sin(th))
+    x0 = sm["x"][0] + max(dx for dx, _ in sm["chip"])
+    return (x0, p[0], p[1]), (sm["x"][1], p[0], p[1])
+
+
+def section_edge(mods, frames=(1, 30, 66, 81, 95, 110, 115, 122)):
+    print("## 17. The bevel of the sample, the joint and the front edge of the island of 10\n")
+    label, m = mods[-1]
+    L = m.layout(SPEC)
+    isl, main, y1 = cont("island"), L["formwork"]["main_axis"], L["room"]["y"][1]
+    a, b = bevel_line(L)
+    e0, e1 = (isl["x"][0], isl["y"][0], isl["top_z"]), (isl["x"][1], isl["y"][0], isl["top_z"])
+    rows = []
+    for f in frames:
+        (ua, va), (ub, vb) = project(f, a), project(f, b)
+        (uc, vc), (ud, vd) = project(f, e0), project(f, e1)
+        ang_b = math.degrees(math.atan2((vb - va) * 540, (ub - ua) * 960))
+        ang_e = math.degrees(math.atan2((vd - vc) * 540, (ud - uc) * 960))
+        uj = project(f, (main, y1, b[2]))[0]
+        uh = project(f, L["handoff"]["island_top"])
+        st = ", ".join(k for k, (p, q) in spans(f).items() if p <= ub <= q)
+        rows.append((f, st, "%.3f" % ang_b, "%.3f" % ang_e, "%.1f" % (va * 540), "%.1f" % (vc * 540),
+                     "%.1f" % ((va - vc) * 540), "%.1f" % ((uj - ub) * 960),
+                     "%.1f, %.1f" % ((uh[0] - ub) * 960, (uh[1] - va) * 540)))
+    table(rows, ("frame", "state at the bevel end", "bevel angle °", "island edge angle °", "bevel v px",
+                 "island edge v px", "bevel below the edge px", "bevel end → joint px",
+                 "bevel end → hand-off point px (x, y)"))
+    print("Both lines run along x: the bevel arris from x=%.3f to %.3f at y=%.4f, z=%.4f and the "
+          "front top edge of continuity.island at y=%.2f, z=%.2f. The camera has no roll or yaw, "
+          "so both stay horizontal on screen at every frame. The bevel ends %.2f m left of the "
+          "joint axis at the height of the joint chip (z=%.2f…%.2f): the eye runs along the light "
+          "line to the joint, and 10 starts the island at the same axis.\n"
+          % (a[0], b[0], a[1], a[2], isl["y"][0], isl["top_z"], main - b[0], *L["handoff"]["chip_z"]))
+    print("Posts of 02 against the site group, full 16:9 frame (u of the projected vertices):\n")
+    rows = []
+    verts = [p for name, _, g in m.geometry(SPEC, "shell") if name in GROUP for p in g.verts]
+    (pa, pb), _, _ = crop_portrait(0.43)
+    last = None
+    for f in range(1, 289):
+        us = [project(f, p)[0] for p in verts]
+        lo, hi = min(us), max(us)
+        cross = [e for e in SPEC["panes"]["edges"] if lo <= screen_x(f, e) <= hi]
+        state = "cut by post %s" % ", ".join("%.1f" % e for e in cross) if cross else ""
+        if hi < pa:
+            state = (state + "; " if state else "") + "outside the portrait crop"
+        if state != last:
+            rows.append((f, "%.3f…%.3f" % (lo, hi), state or "whole, between posts",
+                         ", ".join("%s %.3f…%.3f" % (k, p, q) for k, (p, q) in spans(f).items())))
+            last = state
+    table(rows, ("from frame", "group u", "group", "states on screen"))
+    print("A row starts where the situation changes. The boundary between two states is the "
+          "centre of an opaque post; shell and drawing build the group from the same data, so the "
+          "shell/drawing boundary passes it without a change. At the drawing/finish boundary the "
+          "group ends at the post centre, under the post.\n")
+
+
+# --------------------------------------------------------------------------- 18
+def _items(polys):
+    out = []
+    for name, pts in polys:
+        n = _unit(_newell(pts))
+        d = sum(a * c for a, c in zip(n, pts[0]))
+        lo = tuple(min(p[k] for p in pts) for k in range(3))
+        hi = tuple(max(p[k] for p in pts) for k in range(3))
+        ax = max(range(3), key=lambda k: abs(n[k]))
+        i, j = [k for k in range(3) if k != ax]
+        out.append((n, d, lo, hi, i, j, [(p[i], p[j]) for p in pts], name))
+    return out
+
+
+def emitter(kind, L, nu, nv):
+    """Lambert patches of equal radiance: the glazed opening (kind 'window') or the soffit."""
+    (x0, x1), (y0, _) = L["room"]["x"], L["room"]["y"]
+    if kind == "window":
+        j0, j1 = L["reveals"]["jambs"]
+        head = L["ceiling"]
+        da = (j1 - j0) * head / (nu * nv)
+        return [((j0 + (i + 0.5) * (j1 - j0) / nu, 0.0, (k + 0.5) * head / nv), (0, 1, 0), da)
+                for i in range(nu) for k in range(nv)]
+    ceil, ny = L["ceiling"], L["niche"]["y"][0]
+    da = (x1 - x0) * (ny - y0) / (nu * nv)
+    return [((x0 + (i + 0.5) * (x1 - x0) / nu, y0 + (k + 0.5) * (ny - y0) / nv, ceil), (0, 0, -1), da)
+            for i in range(nu) for k in range(nv)]
+
+
+def irradiance(items, p, n, src):
+    e = 0.0
+    for q, nq, da in src:
+        d = [b - a for a, b in zip(p, q)]
+        r = math.sqrt(sum(c * c for c in d))
+        d = [c / r for c in d]
+        cp, cq = sum(a * b for a, b in zip(n, d)), -sum(a * b for a, b in zip(nq, d))
+        if cp > 0 and cq > 0 and first_hit(items, p, d, r - 1e-4)[0] >= r - 1e-4:
+            e += cp * cq * da / (r * r)
+    return e / math.pi
+
+
+def light_points(L):
+    site, (_, y1) = L["site"], L["room"]["y"]
+    sm, base = site["sample"], site["base"]
+    th = math.radians(sm["lean"])
+    up, fn = (0, math.sin(th), math.cos(th)), (0, -math.cos(th), math.sin(th))
+    (yf, zf), (_, length, thick), c = sm["foot"], sm["size"], sm["bevel"]
+    xm = sum(sm["x"]) / 2
+    xb = (base["x"][0] + sm["x"][0]) / 2     # base edge left of the sample, in front of the sheet
+
+    def on(s, w):
+        return (xm, yf + s * up[1] + w * fn[1], zf + s * up[2] + w * fn[2])
+
+    return {
+        "sample face (middle)": (on(length / 2, thick + 1e-3), fn),
+        "sample bevel (middle)": (on(length - c / 2 + 7e-4, thick - c / 2 + 7e-4),
+                                  _unit([a + b for a, b in zip(up, fn)])),
+        "base front edge": ((xb, base["y"][0] - 1e-3, sum(base["z"]) / 2), (0, -1, 0)),
+        "floor in the slot under the base": ((xb, sum(base["y"]) / 2, 1e-3), (0, 0, 1)),
+        "floor 0.6 m in front of the group": ((xb, base["y"][0] - 0.6, 1e-3), (0, 0, 1)),
+        "base top in front of the sample foot": ((xm, sm["front_foot"][0] - 4e-3, base["z"][1] + 1e-3), (0, 0, 1)),
+        "wall 15 mm above the sample": ((xm, y1 - 1e-3, sm["top"] + 0.015), (0, -1, 0)),
+        "wall at z=1.0 (reference)": ((xm, y1 - 1e-3, 1.0), (0, -1, 0)),
+    }
+
+
+def section_light(mods, stage="shell"):
+    print("## 18. Plain light models at the site group (current version)\n")
+    label, m = mods[-1]
+    L = m.layout(SPEC)
+    box = ((-4.2, 4.9, -0.1), (-1.9, 5.75, 0.9))
+    polys = [pp for pp in polys_of(m.geometry(SPEC, stage))
+             if all(min(p[k] for p in pp[1]) <= box[1][k] and max(p[k] for p in pp[1]) >= box[0][k]
+                    for k in range(3))]
+    items = _items(polys + posts())
+    src = {"window": emitter("window", L, 48, 14), "soffit": emitter("soffit", L, 48, 24)}
+    rows = []
+    for name, (p, n) in light_points(L).items():
+        rows.append((name, *("%.3f" % irradiance(items, p, n, s) for s in src.values())))
+    table(rows, ("point", "glazed opening", "soffit"))
+    print("Relative irradiance, Lambert patches of equal radiance (the glazed opening between the "
+          "jambs up to the head, or the soffit up to the niche), occluded by the unit near the "
+          "group and by the posts of 02. Neither is the light of 08: the two columns bracket a "
+          "window key and a top light. The bevel turns 45° towards the soffit, the base edge "
+          "faces the opening and the slot under the base stays dark in both.\n")
+
 def _has_extension():
     try:
         import extension  # noqa: F401, PLC0415
@@ -1371,7 +1785,8 @@ def _has_extension():
 
 
 SECTIONS = ("project", "coverage", "ribs", "gap", "ties", "leaks", "hashes", "floor",
-            "phone", "dims", "traces", "handoff", "ribs173", "reflection")
+            "phone", "dims", "traces", "handoff", "ribs173", "reflection",
+            "first", "site", "edge", "light")
 
 
 def main():
@@ -1415,6 +1830,14 @@ def main():
         section_ribs173(mods)
     if "reflection" in want:
         section_reflection(mods)
+    if "first" in want:
+        section_first(mods)
+    if "site" in want:
+        section_site(mods)
+    if "edge" in want:
+        section_edge(mods)
+    if "light" in want:
+        section_light(mods)
 
 
 if __name__ == "__main__":
