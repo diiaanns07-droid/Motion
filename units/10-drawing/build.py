@@ -49,8 +49,10 @@ ARRIS = 0.004
 FILLET_STEPS = 4
 SOFA_BACK_DEPTH = 0.26  # assumption: no task fixes the depth of the back
 
-# Unit 02's post section in depth, cap face to the back of the tube: what hides the pen.
-POST_DEPTH = (-0.070, 0.140)
+# Unit 02's post section, what hides the pen: (half width, y from, y to) of the cap, the core
+# through the glass, the inner stop and the tube, from the street face to the back.
+POST_SECTION = ((0.0425, -0.070, -0.0204), (0.0325, -0.018, 0.0204), (0.0425, 0.0204, 0.0304),
+                (0.0325, 0.0304, 0.140))
 
 # Three weights. Pen: on-screen width in pixels in a 1920 px wide frame. Ink: radiance after
 # the exposure of the pass.
@@ -86,10 +88,15 @@ LOOK_AHEAD = 5.0  # frames: the pen slows before a corner or a coming into view 
 STOP_FRAMES = 8.0  # the smooth stop at the main junction
 PACE_RANGE = (5.0, 600.0)  # px per frame searched for the visible pace
 FALLBACK_START = 73.0  # start frame when core.contract cannot be loaded
-# The one dimension develops after the walk closes: lines first, then the value is written.
-DIM_DELAY = (1.0, 5.0)
-VALUE_DELAY = (4.0, 9.0)
-DIM_OFFSET = 0.16  # dimension line right of the stone end, in the plane of the front
+# The one dimension develops as the walk closes: its lines from three frames before the pen comes
+# to rest (it has covered 99 % by then), the value written by two frames after (112), so the
+# 390x844 crop shows the whole dimension for 20 frames and 16:9 for 44.
+DIM_DELAY = (-3.0, 0.5)
+VALUE_DELAY = (-1.5, 2.0)
+# Dimension line left of the stone end, under the countertop overhang in the plane of the front:
+# a dark ground under the stone, and clear of the sofa, whose left end in perspective covers the
+# strip right of the stone end on 110-118.
+DIM_OFFSET = -0.14
 EXT_GAP = 0.02  # extension lines start this far from the object
 EXTEND = 0.04  # extension lines pass the dimension line by this much
 OVERSHOOT = 0.02  # the dimension line passes its upper tick
@@ -176,6 +183,7 @@ def curve_object(bpy, collection, group, part, material):
     obj = bpy.data.objects.new(PREFIX + "drawing_" + group, data)
     obj["10_group"] = group
     obj["10_weight"] = GROUP_INK[group]
+    obj["10_splines"] = [stable_id(line["key"]) for line in part["splines"]]  # spline order -> stable id
     # A drawing aid: seen by the camera and through glass, but casts and bounces nothing.
     for flag in ("visible_diffuse", "visible_glossy", "visible_shadow", "visible_volume_scatter"):
         if hasattr(obj, flag):
@@ -270,10 +278,6 @@ def _dot(a, b):
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
-def _cross(a, b):
-    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-
-
 def _unit(a):
     return _mul(a, 1.0 / math.sqrt(_dot(a, a)))
 
@@ -312,7 +316,6 @@ class View:
         cam = spec["camera"]
         self.k = cam["lens"] / cam["sensor"]
         self.aspect = REF_WIDTH / REF_HEIGHT
-        self.half = spec["panes"]["post_width"] / 2
         self._bands, self._panes, self._end = {}, {}, None
 
     def project(self, f, p):
@@ -328,7 +331,8 @@ class View:
         if f not in self._bands:
             out = []
             for edge in self.spec["panes"]["edges"]:
-                us = [self.project(f, (edge + side * self.half, y, 1.0))[0] for y in POST_DEPTH for side in (-1, 1)]
+                us = [self.project(f, (edge + side * half, y, 1.0))[0]
+                      for half, y0, y1 in POST_SECTION for y in (y0, y1) for side in (-1, 1)]
                 out.append((min(us), max(us)))
             self._bands[f] = tuple(out)
         return self._bands[f]
@@ -524,14 +528,15 @@ def walk_route(spec, nodes, walk):
     the arris radius, one pen radius per point for a constant width on screen."""
     floor = spec["room"]["z"][0]
     names = [walk[0][0]] + [q for _, q, _ in walk]
-    r_floor = pen_radius(spec, "w1", nodes[names[0]], lying=True)
+    tier = GROUP_PEN["gesture"]
+    r_floor = pen_radius(spec, tier, nodes[names[0]], lying=True)
     pts = [(p[0], p[1], floor + lift(r_floor)) if p[2] <= floor + 1e-9 else p for p in (nodes[n] for n in names)]
     points = [pts[0]]
     for a, b, c in zip(pts, pts[1:], pts[2:]):
         points += fillet(a, b, c, ARRIS)
     points.append(pts[-1])
     lying = [p[2] <= floor + OFFSET[1] + 1e-9 for p in points]
-    radii = [pen_radius(spec, "w1", p, lying=f) for p, f in zip(points, lying)]
+    radii = [pen_radius(spec, tier, p, lying=f) for p, f in zip(points, lying)]
     cum = [0.0]
     for a, b in zip(points, points[1:]):
         cum.append(cum[-1] + _dist(a, b))
@@ -617,6 +622,11 @@ def pen_run(view, route, t0, pace):
     return out
 
 
+def _settle(samples, total):
+    """The last sample lands exactly on the junction, so the factor reaches exactly 1."""
+    return samples[:-1] + [(samples[-1][0], total)] if abs(samples[-1][1] - total) < 1e-9 else samples
+
+
 def solve_pace(view, route, t0, t_close=T_CLOSE):
     """Visible pace (px per frame) that brings the pen to rest on the junction at t_close."""
     lo, hi = PACE_RANGE
@@ -690,7 +700,9 @@ def choose_walk(spec, view):
                 if t0 is None:
                     continue
                 pace = solve_pace(view, route, t0)
-                samples = pen_run(view, route, t0, pace)
+                samples = _settle(pen_run(view, route, t0, pace), route["length"])
+                if samples[-1][1] < route["length"]:  # never reached the junction: time it without the camera
+                    samples = camera_free_run(route, t0)
                 row.update(t0=t0, pace=pace, samples=samples, **run_metrics(view, route, samples))
             table.append(row)
     if not table:
@@ -720,12 +732,16 @@ def plan(spec):
 
 
 def _plan(spec, view):
-    best, table = choose_walk(spec, view)
+    try:
+        best, table = choose_walk(spec, view)
+    except ValueError:  # the camera never shows a floor node in time: the walk keeps its timing without it
+        best, table = choose_walk(spec, None)
+        view = None
     route, samples = best["route"], best["samples"]
     groups = {g: {"splines": [], "keys": None} for g in GROUPS}
     closed = samples[-1][0]
     first, last = int(math.floor(samples[0][0])), int(math.ceil(closed)) + 1
-    gesture_keys = [(f, progress(samples, f) / route["length"]) for f in range(first, last + 1)]
+    gesture_keys = [(f, min(1.0, progress(samples, f) / route["length"])) for f in range(first, last + 1)]
     groups["gesture"].update(splines=[{"key": "island/walk", "points": route["points"], "radii": route["radii"],
                                        "lying": route["lying"]}], keys=gesture_keys)
     dimension(spec, groups, closed)
@@ -744,7 +760,7 @@ def eased_keys(f0, f1):
 
 def dimension(spec, groups, closed):
     """The one dimension: the height of the countertop surface over the floor, measured on the
-    rise the pen has just drawn, in the plane of the front, right of the stone end."""
+    rise the pen has just drawn, in the plane of the front, under the overhang left of the end."""
     nodes, edges, _ = island_graph(spec)
     rise = next((a, b) for a, b, k in edges if k == "rise")
     foot, top_p = nodes[rise[0]], nodes[rise[1]]
@@ -752,20 +768,24 @@ def dimension(spec, groups, closed):
     x1, y0 = top_p[0], top_p[1]
     floor, top = foot[2], top_p[2]
     xl = x1 + DIM_OFFSET
-    r3 = pen_radius(spec, "w3", top_p)
+    r3 = pen_radius(spec, GROUP_PEN["dimension"], top_p)
     low = floor + lift(min(r3, R_LYING))
+    side = 1.0 if xl > x1 else -1.0
+    # On the floor an extension line from the foot of the rise; at the top the drawn front edge of
+    # the countertop is the extension line, so none is added over it.
     lines = [
-        ("dim/ext-top", [(x1 + EXT_GAP, y0, top), (xl + EXTEND, y0, top)], False),
-        ("dim/ext-floor", [(x1 + EXT_GAP, y0, low), (xl + EXTEND, y0, low)], True),
+        ("dim/ext-floor", [(x1 + side * EXT_GAP, y0, low), (xl + side * EXTEND, y0, low)], True),
         ("dim/line", [(xl, y0, top + OVERSHOOT), (xl, y0, low)], False),
     ]
     for key, pts, lying in lines:
-        groups["dimension"]["splines"].append({"key": key, "points": pts, "radii": [min(r3, R_LYING) if lying else r3] * 2,
-                                               "lying": [lying] * 2})
+        radius = min(r3, R_LYING) if lying else r3
+        groups["dimension"]["splines"].append({"key": key, "points": pts, "radii": [radius] * 2, "lying": [lying] * 2})
     slash = _unit((1.0, 0.0, 1.0))
-    r_tick = pen_radius(spec, "w1", top_p)
-    ticks = [("dim/tick-top", [_sub((xl, y0, top), _mul(slash, TICK / 2)), _add((xl, y0, top), _mul(slash, TICK / 2))]),
-             ("dim/tick-floor", [(xl, y0, low), _add((xl, y0, low), _mul(slash, TICK / 2))])]  # above the floor only
+    r_tick = pen_radius(spec, GROUP_PEN["ticks"], top_p)
+    foot_tick = (xl, y0, floor + r_tick + CLEARANCE)  # rises from the floor line, clear of the floor
+    half = _mul(slash, TICK / 2)
+    ticks = [("dim/tick-top", [_sub((xl, y0, top), half), _add((xl, y0, top), half)]),
+             ("dim/tick-floor", [foot_tick, _add(foot_tick, half)])]  # half a tick: above the floor
     for key, pts in ticks:
         groups["ticks"]["splines"].append({"key": key, "points": pts, "radii": [r_tick] * 2, "lying": [False] * 2})
     keys = eased_keys(closed + DIM_DELAY[0], closed + DIM_DELAY[1])
@@ -773,11 +793,13 @@ def dimension(spec, groups, closed):
     # The value reads upward, left of its line (GOST 2.307 for a vertical dimension line).
     centre = (xl - LABEL_GAP, y0, 0.5 * (floor + top))
     strokes = text(value, centre, (0.0, 0.0, 1.0), (-1.0, 0.0, 0.0), TEXT_H)
-    r_text = max(0.5 * TEXT_STROKE * TEXT_H, max(pen_radius(spec, "w1", p) for pts, _ in strokes for p in pts))
-    for j, (pts, closed_glyph) in enumerate(strokes):
-        groups["value"]["splines"].append({"key": f"value/{value}/{j:02d}", "points": pts + (pts[:1] if closed_glyph else []),
-                                           "radii": [r_text] * (len(pts) + (1 if closed_glyph else 0)),
-                                           "lying": [False] * (len(pts) + (1 if closed_glyph else 0))})
+    pen_r = max(pen_radius(spec, GROUP_PEN["value"], p) for pts, _ in strokes for p in pts)
+    r_text = max(0.5 * TEXT_STROKE * TEXT_H, pen_r)
+    chars = [ch for ch in value for _ in GLYPHS[ch]]
+    for j, ((pts, closed_glyph), ch) in enumerate(zip(strokes, chars)):
+        pts = pts + (pts[:1] if closed_glyph else [])  # a closed glyph returns to its start
+        groups["value"]["splines"].append({"key": f"value/{value}/{j:02d}", "char": ch, "points": pts,
+                                           "radii": [r_text] * len(pts), "lying": [False] * len(pts)})
     groups["value"]["keys"] = eased_keys(closed + VALUE_DELAY[0], closed + VALUE_DELAY[1])
     groups["value"]["text"] = value
 
@@ -786,37 +808,37 @@ def context(spec, groups):
     """Static quiet context: sofa and table envelopes, grid axes on the far wall, niche light."""
     c, room = continuity(spec), spec["room"]
 
-    def put(group, key, tier, points, lying=False, closed=False, pattern=None, anchor=0.0):
-        radius = max(pen_radius(spec, tier, p, lying) for p in points)
+    def put(group, key, points, lying=False, closed=False, pattern=None, anchor=0.0):
+        radius = max(pen_radius(spec, GROUP_PEN[group], p, lying) for p in points)
         if lying:
             points = onto_room(spec, points, lift(radius))
         pieces = dashed(points + points[:1] if closed else points, pattern, anchor) if pattern else [points]
         for i, piece in enumerate(pieces):
-            groups[group]["splines"].append({"key": key if len(pieces) == 1 else f"{key}/{i:03d}",
-                                             "points": piece, "radii": [radius] * len(piece), "lying": [lying] * len(piece),
+            groups[group]["splines"].append({"key": key if len(pieces) == 1 else f"{key}/{i:03d}", "points": piece,
+                                             "radii": [radius] * len(piece), "lying": [lying] * len(piece),
                                              "closed": closed and not pattern})
 
     sofa = c["sofa"]
     sx, sy, seat, back = sofa["x"], sofa["y"], sofa["seat_z"], sofa["back_z"]
     inner_y = sy[1] - SOFA_BACK_DEPTH
-    rs = pen_radius(spec, "w2", (0.0, sy[1], 0.0))
+    rs = pen_radius(spec, GROUP_PEN["furniture"], (0.0, sy[1], 0.0))
     fl = room["z"][0] + lift(rs)
     for i, x in enumerate(sx):
-        put("furniture", f"sofa/end{i}", "w2", [(x, sy[0], fl), (x, sy[0], seat), (x, inner_y, seat),
-                                                 (x, inner_y, back), (x, sy[1], back), (x, sy[1], fl)])
+        put("furniture", f"sofa/end{i}", [(x, sy[0], fl), (x, sy[0], seat), (x, inner_y, seat),
+                                          (x, inner_y, back), (x, sy[1], back), (x, sy[1], fl)])
     for name, y, z in (("seat", sy[0], seat), ("back", inner_y, back), ("rear", sy[1], back)):
-        put("furniture", f"sofa/{name}", "w2", [(sx[0], y, z), (sx[1], y, z)])
+        put("furniture", f"sofa/{name}", [(sx[0], y, z), (sx[1], y, z)])
     table = c["table"]
-    put("furniture", "table/top", "w2", rounded_rect(table["center_xy"], table["size_xy"], table["corner_radius"],
-                                                      table["top_z"]), closed=True)
+    put("furniture", "table/top", rounded_rect(table["center_xy"], table["size_xy"], table["corner_radius"],
+                                               table["top_z"]), closed=True)
     wall_y = room["y"][1]
     axis_top = c["soffit_z"] - AXIS_GAP
     for x in spec["panes"]["edges"]:
         if room["x"][0] < x < room["x"][1]:
-            put("axes", f"axis/{x:+.2f}", "w3", [(x, wall_y, room["z"][0]), (x, wall_y, axis_top)], lying=True,
+            put("axes", f"axis/{x:+.2f}", [(x, wall_y, room["z"][0]), (x, wall_y, axis_top)], lying=True,
                 pattern=AXIS, anchor=0.0)
     z = c["soffit_z"] + NICHE_RISE
-    put("services", "light-line", "w3", [(room["x"][0] + 0.1, wall_y, z), (room["x"][1] - 0.1, wall_y, z)],
+    put("services", "light-line", [(room["x"][0] + 0.1, wall_y, z), (room["x"][1] - 0.1, wall_y, z)],
         lying=True, pattern=HIDDEN, anchor=-room["x"][0] - 0.1)
 
 
