@@ -646,10 +646,12 @@ export function planShot(shot, {
   if (reducedMotion || !parallax || !shot.depthKnown || !(plan.mMax > 0)) return plan;
 
   // Боковое смещение растёт вместе с запасом zoom: tx(p) = A·m(p)/m_max, m = 1 − 1/z.
+  // На экране зазор увеличен zoom: z·tx ∝ z − 1, наибольший при наибольшем z.
   const rates = shot.rates;
-  const gapRight = rates.right > 0 ? gapPx / rates.right : Infinity;
-  const gapLeft = rates.left > 0 ? gapPx / rates.left : Infinity;
-  const shear = rates.ground > 0 ? shearPx / rates.ground : Infinity;
+  const zMax = Math.max(plan.zA, plan.zB);
+  const gapRight = rates.right > 0 ? gapPx / (rates.right * zMax) : Infinity;
+  const gapLeft = rates.left > 0 ? gapPx / (rates.left * zMax) : Infinity;
+  const shear = rates.ground > 0 ? shearPx / (rates.ground * zMax) : Infinity;
   const samples = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1, 0];
   const feasible = (A) => samples.every((p) => {
     const st = stateOf(shot, plan, p, A);
@@ -1057,11 +1059,21 @@ export function createCityView(options = {}) {
   let disposed = false;
   let renders = 0;
 
-  const planFor = (shot, w, h) => planShot(shot, {
-    width: w, height: h, fit, focus: focus && (focus[shot.name] || (typeof focus[0] === "number" ? focus : null)),
-    zoom: zoom && zoom[shot.name], match: match && match[shot.name], reducedMotion,
-    parallax: parallax && renderer !== null && renderer.mode === "webgl", gapPx, shearPx, drift,
-  });
+  // План — чистая функция размера экрана: тот же размер даёт тот же кадр. Кэш снимает пересчёт
+  // при частых resize и при возврате к прежнему размеру.
+  const cache = new Map();
+  const planFor = (shot, w, h) => {
+    const key = `${shot.name}:${w}x${h}`;
+    if (cache.has(key)) return cache.get(key);
+    const plan = planShot(shot, {
+      width: w, height: h, fit, focus: focus && (focus[shot.name] || (typeof focus[0] === "number" ? focus : null)),
+      zoom: zoom && zoom[shot.name], match: match && match[shot.name], reducedMotion,
+      parallax: parallax && renderer !== null && renderer.mode === "webgl", gapPx, shearPx, drift,
+    });
+    if (cache.size >= 16) cache.delete(cache.keys().next().value);
+    cache.set(key, plan);
+    return plan;
+  };
 
   const onLost = (event) => {
     if (event && typeof event.preventDefault === "function") event.preventDefault();
