@@ -1,4 +1,4 @@
-// Motion · 11 · Управление фильмом. Раунд 2: сайт как один непрерывный план.
+// Motion · 11 · Управление фильмом. Раунд 3: фильм, которым можно управлять, и вход в отражение.
 //
 // Файл работает двумя способами: как обычный <script> (index.html открывается прямо с диска,
 // file://, без сервера) и как ES-модуль (node --test). Поэтому в нём нет export: API
@@ -17,7 +17,7 @@
 
   // Копия spec/shot.json: со страницы, открытой как file://, JSON прочитать нельзя.
   // test.mjs сверяет эти числа со spec/shot.json, а формулы — с core/contract.py.
-  // hero — spec.continuity.hero; в старой схеме без continuity работает этот резерв.
+  // hero, marks и closeup — spec.continuity; в старой схеме без continuity работает этот резерв.
   const SHOT = deepFreeze({
     version: 1,
     fps: 60,
@@ -29,6 +29,8 @@
     postWidth: 0.085,
     camera: { sensor: 36, lens: 32, y: -1.86, z: 1.43 },
     hero: { center: [3.4, 2.38, 1.34], radius: 0.085 },
+    marks: { hold: 288, closeupFirst: 289, chime: 352, closeupLast: 432 },
+    closeup: { endXyz: [3.465, 1.842, 1.36], endLens: 51, arcXz: [-0.3, 0.09] },
   });
 
   // Точки интереса из режиссёрского плана (spec.continuity: остров, шов камня, шпон).
@@ -127,7 +129,7 @@
   /** x, y, z и горизонтальный сдвиг объектива, как contract.pose(frame). Кадр может быть дробным. */
   function pose(frame, shot = SHOT) {
     const c = shot.camera;
-    const t = clamp((frame - 1) / (shot.frames - 1), 0, 1);
+    const t = clamp((frame - 1) / ((shot.baseFrames || shot.frames) - 1), 0, 1);
     const u = t - (0.72 * Math.sin(2 * Math.PI * t)) / (2 * Math.PI);
     const x = 7.96 * (u - 0.5);
     return [x, c.y + 0.12 * Math.sin(Math.PI * t) ** 2, c.z + 0.042 * Math.sin(Math.PI * t), -0.047 * x];
@@ -160,6 +162,75 @@
     if (!(depth > 0)) throw new RangeError("точка позади камеры");
     const scale = shot.camera.lens / (depth * shot.camera.sensor);
     return [0.5 - shift + (px - x) * scale, 0.5 - (pz - z) * scale * aspect, scale];
+  }
+
+  // ---------------------------------------------------------------- зеркало core/extension.py
+
+  const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const lerp3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  const unit3 = (v) => {
+    const length = Math.sqrt(dot3(v, v));
+    if (!length) throw new RangeError("вектор нулевой длины");
+    return [v[0] / length, v[1] / length, v[2] / length];
+  };
+
+  /** Камера кадра 1…432, как extension.camera_at: положение, направление, сдвиг, линза, расстояние
+   *  до шара. До 288 — исходная траектория pose; после 288 — наезд к шару сквозь стекло. */
+  function cameraAt(frame, shot = SHOT) {
+    const { hold, closeupLast } = shot.marks;
+    if (!(frame >= 1 && frame <= closeupLast)) throw new RangeError("кадр вне фильма");
+    const hero = shot.hero.center;
+    const lens = shot.camera.lens;
+    const [x, y, z, shift] = pose(Math.min(frame, hold), shot);
+    const start = [x, y, z];
+    if (frame <= hold) return { eye: start, forward: [0, 1, 0], shift, lens, distance: dist3(start, hero) };
+    const end = shot.closeup.endXyz;
+    const t = (frame - hold) / (closeupLast - hold);
+    const u = t * t * t * (10 + t * (6 * t - 15));
+    const d0 = dist3(start, hero);
+    const d1 = dist3(end, hero);
+    const p = (d0 - d0 * Math.exp(Math.log(d1 / d0) * u)) / (d0 - d1);
+    const [ex, ey, ez] = lerp3(start, end, p);
+    const bend = Math.sin(Math.PI * p) ** 2;
+    const eye = [ex + shot.closeup.arcXz[0] * bend, ey, ez + shot.closeup.arcXz[1] * bend];
+    const blend = 1 - (1 - u) ** 4;
+    const forward = unit3(lerp3([0, 1, 0], unit3(sub3(hero, eye)), blend));
+    return { eye, forward, shift: shift * (1 - blend), lens: lens + (shot.closeup.endLens - lens) * u, distance: dist3(eye, hero) };
+  }
+
+  /** Доли кадра от левого верхнего угла до кадрирования, как extension.project_uv; третье
+   *  значение — масштаб (доля ширины кадра на метр). До 288 совпадает с project. */
+  function projectUv(frame, point, { aspect = 16 / 9, shot = SHOT } = {}) {
+    const { eye, forward, shift, lens } = cameraAt(frame, shot);
+    const right = unit3(cross3(forward, [0, 0, 1]));
+    const up = cross3(right, forward);
+    const delta = sub3(point, eye);
+    const depth = dot3(forward, delta);
+    if (!(depth > 0)) throw new RangeError("точка позади камеры");
+    const scale = lens / (shot.camera.sensor * depth);
+    return [0.5 - shift + dot3(right, delta) * scale, 0.5 - dot3(up, delta) * scale * aspect, scale];
+  }
+
+  /** Фильм из файла: 288 кадров (4,8 с) или с продолжением 289…432 (7,2 с). Камера всегда
+   *  считается по исходным 288 кадрам (baseFrames). */
+  function filmShot(frames, shot = SHOT) {
+    return Object.freeze({ ...shot, frames, baseFrames: shot.baseFrames || shot.frames });
+  }
+  const FILM_FRAMES = Object.freeze([SHOT.frames, SHOT.marks.closeupLast]);
+
+  /** Длина фильма по длительности файла (после loadedmetadata) или по явному выбору.
+   *  Частоту так не определить: 30 и 60 к/с дают одинаковую длительность. */
+  function detectFrames(duration, { override = null, shot = SHOT } = {}) {
+    const forced = Number(override);
+    const full = shot.marks.closeupLast;
+    const d = finite(duration, 0);
+    const fits = (frames) => d >= frames / shot.fps - 1.5 / shot.fps;
+    if (forced === shot.frames) return shot.frames;
+    if (forced === full) return fits(full) ? full : shot.frames;
+    return fits(full) ? full : shot.frames;
   }
 
   /** Видимая ширина стойки как доля ширины кадра. */
@@ -269,25 +340,74 @@
   /** Горизонтальная точка интереса (доля ширины кадра), которую кадрирование держит в центре. */
   const focusAt = (position) => clamp(focusCurve(finite(position, 1)), 0, 1);
 
-  /** Положение кадра в окне. cover — фильм на всю высоту с object-position к точке интереса,
-   *  contain — вся сцена целиком. left/top/width/height в пикселях окна. */
-  function fitFrame(width, height, { mode = "cover", focus = 0.5, aspect = 16 / 9 } = {}) {
+  /** Положение кадра в окне. cover — фильм на всю высоту, contain — вся сцена целиком.
+   *  positionX — object-position по горизонтали (0…1); без него он вычисляется так, чтобы
+   *  точка focus (доля ширины кадра) оказалась в центре окна. left/top/width/height — в px. */
+  function fitFrame(width, height, { mode = "cover", focus = 0.5, positionX = null, aspect = 16 / 9 } = {}) {
     const w = Math.max(1, finite(width, 1));
     const h = Math.max(1, finite(height, 1));
     const fh = mode === "contain" ? Math.min(w / aspect, h) : Math.max(w / aspect, h);
     const fw = fh * aspect;
-    let positionX = 0.5;
-    if (mode !== "contain" && fw - w > 0.5) positionX = clamp((focus * fw - w / 2) / (fw - w), 0, 1);
-    return { mode, width: fw, height: fh, left: (w - fw) * positionX, top: (h - fh) / 2, positionX, focus, viewport: [w, h] };
+    let px = 0.5;
+    if (mode !== "contain" && fw - w > 0.5) {
+      px = Number.isFinite(positionX) ? clamp(positionX, 0, 1) : clamp((focus * fw - w / 2) / (fw - w), 0, 1);
+    }
+    return { mode, width: fw, height: fh, left: (w - fw) * px, top: (h - fh) / 2, positionX: px,
+      focus: (w / 2 - (w - fw) * px) / fw, viewport: [w, h] };
   }
   const toViewport = (fit, u, v) => [fit.left + u * fit.width, fit.top + v * fit.height];
 
-  /** Прямоугольник золотого шара в окне (для проверки, что интерфейс его не закрывает). */
+  /** Золотой шар кадра 1…432 в окне по проекции и фактической рамке видео. */
   function heroRect(position, fit, shot = SHOT) {
-    const [u, v, s] = project(position, shot.hero.center, { shot });
+    const frame = clamp(finite(position, 1), 1, shot.marks.closeupLast);
+    const [u, v, s] = projectUv(frame, shot.hero.center, { shot, aspect: fit.width / fit.height });
     const [x, y] = toViewport(fit, u, v);
     const r = shot.hero.radius * s * fit.width;
     return { x, y, r, left: x - r, right: x + r, top: y - r, bottom: y + r };
+  }
+
+  const MIN_TARGET = 44; // CSS px: наименьший диаметр области касания
+
+  /** Касание шара: круг проекции, но не меньше 44 CSS px в диаметре. */
+  function ballHit(x, y, frame, fit, { minDiameter = MIN_TARGET, shot = SHOT } = {}) {
+    const ball = heroRect(frame, fit, shot);
+    const r = Math.max(ball.r, minDiameter / 2);
+    return (x - ball.x) ** 2 + (y - ball.y) ** 2 <= r * r;
+  }
+
+  /** object-position, при котором шар кадра frame в центре окна (cover), 0…1. */
+  function ballCentre(frame, width, height, { aspect = 16 / 9, shot = SHOT } = {}) {
+    const fh = Math.max(width / aspect, height);
+    const fw = fh * aspect;
+    if (fw - width < 0.5) return 0.5;
+    const [u] = projectUv(clamp(frame, 1, shot.marks.closeupLast), shot.hero.center, { shot });
+    return clamp((u * fw - width / 2) / (fw - width), 0, 1);
+  }
+
+  const smootherstep = (x) => { const t = clamp(x, 0, 1); return t * t * t * (t * (6 * t - 15) + 10); };
+  const CROP_START = 0.43;
+
+  /** Кадрирование cover: object-position мягко идёт от 43% к позиции шара на 288 (58,8% при
+   *  390×844), а в крупном плане 289…432 держит шар в центре — к 50% на 432. Скорость в 288
+   *  нулевая с обеих сторон, поэтому стык не дёргает кадр. */
+  function cropPositionAt(frame, width, height, { aspect = 16 / 9, shot = SHOT } = {}) {
+    const hold = shot.marks.hold;
+    const f = clamp(finite(frame, 1), 1, shot.marks.closeupLast);
+    if (f > hold) return ballCentre(f, width, height, { aspect, shot });
+    const end = ballCentre(hold, width, height, { aspect, shot });
+    return CROP_START + (end - CROP_START) * smootherstep((f - 1) / (hold - 1));
+  }
+
+  /** Сцены меню: начала глав по пересечениям стойками и отражение (продолжение 289…432). */
+  const SCENES = deepFreeze([
+    ...CHAPTERS.map((c, i) => ({ id: c.state, name: c.name, chapter: i })),
+    { id: "reflection", name: "Отражение", chapter: 4, closeup: true },
+  ]);
+  /** Первый кадр сцены для шага сетки: 1, 82/83, 145, 208/209 и 289. */
+  function sceneFrame(index, step = SHOT.previewStep, shot = SHOT) {
+    if (index >= CHAPTERS.length) return shot.marks.closeupFirst;
+    const bounds = [1, ...CROSSINGS];
+    return clamp(1 + step * Math.ceil((bounds[index] - 1) / step - EPS), 1, lastGridFrame(step, shot));
   }
 
   /** Левая кромка стойки edge в окне: за неё уходит начальная надпись. */
@@ -306,6 +426,12 @@
 
   const scrollYFor = (progress, trackTop, trackHeight, viewport) =>
     trackTop + clamp(finite(progress), 0, 1) * Math.max(0, trackHeight - viewport);
+
+  /** Время по прокрутке при постоянных пикселях на секунду фильма: открытие продолжения
+   *  удлиняет трек снизу и не сдвигает уже пройденные кадры. */
+  const scrollTimeAt = (scrollY, trackTop, pxPerSecond, maxTime) =>
+    pxPerSecond > 0 ? clamp((finite(scrollY) - trackTop) / pxPerSecond, 0, Math.max(0, finite(maxTime))) : 0;
+  const scrollYForTime = (t, trackTop, pxPerSecond) => trackTop + Math.max(0, finite(t)) * Math.max(0, finite(pxPerSecond));
 
   /** Длина диапазона перемотки, с. Пустой seekable или [0, 0] без Range дают 0. */
   function seekableSpan(media) {
@@ -346,6 +472,14 @@
       get tau() { return tau; },
       get easing() { return Boolean(tween); },
       setTau(next) { tau = Math.max(0, finite(next)); },
+      /** Границы времени: продолжение 289…432 открывается и закрывается без скачка. */
+      setRange(lo, hi) {
+        min = finite(lo, min);
+        max = Math.max(min, finite(hi, max));
+        value = clamp(value, min, max);
+        target = clamp(target, min, max);
+      },
+      get max() { return max; },
       /** Мгновенно переставить и значение, и цель. */
       jump(v) { tween = null; value = target = clamp(finite(v), min, max); },
       /** Переставить значение, сохранив цель (после остановки воспроизведения). */
@@ -500,6 +634,7 @@
    *  во время воспроизведения. onFrame(time, count, source) получает середину кадра. */
   function createFrameClock(video, onFrame, { useVideoFrameCallback = true, shot = SHOT } = {}) {
     const rvfc = useVideoFrameCallback && typeof video.requestVideoFrameCallback === "function";
+    const film = () => (typeof shot === "function" ? shot() : shot);
     let handle = 0;
     let active = false;
     let count = 0;
@@ -509,7 +644,7 @@
     function onVideoFrame(now, meta) {
       handle = 0;
       count = finite(meta && meta.presentedFrames, count + 1);
-      onFrame(ptsToTime(finite(meta && meta.mediaTime, video.currentTime), shot), count, "rvfc");
+      onFrame(ptsToTime(finite(meta && meta.mediaTime, video.currentTime), film()), count, "rvfc");
       arm();
     }
     const onSeeked = () => {
@@ -894,7 +1029,8 @@ void main() {
   function drawTestCard(g, w, h, t, { step = SHOT.previewStep, reducedMotion = false, direction = 0, fit = null, shot = SHOT } = {}) {
     const frame = gridFrame(frameAt(t, shot), step, shot);
     const r = fit ? { left: fit.left, top: fit.top, width: fit.width, height: fit.height } : { left: 0, top: 0, width: w, height: h };
-    const visible = spans(frame, shot);
+    const closeup = frame > SHOT.marks.hold;
+    const visible = closeup ? [{ state: "home", from: 0, to: 1 }] : spans(frame);
     const unit = r.width / 16;
     g.save();
     g.fillStyle = CARD.letterbox;
@@ -911,10 +1047,11 @@ void main() {
       g.beginPath();
       g.rect(x0, r.top, x1 - x0, r.height);
       g.clip();
-      paintPattern(g, s.state, r.left + screenX(frame, shot.edges[shot.states.indexOf(s.state)], shot) * r.width, r, unit);
+      const anchor = closeup ? r.left : r.left + screenX(frame, shot.edges[shot.states.indexOf(s.state)], shot) * r.width;
+      paintPattern(g, s.state, anchor, r, unit);
       g.restore();
     }
-    const [u, v, scale] = project(frame, shot.hero.center, { shot });
+    const [u, v, scale] = projectUv(frame, shot.hero.center);
     const hero = [r.left + u * r.width, r.top + v * r.height, shot.hero.radius * scale * r.width];
     if (hero[0] + hero[2] > r.left && hero[0] - hero[2] < r.left + r.width) {
       const ball = g.createRadialGradient(hero[0] - hero[2] * 0.35, hero[1] - hero[2] * 0.4, hero[2] * 0.1, hero[0], hero[1], hero[2]);
@@ -926,9 +1063,9 @@ void main() {
       g.arc(hero[0], hero[1], hero[2], 0, Math.PI * 2);
       g.fill();
     }
-    const pw = postWidthAt(frame, shot) * r.width;
-    for (const edge of shot.edges) {
-      const x = r.left + screenX(frame, edge, shot) * r.width;
+    const pw = postWidthAt(frame) * r.width;
+    for (const edge of closeup ? [] : shot.edges) {
+      const x = r.left + screenX(frame, edge) * r.width;
       if (x + pw / 2 < r.left || x - pw / 2 > r.left + r.width) continue;
       g.fillStyle = CARD.post;
       g.fillRect(x - pw / 2, r.top, pw, r.height);
@@ -957,8 +1094,17 @@ void main() {
   // ---------------------------------------------------------------- плеер
 
   const REQUIRED_ROLES = ["track", "frame", "video"];
-  const OPTIONAL_ROLES = ["stage", "testcard", "snow", "hud", "play", "slider", "ruler", "readout", "file", "source",
-    "engine", "intro", "path", "chapter", "hint", "restart", "framing", "panel", "fps", "snow-toggle"];
+  const OPTIONAL_ROLES = ["stage", "testcard", "snow", "hud", "slider", "ruler", "readout", "file", "source", "engine",
+    "fps", "frames", "snow-toggle", "menu-button", "menu", "continue", "restart", "sound", "fit", "scenes", "hint",
+    "notice", "file-section", "debug-section", "play"];
+  const SCROLL_SCREENS = 4.2;  // высот окна прокрутки на 4,8 с фильма
+  const PX_PER_FRAME = 8;      // CSS px горизонтальной протяжки на кадр 60 к/с: точная наводка
+  const TAP_SLOP = 8;          // px: дальше — уже протяжка, ложного клика не будет
+  const TAP_MS = 500;          // мс: дольше — не короткое касание
+  const BALL_WINDOW = 269;     // с этого кадра касание шара открывает отражение
+  const HINT_MS = 2800;        // мс исчезающей подсказки
+  const IDLE_MS = 2500;        // мс без ввода — вход «Меню» отступает по контрасту
+  const REWIND_SECONDS = 1.2;  // с: возврат 432 → 288 тем же путём
 
   /** Шаг сетки из настроек: fps (60 или 30) важнее videoStep первого раунда. */
   function resolveStep(options, shot = SHOT) {
@@ -970,18 +1116,19 @@ void main() {
   /** Первый кадр сетки не раньше дробной позиции x (начало главы). */
   const firstGridFrameFrom = (x, step, shot = SHOT) => clamp(1 + step * Math.ceil((x - 1) / step - EPS), 1, lastGridFrame(step, shot));
 
-  /** Подключить плеер к разметке index.html. options: { fps (60|30) или videoStep (1|2), src,
-   *  debug, snow, reducedMotion, gsap, ScrollTrigger, THREE, modulesError }. Без модулей —
-   *  обычная прокрутка; снег только при snow: true. */
+  /** Подключить плеер к разметке index.html. options: { fps (60|30) или videoStep (1|2), frames
+   *  ("auto"|288|432), src, debug, autoplay, snow, reducedMotion, gsap, ScrollTrigger, THREE,
+   *  modulesError, useVideoFrameCallback }. Без модулей — обычная прокрутка. */
   function mount(root, options = {}) {
     if (!root || !root.ownerDocument) throw new TypeError("MotionPlayer.mount: нужен корневой элемент");
     if (root.__motionPlayer) return root.__motionPlayer;
     const doc = root.ownerDocument;
     const win = doc.defaultView;
-    const shot = SHOT;
-    const D = durationOf(shot);
-    let step = resolveStep(options, shot);
+    let step = resolveStep(options);
     const debug = Boolean(options.debug);
+    const autoplay = options.autoplay !== false;
+    let framesOverride = options.frames === undefined || options.frames === null || options.frames === "auto" ? null : Number(options.frames);
+    let film = filmShot(SHOT.frames);
     const el = {};
     for (const role of [...REQUIRED_ROLES, ...OPTIONAL_ROLES]) el[role] = root.querySelector(`[data-role="${role}"]`);
     for (const role of REQUIRED_ROLES) {
@@ -991,7 +1138,7 @@ void main() {
     const motionQuery = typeof win.matchMedia === "function" ? win.matchMedia("(prefers-reduced-motion: reduce)") : null;
     const forcedMotion = typeof options.reducedMotion === "boolean";
     let reduced = forcedMotion ? options.reducedMotion : Boolean(motionQuery && motionQuery.matches);
-    const follower = createFollower({ tau: SMOOTH_TAU, max: D });
+    const follower = createFollower({ tau: SMOOTH_TAU, max: durationOf(SHOT) });
     const clock = createTestClock(() => win.performance.now());
     const beeper = createBeeper(win);
     const offs = [];
@@ -1000,53 +1147,20 @@ void main() {
       target.addEventListener(type, fn, opts);
       offs.push(() => target.removeEventListener(type, fn, opts));
     };
+    const timers = { hint: 0, idle: 0 };
+    const clearTimer = (name) => { if (timers[name]) win.clearTimeout(timers[name]); timers[name] = 0; };
     const state = {
-      mode: "loading",
-      playing: false,
-      stopping: false,
-      inputDuringStop: false,
-      intent: 0,
-      presented: frameMid(1),
-      presentedPts: 0,
-      presentedCount: 0,
-      presentedSource: "",
-      frame: 0,
-      chapter: -1,
-      fit: null,
-      fitMode: "cover",
-      objectPosition: "",
-      direction: "",
-      dirty: true,
-      lastInput: -Infinity,
-      inputAt: 0,
-      settling: false,
-      settleMs: null,
-      syncY: Number.NaN,
-      metrics: { top: 0, height: 0, viewport: 1, stageW: 1, stageH: 1 },
-      intro: null,
-      raf: 0,
-      lastTick: 0,
-      scheduler: null,
-      objectUrl: null,
-      label: "",
-      loadKind: "url",
-      fade: 0,
-      snowOn: false,
-      snowWanted: Boolean(options.snow),
-      snowSuspended: false,
-      destroyed: false,
-      hidden: Boolean(doc.hidden),
-      seekable: null,
-      blobTried: false,
-      blobLoading: false,
-      gridRepeats: 0,
-      playDeltas: [],
-      fileFps: 0,
-      sourceText: "",
-      adoptUntil: 0,
-      rewinding: false,
-      meter: { frames: 0, since: 0, value: 0 },
-      aspect: 16 / 9,
+      mode: "loading", playing: false, stopping: false, inputDuringStop: false, intent: 0,
+      presented: frameMid(1), presentedPts: 0, presentedCount: 0, presentedSource: "",
+      frame: 0, chapter: -1, fit: null, fitMode: "cover", objectPosition: "", direction: "", dirty: true,
+      lastInput: -Infinity, inputAt: 0, settling: false, settleMs: null, syncY: Number.NaN,
+      metrics: { top: 0, pxPerSecond: 1, viewport: 1, stageW: 1, stageH: 1, stageLeft: 0, stageTop: 0 },
+      raf: 0, lastTick: 0, scheduler: null, objectUrl: null, label: "", loadKind: "url", fade: 0,
+      snowOn: false, snowWanted: Boolean(options.snow), snowSuspended: false, destroyed: false, hidden: Boolean(doc.hidden),
+      seekable: null, blobTried: false, blobLoading: false, playDeltas: [], fileFps: 0, sourceText: "",
+      adoptUntil: 0, rewinding: false, returning: false, meter: { frames: 0, since: 0, value: 0 }, aspect: 16 / 9,
+      unlocked: false, landing: false, hintShown: false, hint: "", autoplayed: false, autoplayRefused: false,
+      soundOn: false, menuOpen: false, saved: null, pendingScene: null, gesture: null, lastTap: null, notice: "",
     };
     let adapter = null;
     let snow = null;
@@ -1054,31 +1168,116 @@ void main() {
     root.dataset.debug = String(debug);
     root.dataset.fit = state.fitMode;
     root.dataset.fps = String(fpsForStep(step));
+    root.dataset.closeup = "none";
+    root.dataset.menu = "closed";
+    root.dataset.hint = "off";
+    root.dataset.active = "true";
 
-    // --- подписи, шкала диагностики, выбор частоты
+    // --- длина фильма, удержание на 288 и открытое продолжение
+    const hasCloseup = () => film.frames > SHOT.frames;
+    const holdFrame = () => Math.min(gridFrame(SHOT.marks.hold, step, film), lastGridFrame(step, film));
+    const activeFrames = () => (state.unlocked ? film.frames : SHOT.frames);
+    const activeDuration = () => activeFrames() / SHOT.fps;
+    const lastActiveFrame = () => (state.unlocked ? lastGridFrame(step, film) : holdFrame());
+    const snapToGrid = (t) => frameMid(Math.min(gridFrame(frameAt(t, film), step, film), lastActiveFrame()), film);
+    const targetFrame = () => Math.min(gridFrame(frameAt(follower.target, film), step, film), lastActiveFrame());
+    const atHold = () => !state.unlocked && state.frame >= holdFrame();
+    const atCloseupEnd = () => state.unlocked && state.frame >= lastGridFrame(step, film);
+
     const setSource = (text) => {
       state.sourceText = text;
       if (el.source) el.source.textContent = text;
     };
+    const setNotice = (text) => {
+      state.notice = text;
+      root.dataset.notice = text ? "on" : "off";
+      if (el.notice) el.notice.textContent = text;
+    };
+    const activity = () => {
+      root.dataset.active = "true";
+      clearTimer("idle");
+      if (!state.hidden && !state.destroyed) timers.idle = win.setTimeout(() => { timers.idle = 0; root.dataset.active = "false"; }, IDLE_MS);
+    };
+    function showHint(text = "Коснитесь золотого шара") {
+      state.hint = text;
+      if (el.hint) el.hint.textContent = text;
+      root.dataset.hint = "on";
+      clearTimer("hint");
+      if (!state.hidden) timers.hint = win.setTimeout(hideHint, HINT_MS);
+    }
+    function hideHint() {
+      clearTimer("hint");
+      state.hint = "";
+      root.dataset.hint = "off";
+    }
+
+    // --- раскладка трека: постоянные пиксели на секунду, продолжение удлиняет трек снизу
+    function layoutTrack() {
+      const stable = doc.documentElement.clientHeight || win.innerHeight || 1;
+      const pxPerSecond = (SCROLL_SCREENS * stable) / durationOf(SHOT);
+      el.track.style.height = `${Math.ceil(win.innerHeight + activeDuration() * pxPerSecond)}px`;
+      state.metrics.pxPerSecond = pxPerSecond;
+    }
+    function measure() {
+      const track = el.track.getBoundingClientRect();
+      const stage = stageEl.getBoundingClientRect();
+      state.metrics = { top: track.top + win.scrollY, pxPerSecond: state.metrics.pxPerSecond, viewport: win.innerHeight,
+        stageW: stage.width, stageH: stage.height, stageLeft: stage.left, stageTop: stage.top };
+    }
+    const scrollIntent = () => {
+      const m = state.metrics;
+      return scrollTimeAt(win.scrollY, m.top, m.pxPerSecond, activeDuration());
+    };
+    const scrollToTime = (t) => {
+      const m = state.metrics;
+      if (!(m.pxPerSecond > 0)) return false;
+      const y = scrollYForTime(clamp(t, 0, activeDuration()), m.top, m.pxPerSecond);
+      state.syncY = y;
+      if (Math.abs(win.scrollY - y) >= 1) {
+        state.ownScroll = true; // событие этой прокрутки придёт позже: это не жест зрителя
+        win.scrollTo(win.scrollX, y);
+      }
+      return true;
+    };
+    const canvasRatio = () => Math.min(win.devicePixelRatio || 1, 2);
+    const resizeCanvases = () => {
+      const ratio = canvasRatio();
+      const w = Math.max(1, Math.round(state.metrics.stageW * ratio));
+      const h = Math.max(1, Math.round(state.metrics.stageH * ratio));
+      if (el.testcard && (el.testcard.width !== w || el.testcard.height !== h)) {
+        el.testcard.width = w;
+        el.testcard.height = h;
+        state.dirty = true;
+      }
+      if (snow) snow.resize(state.metrics.stageW, state.metrics.stageH);
+    };
+
+    /** Открыть или закрыть 289…432. Пройденная часть трека не двигается: меняется только низ. */
+    function setUnlocked(open) {
+      const next = Boolean(open) && hasCloseup();
+      if (next === state.unlocked) return;
+      state.unlocked = next;
+      follower.setRange(0, activeDuration());
+      layoutTrack();
+      measure();
+      if (options.gsap && options.ScrollTrigger) attachAdapter();
+      root.dataset.closeup = next ? "open" : hasCloseup() ? "closed" : "none";
+      syncMenu();
+      state.dirty = true;
+      wake();
+    }
+
+    // --- диагностика и подписи меню
     const configureSlider = () => {
       if (!el.slider) return;
       el.slider.min = "1";
-      el.slider.max = String(lastGridFrame(step));
+      el.slider.max = String(lastActiveFrame());
       el.slider.step = String(step);
     };
     const buildRuler = () => {
       if (!el.ruler) return;
       el.ruler.replaceChildren();
-      stageBands(shot).forEach((band, row) => {
-        const node = doc.createElement("span");
-        node.className = `band band-${band.state}`;
-        node.style.setProperty("--row", row);
-        node.style.setProperty("--from", (band.first - 1) / (shot.frames - 1));
-        node.style.setProperty("--to", (band.last - 1) / (shot.frames - 1));
-        node.title = `${band.state}: кадры ${band.first}–${band.last}`;
-        el.ruler.append(node);
-      });
-      for (const tick of scaleTicks(shot)) {
+      for (const tick of scaleTicks(SHOT)) {
         const node = doc.createElement("span");
         node.className = tick.major ? "tick major" : "tick";
         node.style.setProperty("--at", tick.at);
@@ -1086,9 +1285,13 @@ void main() {
         el.ruler.append(node);
       }
     };
-    const syncFpsInputs = () => {
-      if (!el.fps) return;
-      for (const input of el.fps.querySelectorAll("input[type=radio]")) input.checked = Number(input.value) === fpsForStep(step);
+    const syncRadios = () => {
+      if (el.fps) for (const input of el.fps.querySelectorAll("input[type=radio]")) input.checked = Number(input.value) === fpsForStep(step);
+      if (el.frames) {
+        for (const input of el.frames.querySelectorAll("input[type=radio]")) {
+          input.checked = input.value === "auto" ? framesOverride === null : Number(input.value) === framesOverride;
+        }
+      }
     };
     const describeEngines = () => {
       const scroll = adapter
@@ -1106,48 +1309,27 @@ void main() {
       root.dataset.snow = snow ? "three" : "off";
       root.dataset.reducedMotion = String(reduced);
     };
-    const syncPanel = () => {
-      const open = debug || state.mode === "test" || state.seekable === false;
-      root.dataset.panel = open ? "open" : "closed";
-      if (el.panel) el.panel.hidden = !open;
-    };
-
-    // --- измерения: только чтение раскладки, по изменению размеров
-    const measure = () => {
-      const track = el.track.getBoundingClientRect();
-      const stage = stageEl.getBoundingClientRect();
-      state.metrics = { top: track.top + win.scrollY, height: track.height, viewport: win.innerHeight,
-        stageW: stage.width, stageH: stage.height };
-      if (el.intro) {
-        const r = el.intro.getBoundingClientRect();
-        state.intro = { left: r.left - stage.left, right: r.right - stage.left, width: r.width };
+    function syncMenu() {
+      // Свой файл всегда в меню; строка состояния с путём — только без фильма, без перемотки или в ?debug=1.
+      const trouble = debug || state.mode === "test" || state.seekable === false;
+      if (el["file-section"]) el["file-section"].hidden = false;
+      if (el.source) el.source.hidden = !trouble;
+      if (el["debug-section"]) el["debug-section"].hidden = !debug;
+      if (el.sound) el.sound.setAttribute("aria-pressed", String(state.soundOn));
+      if (el.fit) el.fit.setAttribute("aria-pressed", String(state.fitMode === "contain"));
+      if (el.scenes) {
+        el.scenes.querySelectorAll("[data-scene]").forEach((node) => {
+          const index = Number(node.dataset.scene);
+          const scene = SCENES[index];
+          const item = node.closest("li") || node;
+          item.hidden = Boolean(scene && scene.closeup && !hasCloseup());
+          const current = scene && (scene.closeup ? state.frame > SHOT.marks.hold : state.frame <= SHOT.marks.hold && chapterAt(state.frame) === index);
+          if (current) node.setAttribute("aria-current", "true");
+          else node.removeAttribute("aria-current");
+        });
       }
-    };
-    const scrollIntent = () => {
-      const m = state.metrics;
-      return timeAtProgress(scrollProgress(win.scrollY, m.top, m.height, m.viewport));
-    };
-    const canScroll = () => state.metrics.height - state.metrics.viewport > 1;
-    const scrollToTime = (t) => {
-      if (!canScroll()) return false;
-      const m = state.metrics;
-      const y = scrollYFor(progressOf(t), m.top, m.height, m.viewport);
-      state.syncY = y;
-      if (Math.abs(win.scrollY - y) >= 1) win.scrollTo(win.scrollX, y);
-      return true;
-    };
-    const canvasRatio = () => Math.min(win.devicePixelRatio || 1, 2);
-    const resizeCanvases = () => {
-      const ratio = canvasRatio();
-      const w = Math.max(1, Math.round(state.metrics.stageW * ratio));
-      const h = Math.max(1, Math.round(state.metrics.stageH * ratio));
-      if (el.testcard && (el.testcard.width !== w || el.testcard.height !== h)) {
-        el.testcard.width = w;
-        el.testcard.height = h;
-        state.dirty = true;
-      }
-      if (snow) snow.resize(state.metrics.stageW, state.metrics.stageH);
-    };
+      configureSlider();
+    }
 
     // --- снег: только по запросу диагностики, GPU освобождается при скрытии
     const ensureSnow = () => {
@@ -1186,78 +1368,61 @@ void main() {
       state.inputAt = now;
       state.settling = true;
       state.adoptUntil = 0;
+      hideHint();
       if (snow && state.snowOn) {
         state.snowOn = false;
         snow.setActive(false);
       }
     };
     const mediaTime = () => (state.mode === "video" ? el.video.currentTime : clock.time());
-    /** Позиция остановки — реально показанный кадр. После паузы currentTime может отличаться
-     *  от последнего показанного кадра на 1–2 кадра в любую сторону (проверено по пикселям). */
+    /** Позиция остановки — реально показанный кадр (после pause currentTime бывает на 1–2 кадра
+     *  в стороне, проверено по пикселям). */
     const stopTime = () => (state.mode === "video" && state.presentedCount > 0 ? state.presented : mediaTime());
     const endTime = () => {
-      const media = state.mode === "video" ? el.video.duration : D;
-      const last = Number.isFinite(media) ? Math.min(media, D) : D;
-      return Math.min(frameMid(lastGridFrame(step)), Math.max(0, last - 0.5 / shot.fps));
+      const media = state.mode === "video" ? el.video.duration : durationOf(film);
+      const last = Number.isFinite(media) ? Math.min(media, activeDuration()) : activeDuration();
+      return Math.min(frameMid(lastActiveFrame(), film), Math.max(0, last - 0.5 / SHOT.fps));
     };
-    const targetFrame = () => Math.min(gridFrame(frameAt(follower.target), step), lastGridFrame(step));
-    /** Цель прокрутки — середина кадра сетки: на экране всё равно целый кадр, а фильтр входит в него
-     *  на полкадра раньше, чем при цели у границы кадра. */
-    const snapToGrid = (t) => frameMid(Math.min(gridFrame(frameAt(t), step), lastGridFrame(step)));
 
-    /** Один прогресс — время показанного кадра — двигает кадрирование, надпись, главы и путь. */
+    /** Один прогресс — время показанного кадра — двигает кадрирование и состояние меню. */
     function render() {
       const t = state.presented;
-      const frame = frameAt(t);
+      const frame = frameAt(t, film);
       if (frame !== state.frame || state.dirty) {
         state.frame = frame;
         const m = state.metrics;
-        const fit = fitFrame(m.stageW, m.stageH, { mode: state.fitMode, focus: focusAt(frame), aspect: state.aspect });
+        const positionX = state.fitMode === "cover" ? cropPositionAt(frame, m.stageW, m.stageH, { aspect: state.aspect }) : 0.5;
+        const fit = fitFrame(m.stageW, m.stageH, { mode: state.fitMode, positionX, aspect: state.aspect });
         state.fit = fit;
         const position = `${(fit.positionX * 100).toFixed(2)}% 50%`;
         if (position !== state.objectPosition) {
           state.objectPosition = position;
           el.video.style.objectPosition = position;
         }
-        if (el.intro && state.intro) {
-          const edge = postEdgeX(frame, shot.edges[1], fit);
-          const wipe = clamp(state.intro.right - edge, 0, state.intro.width);
-          el.intro.style.setProperty("--wipe", `${wipe.toFixed(1)}px`);
-          el.intro.dataset.hidden = String(wipe >= state.intro.width - 0.5);
-        }
-        const chapter = chapterAt(frame);
+        const chapter = frame > SHOT.marks.hold ? SCENES.length - 1 : chapterAt(frame);
         if (chapter !== state.chapter) {
           state.chapter = chapter;
-          root.dataset.chapter = CHAPTERS[chapter].state;
-          if (el.chapter) el.chapter.textContent = `${pad2(chapter + 1)} ${CHAPTERS[chapter].name}`;
-          if (el.path) {
-            el.path.querySelectorAll("[data-chapter]").forEach((node, i) => {
-              if (i === chapter) node.setAttribute("aria-current", "step");
-              else node.removeAttribute("aria-current");
-            });
-          }
+          root.dataset.chapter = SCENES[chapter].id;
+          if (state.menuOpen) syncMenu();
         }
-        if (el.path) {
-          const fills = chapterFill(frame);
-          el.path.querySelectorAll("[data-chapter]").forEach((node, i) => node.style.setProperty("--fill", fills[i].toFixed(4)));
+        root.dataset.hold = String(atHold());
+        root.dataset.end = String(atHold() || atCloseupEnd());
+        if (!state.hintShown && hasCloseup() && atHold() && !state.playing && !state.menuOpen) {
+          state.hintShown = true;
+          showHint(); // первое достижение 288: короткая исчезающая фраза
         }
-        const atEnd = frame >= lastGridFrame(step);
-        root.dataset.end = String(atEnd);
-        root.dataset.start = String(frame <= 1 + 4 * step);
-        if (el.restart) el.restart.hidden = !atEnd;
-        root.style.setProperty("--hint", clamp(1 - (frame - 1) / 14, 0, 1).toFixed(3));
         if (el.slider) {
-          const value = String(Math.min(gridFrame(frameAt(state.intent), step), lastGridFrame(step)));
+          const value = String(Math.min(gridFrame(frameAt(state.intent, film), step, film), lastActiveFrame()));
           if (String(el.slider.value) !== value) el.slider.value = value;
-          el.slider.style.setProperty("--fill", (Number(value) - 1) / (shot.frames - 1));
-          el.slider.setAttribute("aria-valuetext", `кадр ${frame} из ${shot.frames}, ${CHAPTERS[chapter].name}`);
+          el.slider.style.setProperty("--fill", (Number(value) - 1) / (film.frames - 1));
+          el.slider.setAttribute("aria-valuetext", `кадр ${frame} из ${film.frames}, ${SCENES[chapter].name}`);
         }
-        if (el.readout) el.readout.textContent = `${timecode(t)} · ${String(frame).padStart(3, " ")}/${shot.frames}`;
-        if (state.mode === "test" && el.testcard) {
+        if (el.readout) el.readout.textContent = `${timecode(t, film)} · ${String(frame).padStart(3, " ")}/${film.frames}`;
+        if (state.mode === "test" && el.testcard && debug) {
           const ratio = canvasRatio();
           const cardFit = { left: fit.left * ratio, top: fit.top * ratio, width: fit.width * ratio, height: fit.height * ratio };
           drawTestCard(el.testcard.getContext("2d"), el.testcard.width, el.testcard.height, t,
-            { step, reducedMotion: reduced, direction: follower.direction, fit: cardFit });
+            { step, reducedMotion: reduced, direction: follower.direction, fit: cardFit, shot: film });
         }
         state.dirty = false;
       }
@@ -1266,6 +1431,11 @@ void main() {
         state.direction = dir;
         root.dataset.direction = dir;
         if (snow) snow.setWind(follower.direction);
+      }
+      // Ушли назад из окна шара: продолжение снова закрыто, первая прокрутка вперёд ждёт на 288.
+      if (state.unlocked && !state.playing && !state.stopping && !state.rewinding && frame < BALL_WINDOW
+        && follower.target <= durationOf(SHOT)) {
+        setUnlocked(false);
       }
     }
 
@@ -1281,19 +1451,20 @@ void main() {
       const s = state.scheduler ? state.scheduler.stats : null;
       const seek = s ? `seek: в работе ${s.inFlight >= 0 ? 1 : 0}, ждёт ${s.pending >= 0 ? 1 : 0}, всего ${s.issued}, промахов ${s.failures}` : "seek: —";
       const warn = state.fileFps && state.fileFps !== fpsForStep(step) ? ` · файл ведёт себя как ${state.fileFps} к/с` : "";
-      el.hud.textContent = `кадр ${state.frame}/${shot.frames} · цель ${targetFrame()} · mediaTime ${state.presentedPts.toFixed(4)} · `
+      el.hud.textContent = `кадр ${state.frame}/${film.frames} · цель ${targetFrame()} · mediaTime ${state.presentedPts.toFixed(4)} · `
         + `показано ${state.presentedCount} (${state.presentedSource || "—"}) · ${seek} · установление `
-        + `${state.settleMs === null ? "—" : `${Math.round(state.settleMs)} мс`} · ${m.value} к/с отрисовки · файл ${fpsForStep(step)} к/с, шаг ${step}${warn}`;
+        + `${state.settleMs === null ? "—" : `${Math.round(state.settleMs)} мс`} · ${m.value} к/с отрисовки · `
+        + `файл ${fpsForStep(step)} к/с, ${film.frames} кадров${state.unlocked ? ", отражение открыто" : ""}${warn}`;
     }
 
-    /** Задержка установления — от последнего ввода до показа итогового кадра (фильтр уже внутри него). */
+    /** Задержка установления — от последнего ввода до показа итогового кадра. */
     function checkSettle(now) {
       if (!state.settling || state.playing || state.stopping || state.rewinding) return;
       const final = targetFrame();
-      if (Math.min(gridFrame(frameAt(follower.value), step), lastGridFrame(step)) !== final) return;
+      if (Math.min(gridFrame(frameAt(follower.value, film), step, film), lastActiveFrame()) !== final) return;
       if (state.mode === "video") {
         const s = state.scheduler;
-        if (!s || s.busy || s.disabled || frameAt(state.presented) !== final) return;
+        if (!s || s.busy || s.disabled || frameAt(state.presented, film) !== final) return;
       }
       state.settling = false;
       state.settleMs = now - state.inputAt;
@@ -1302,91 +1473,116 @@ void main() {
     /** Новый кадр на экране (requestVideoFrameCallback, seeked или опрос при воспроизведении). */
     function onPresented(time, count, source) {
       if (state.mode !== "video") return;
-      const pts = source === "rvfc" ? (time - 0.5 / shot.fps) : time;
-      if (state.playing && source === "rvfc" && state.presentedPts !== pts) {
-        const delta = pts - state.presentedPts;
-        if (delta > 0.5 / shot.fps && delta < 3 / shot.fps) {
-          state.playDeltas.push(delta);
-          if (state.playDeltas.length > 24) state.playDeltas.shift();
-          if (state.playDeltas.length >= 8) state.fileFps = Math.round(1 / Math.min(...state.playDeltas) / 30) * 30;
-        }
-      }
-      state.presented = time;
-      state.presentedPts = pts;
-      state.presentedCount = count;
-      state.presentedSource = source;
-      const s = state.scheduler;
-      if (s && !state.playing && !state.stopping && !s.busy) {
-        const k = gridIndex(frameAt(time), step);
-        if (k !== s.stats.shown) {
-          s.observe(k); // на экране другой кадр: очередь сверяется с ним, а не с ожиданием
-          if (win.performance.now() < state.adoptUntil) {
-            follower.jump(time); // запоздалый кадр сразу после паузы кнопкой: остаёмся на нём
-            state.intent = time;
-            scrollToTime(time);
-            if (adapter) adapter.settle();
+      try {
+        const pts = source === "rvfc" ? (time - 0.5 / SHOT.fps) : time;
+        if (state.playing && source === "rvfc" && state.presentedPts !== pts) {
+          const delta = pts - state.presentedPts;
+          if (delta > 0.5 / SHOT.fps && delta < 3 / SHOT.fps) {
+            state.playDeltas.push(delta);
+            if (state.playDeltas.length > 24) state.playDeltas.shift();
+            if (state.playDeltas.length >= 8) state.fileFps = Math.round(1 / Math.min(...state.playDeltas) / 30) * 30;
           }
-          wake();
         }
+        state.presented = time;
+        state.presentedPts = pts;
+        state.presentedCount = count;
+        state.presentedSource = source;
+        if (state.playing && !state.unlocked && frameAt(time, film) >= holdFrame() - step) {
+          landAtHold(); // первый показ доходит ровно до 288 и ждёт выбора
+          return;
+        }
+        const s = state.scheduler;
+        if (s && !state.playing && !state.stopping && !s.busy) {
+          const k = gridIndex(frameAt(time, film), step, film);
+          if (k !== s.stats.shown) {
+            s.observe(k); // на экране другой кадр: очередь сверяется с ним, а не с ожиданием
+            if (win.performance.now() < state.adoptUntil) {
+              follower.jump(time); // запоздалый кадр сразу после паузы кнопкой: остаёмся на нём
+              state.intent = time;
+              scrollToTime(time);
+              if (adapter) adapter.settle();
+            }
+            wake();
+          }
+        }
+        render();
+        checkSettle(win.performance.now());
+      } catch (error) {
+        reportLoopError(error);
       }
-      render();
-      checkSettle(win.performance.now());
     }
-    const frameClock = createFrameClock(el.video, onPresented, { useVideoFrameCallback: options.useVideoFrameCallback !== false });
+    const frameClock = createFrameClock(el.video, onPresented, {
+      useVideoFrameCallback: options.useVideoFrameCallback !== false,
+      shot: () => film,
+    });
+
+    /** Ошибка внутри цикла кадра не обрывает цикл: она видна в диагностике. */
+    function reportLoopError(error) {
+      state.loopErrors = (state.loopErrors || 0) + 1;
+      if (debug) setSource(`ошибка в цикле кадра: ${error && error.message ? error.message : error}`);
+    }
 
     function tick(now) {
       state.raf = 0;
-      const dt = state.lastTick ? clamp((now - state.lastTick) / 1000, 0, 0.1) : 1 / 60;
-      state.lastTick = now;
-      if (state.playing || state.stopping) {
-        const t = clampTime(mediaTime());
-        if (state.mode === "video") {
-          frameClock.poll();
+      try {
+        const dt = state.lastTick ? clamp((now - state.lastTick) / 1000, 0, 0.1) : 1 / 60;
+        state.lastTick = now;
+        if (state.playing || state.stopping) {
+          const t = clamp(finite(mediaTime()), 0, activeDuration());
+          if (state.mode === "video") {
+            frameClock.poll();
+          } else {
+            state.presented = frameMid(gridFrame(frameAt(t, film), step, film), film);
+          }
+          if (state.mode === "test" && state.playing && t >= frameMid(lastActiveFrame(), film)) {
+            state.playing = false;
+            beeper.cancel();
+            clock.stop();
+            finishStop(endTime());
+          } else if (state.playing) {
+            state.intent = t;
+            follower.jump(t); // фильтр знает позицию воспроизведения: жест отсчитывается от неё
+            scrollToTime(t);
+          }
         } else {
-          state.presented = frameMid(gridFrame(frameAt(t), step));
-        }
-        if (state.mode === "test" && state.playing && t >= D - 0.5 / shot.fps) {
-          state.playing = false;
-          beeper.cancel();
-          clock.stop();
-          finishStop(endTime());
-        } else if (state.playing) {
-          state.intent = t;
-          follower.jump(t); // фильтр знает позицию воспроизведения: жест отсчитывается от неё
-          scrollToTime(t);
-        }
-      } else {
-        follower.step(dt);
-        if (state.rewinding) {
-          state.intent = follower.value;
-          scrollToTime(follower.value); // прокрутка идёт вместе с возвратом, свои события пропускаются
-          if (!follower.easing) {
-            state.rewinding = false;
-            if (adapter) follower.setTarget(adapter.settle());
+          follower.step(dt);
+          if (state.rewinding) {
+            state.intent = follower.value;
+            scrollToTime(follower.value); // прокрутка идёт вместе с возвратом, свои события пропускаются
+            if (!follower.easing) {
+              state.rewinding = false;
+              if (adapter) follower.setTarget(adapter.settle());
+              if (state.returning) {
+                state.returning = false;
+                setUnlocked(false); // вернулись на 288 тем же путём: ждём выбора снова
+              }
+            }
+          }
+          if (state.mode === "video") {
+            if (state.scheduler && state.seekable !== false) state.scheduler.request(follower.value);
+          } else if (state.mode === "test") {
+            state.presented = frameMid(Math.min(gridFrame(frameAt(follower.value, film), step, film), lastActiveFrame()), film);
           }
         }
-        if (state.mode === "video") {
-          if (state.scheduler && state.seekable !== false) state.scheduler.request(follower.value);
-        } else if (state.mode === "test") {
-          state.presented = frameMid(Math.min(gridFrame(frameAt(follower.value), step), lastGridFrame(step)));
+        if (state.mode !== "video" || state.dirty) render();
+        checkSettle(now);
+        writeHud(now);
+        const settled = !state.playing && !state.stopping && follower.settled;
+        const idleFor = (now - state.lastInput) / 1000;
+        const wantSnow = Boolean(snow) && settled && state.mode !== "loading" && idleFor >= IDLE_BEFORE_SNOW && !state.menuOpen;
+        if (snow && wantSnow !== state.snowOn) {
+          state.snowOn = wantSnow;
+          snow.setActive(wantSnow);
         }
+        const waitingForSnow = Boolean(snow) && settled && !wantSnow && state.mode !== "loading";
+        if (!settled || waitingForSnow || debug || state.settling || state.rewinding) wake();
+        else state.lastTick = 0;
+      } catch (error) {
+        reportLoopError(error);
       }
-      if (state.mode !== "video" || state.dirty) render();
-      checkSettle(now);
-      writeHud(now);
-      const settled = !state.playing && !state.stopping && follower.settled;
-      const idleFor = (now - state.lastInput) / 1000;
-      const wantSnow = Boolean(snow) && settled && state.mode !== "loading" && idleFor >= IDLE_BEFORE_SNOW;
-      if (snow && wantSnow !== state.snowOn) {
-        state.snowOn = wantSnow;
-        snow.setActive(wantSnow);
-      }
-      const waitingForSnow = Boolean(snow) && settled && !wantSnow && state.mode !== "loading";
-      if (!settled || waitingForSnow || debug || state.settling || state.rewinding) wake();
-      else state.lastTick = 0;
     }
 
-    // --- воспроизведение со звуком только по нажатию
+    // --- воспроизведение: беззвучный автовход, звук только по согласию в меню
     function rampVolume(media, to, seconds) {
       const from = finite(media.volume, 1);
       return new Promise((resolve) => {
@@ -1412,61 +1608,72 @@ void main() {
 
     function setPlayingUi(playing) {
       root.dataset.playing = String(playing);
-      if (el.play) el.play.textContent = playing ? "Пауза" : "Смотреть со звуком";
+      if (el.play) el.play.textContent = playing ? "Пауза" : "Продолжить";
     }
 
-    function play() {
-      if (state.playing || state.destroyed || state.mode === "loading") return false;
-      let from = state.stopping ? clampTime(mediaTime()) : follower.value;
-      if (state.mode === "video" && state.seekable === false) from = clampTime(el.video.currentTime);
-      if (frameAt(from) >= lastGridFrame(step) || from >= endTime()) from = 0;
+    /** Пуск с текущего кадра. В конце (288 без открытого отражения, 432 или конец короткого
+     *  фильма) не стартует заново: ждёт выбора. auto — беззвучный автовход. */
+    function play({ auto = false } = {}) {
+      if (state.playing || state.destroyed || state.mode === "loading" || state.menuOpen) return false;
+      let from = state.stopping ? clampTime(mediaTime(), film) : follower.value;
+      if (state.mode === "video" && state.seekable === false) from = clampTime(el.video.currentTime, film);
+      if (frameAt(from, film) >= lastActiveFrame()) return false;
       state.fade += 1;
       state.playing = true;
       state.stopping = false;
+      state.rewinding = false;
+      state.returning = false;
       state.playDeltas = [];
       follower.jump(from);
       state.intent = from;
-      markInput();
+      if (!auto) markInput();
       state.settling = false;
       if (adapter) adapter.hold(true);
       setPlayingUi(true);
       if (state.mode === "video") {
         const v = el.video;
         if (state.scheduler) state.scheduler.reset();
-        if (state.seekable !== false && Math.abs(v.currentTime - from) > (0.5 * step) / shot.fps) v.currentTime = from;
-        v.muted = false;
-        try { v.volume = 0; } catch { /* iOS */ }
-        const started = v.play(); // вызов внутри жеста пользователя: звук разрешён
-        rampVolume(v, 1, 0.08);
+        if (state.seekable !== false && Math.abs(v.currentTime - from) > (0.5 * step) / SHOT.fps) v.currentTime = from;
+        const sound = state.soundOn && !auto;
+        v.muted = !sound;
+        if (sound) { try { v.volume = 0; } catch { /* iOS */ } }
+        const started = v.play();
+        if (sound) rampVolume(v, 1, 0.08);
         if (started && typeof started.catch === "function") {
           started.catch((error) => {
             if (!state.playing) return;
             state.playing = false;
+            if (auto) {
+              state.autoplayRefused = true; // браузер отказал: ждём жест зрителя
+              root.dataset.waiting = "gesture";
+            }
             finishStop(stopTime());
-            setSource(`${state.sourceText} · воспроизведение не началось: ${error && error.name ? error.name : "ошибка"}`);
+            if (!auto) setSource(`${state.sourceText} · воспроизведение не началось: ${error && error.name ? error.name : "ошибка"}`);
           });
         }
       } else {
         clock.start(from);
         const fade = state.fade;
-        beeper.unlock().then((ok) => {
-          if (ok && state.playing && fade === state.fade) beeper.schedule(clock.time());
-        }).catch(() => { /* без звука тест всё равно идёт */ });
+        if (state.soundOn && !auto) {
+          beeper.unlock().then((ok) => {
+            if (ok && state.playing && fade === state.fade) beeper.schedule(clock.time(), film);
+          }).catch(() => { /* без звука тест всё равно идёт */ });
+        }
       }
       wake();
       return true;
     }
 
-    function finishStop(t) {
+    /** shown — время реально показанного кадра; по нему очередь seek решает, нужен ли seek. */
+    function finishStop(t, { shown = t } = {}) {
       state.stopping = false;
       state.playing = false;
-      const time = clampTime(t);
+      const time = clamp(finite(t), 0, activeDuration());
       setPlayingUi(false);
       if (state.inputDuringStop) {
         follower.place(time);
-        // Жест вперёд, а затухание звука унесло кадр дальше цели: остаёмся, без отката назад.
         const ahead = Math.sign(follower.target - time);
-        if (ahead && ahead !== follower.direction) {
+        if (ahead && ahead !== follower.direction) { // жест вперёд, а затухание унесло кадр дальше цели
           follower.jump(time);
           state.intent = time;
           scrollToTime(time);
@@ -1476,20 +1683,23 @@ void main() {
         state.intent = time;
         scrollToTime(time);
       }
-      state.adoptUntil = state.inputDuringStop ? 0 : win.performance.now() + 250;
+      state.adoptUntil = state.inputDuringStop || shown !== t ? 0 : win.performance.now() + 250;
       state.inputDuringStop = false;
-      if (state.scheduler) state.scheduler.reset(gridIndex(frameAt(time), step));
+      // После pause декодер показывает то последний кадр из rVFC, то кадр по currentTime (проверено
+      // по пикселям в обе стороны). Один подтверждающий seek делает показанный кадр точным.
+      if (state.scheduler) state.scheduler.reset(state.mode === "video" ? -1 : gridIndex(frameAt(shown, film), step, film));
       if (adapter) {
         follower.place(time);
         follower.setTarget(adapter.settle());
       }
-      if (state.mode === "test") state.presented = frameMid(Math.min(gridFrame(frameAt(time), step), lastGridFrame(step)));
+      if (state.mode === "test") state.presented = frameMid(Math.min(gridFrame(frameAt(time, film), step, film), lastActiveFrame()), film);
       state.dirty = true;
       wake();
     }
 
-    /** byInput: пауза вызвана прокруткой или выбором кадра, их позицию не перезаписываем. */
-    function pause({ byInput = false } = {}) {
+    /** byInput: пауза вызвана прокруткой или выбором кадра, их позицию не перезаписываем.
+     *  instant — без затухания (скрытая вкладка: никаких таймеров и звука). */
+    function pause({ byInput = false, instant = false } = {}) {
       if (!state.playing) return false;
       state.playing = false;
       state.stopping = true;
@@ -1497,12 +1707,14 @@ void main() {
       const fade = ++state.fade;
       if (state.mode === "video") {
         const v = el.video;
-        rampVolume(v, 0, 0.12).then(() => { // мягкое затухание звука вместо щелчка
+        const stop = () => {
           if (fade !== state.fade) return;
           v.pause();
           try { v.volume = 1; } catch { /* iOS */ }
           finishStop(stopTime());
-        });
+        };
+        if (instant || v.muted) stop();
+        else rampVolume(v, 0, 0.12).then(stop); // мягкое затухание звука вместо щелчка
       } else {
         beeper.cancel();
         finishStop(clock.stop());
@@ -1511,47 +1723,244 @@ void main() {
       return true;
     }
 
+    /** Удержание: воспроизведение основной части останавливается ровно на 288 (287 при 30 к/с)
+     *  и молчит; кадр выставляется одним seek, даже если декодер успел показать следующий. */
+    function landAtHold() {
+      if (state.landing) return;
+      state.landing = true;
+      try {
+        state.fade += 1;
+        const v = el.video;
+        v.muted = true;
+        v.pause();
+        try { v.volume = 1; } catch { /* iOS */ }
+        const shown = state.presented;
+        state.playing = false;
+        state.stopping = false;
+        state.inputDuringStop = false;
+        finishStop(frameMid(holdFrame(), film), { shown });
+        state.adoptUntil = 0;
+      } finally {
+        state.landing = false;
+      }
+    }
+
     const togglePlay = () => (state.playing ? pause() : play());
 
-    /** Перейти к моменту t: прокрутка остаётся единственным источником позиции. */
-    function goTo(t) {
-      const time = clampTime(t);
-      if (state.playing) pause({ byInput: true });
+    /** Войти в отражение: открыть 289…432 и продолжить с текущего кадра. */
+    function enterCloseup() {
+      if (!hasCloseup() || state.mode !== "video" && state.mode !== "test") return false;
+      hideHint();
+      setUnlocked(true);
+      if (state.playing) return true; // уже идёт: удержание на 288 больше не срабатывает
+      return play();
+    }
+
+    /** На 432 касание шара возвращает к 288 тем же путём, затем продолжение снова закрыто. */
+    function returnToHold() {
+      if (state.playing) pause({ byInput: true, instant: true });
+      markInput();
+      const hold = frameMid(holdFrame(), film);
+      state.intent = hold;
+      state.returning = true;
+      state.rewinding = true;
+      if (adapter) adapter.hold(true);
+      follower.ease(hold, reduced ? 0 : REWIND_SECONDS);
+      wake();
+    }
+
+    /** Перейти к моменту t: прокрутка остаётся единственным источником позиции.
+     *  cut — сразу, без плавного прохода (выбор сцены в меню). */
+    function goTo(t, { cut = false } = {}) {
+      const time = clamp(finite(t), 0, activeDuration());
+      if (state.playing) pause({ byInput: true, instant: cut });
       if (state.stopping) state.inputDuringStop = true;
+      state.rewinding = false;
+      state.returning = false;
       markInput();
       state.intent = time;
       const scrolled = scrollToTime(time);
-      if (!adapter || !scrolled) follower.setTarget(time);
+      if (cut) {
+        follower.jump(time);
+        if (adapter) adapter.settle();
+      } else if (!adapter || !scrolled) follower.setTarget(time);
       state.dirty = true;
       wake();
     }
-    const goToFrame = (frame) => goTo(frameMid(clamp(Math.round(frame), 1, lastGridFrame(step))));
+    const goToFrame = (frame, opts) => goTo(frameMid(clamp(Math.round(frame), 1, lastActiveFrame()), film), opts);
 
-    /** Возврат к первому кадру: фильм проходит назад с разгоном и торможением (1,4 с на весь
-     *  путь), прокрутка следует за ним. При уменьшении движения — сразу. */
-    function rewind() {
-      if (state.playing) pause({ byInput: true });
-      if (reduced) { goTo(0); return; }
-      markInput();
-      state.intent = 0;
-      state.rewinding = true;
-      if (adapter) adapter.hold(true);
-      follower.ease(0, 0.5 + 0.9 * progressOf(follower.value));
-      wake();
+    function goToScene(index, playAfter) {
+      const scene = SCENES[index];
+      if (!scene || (scene.closeup && !hasCloseup())) return false;
+      if (scene.closeup) setUnlocked(true);
+      goToFrame(sceneFrame(index, step, film), { cut: true });
+      if (playAfter) play();
+      return true;
     }
 
     function setFit(mode) {
       state.fitMode = mode === "contain" ? "contain" : "cover";
       root.dataset.fit = state.fitMode;
-      if (el.framing) el.framing.setAttribute("aria-pressed", String(state.fitMode === "contain"));
+      if (el.fit) el.fit.setAttribute("aria-pressed", String(state.fitMode === "contain"));
       state.dirty = true;
       render();
     }
 
+    // --- меню: отдельный полноэкранный слой со своим фокусом
+    const menuItems = () => (el.menu ? [...el.menu.querySelectorAll("[data-menu-item]")].filter((node) => !node.closest("[hidden]")) : []);
+    function openMenu() {
+      if (state.menuOpen || !el.menu || state.destroyed) return false;
+      const wasPlaying = state.playing;
+      if (state.playing) pause({ instant: true }); // точный кадр: остановка на показанном кадре
+      state.saved = { playing: wasPlaying, frame: state.frame, unlocked: state.unlocked, fit: state.fitMode };
+      state.pendingScene = null;
+      state.menuOpen = true;
+      root.dataset.menu = "open";
+      hideHint();
+      doc.documentElement.style.overflow = "hidden"; // фон не прокручивается под меню
+      syncMenu();
+      if (typeof el.menu.showModal === "function") {
+        if (!el.menu.open) el.menu.showModal();
+      } else {
+        el.menu.setAttribute("open", "");
+      }
+      const first = el.continue || menuItems()[0];
+      if (first) first.focus({ preventScroll: true });
+      return true;
+    }
+    function closeMenu() {
+      if (!state.menuOpen) return false;
+      state.menuOpen = false;
+      root.dataset.menu = "closed";
+      if (el.menu) {
+        if (typeof el.menu.close === "function" && el.menu.open) el.menu.close();
+        el.menu.removeAttribute("open");
+      }
+      doc.documentElement.style.overflow = "";
+      const saved = state.saved || { playing: false };
+      const scene = state.pendingScene;
+      state.saved = null;
+      state.pendingScene = null;
+      if (scene === "restart") {
+        goTo(0, { cut: true });
+        play();
+      } else if (scene !== null) {
+        goToScene(scene, saved.playing); // выбор сцены важнее восстановления
+      } else if (saved.playing) {
+        play();
+      }
+      if (el["menu-button"]) el["menu-button"].focus({ preventScroll: true });
+      activity();
+      return true;
+    }
+    on(el["menu-button"], "click", () => openMenu());
+    on(el.menu, "cancel", (event) => { event.preventDefault(); closeMenu(); });
+    on(el.menu, "keydown", (event) => {
+      const target = event.target;
+      const field = target && (target.tagName === "TEXTAREA" || (target.tagName === "INPUT" && !["radio", "checkbox", "file"].includes(target.type)));
+      if (event.code === "KeyM" && !field && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        closeMenu();
+        return;
+      }
+      if ((event.key === "ArrowDown" || event.key === "ArrowUp") && target && target.hasAttribute && target.hasAttribute("data-menu-item")) {
+        const items = menuItems();
+        const i = items.indexOf(target);
+        if (i >= 0) {
+          event.preventDefault();
+          items[(i + (event.key === "ArrowDown" ? 1 : items.length - 1)) % items.length].focus();
+        }
+      }
+    });
+    on(el.continue, "click", () => closeMenu());
+    on(el.restart, "click", () => { state.pendingScene = "restart"; closeMenu(); });
+    on(el.sound, "click", () => {
+      state.soundOn = !state.soundOn; // явное согласие на звук
+      syncMenu();
+    });
+    on(el.fit, "click", () => setFit(state.fitMode === "cover" ? "contain" : "cover"));
+    if (el.scenes) {
+      el.scenes.querySelectorAll("[data-scene]").forEach((node) => {
+        on(node, "click", () => { state.pendingScene = Number(node.dataset.scene); closeMenu(); });
+      });
+    }
+    on(el["snow-toggle"], "click", () => {
+      state.snowWanted = !state.snowWanted;
+      ensureSnow();
+      wake();
+    });
+
+    // --- кадр как поверхность управления: касание, протяжка, вертикальный свайп и колесо
+    const localPoint = (event) => [event.clientX - state.metrics.stageLeft, event.clientY - state.metrics.stageTop];
+    function onTap(x, y) {
+      if (state.menuOpen || state.mode === "loading") return;
+      activity();
+      const fit = state.fit;
+      const frame = state.frame;
+      if (hasCloseup() && fit && frame >= BALL_WINDOW && ballHit(x, y, frame, fit)) {
+        if (!state.unlocked && frame <= holdFrame()) { markInput(); enterCloseup(); return; }
+        if (atCloseupEnd() && !state.playing) { returnToHold(); return; }
+      }
+      if (!state.playing && atHold()) {
+        if (hasCloseup()) showHint(); // неверное касание: тот же кадр, та же тишина
+        return;
+      }
+      if (!state.playing && (atCloseupEnd() || frame >= lastActiveFrame())) return;
+      togglePlay();
+    }
+    on(el.frame, "pointerdown", (event) => {
+      if (!event.isPrimary || (event.pointerType === "mouse" && event.button !== 0)) return;
+      activity();
+      const [x, y] = localPoint(event);
+      state.gesture = { id: event.pointerId, x, y, at: win.performance.now(), mode: "pending", type: event.pointerType, base: 0 };
+    });
+    on(el.frame, "pointermove", (event) => {
+      const g = state.gesture;
+      if (!g || event.pointerId !== g.id) return;
+      const [x, y] = localPoint(event);
+      const dx = x - g.x;
+      const dy = y - g.y;
+      if (g.mode === "pending" && Math.hypot(dx, dy) > TAP_SLOP) {
+        if (Math.abs(dx) > Math.abs(dy)) {
+          g.mode = "scrub"; // горизонтальная протяжка: точная наводка по кадрам
+          try { el.frame.setPointerCapture(event.pointerId); } catch { /* указатель уже отпущен */ }
+          if (state.playing) pause({ byInput: true, instant: true });
+          state.rewinding = false;
+          state.returning = false;
+          g.base = gridFrame(frameAt(follower.target, film), step, film);
+        } else {
+          g.mode = "pan"; // вертикаль: время ведёт обычная прокрутка браузера
+        }
+      }
+      if (g.mode === "scrub") scrubTo(g, dx);
+    });
+    function scrubTo(g, dx) {
+      const frames = Math.round(dx / PX_PER_FRAME / step) * step;
+      const frame = clamp(g.base + frames, 1, lastActiveFrame());
+      if (frame !== g.frame) {
+        g.frame = frame;
+        goToFrame(frame, { cut: true });
+      }
+    }
+    const endGesture = (event, cancelled) => {
+      const g = state.gesture;
+      if (!g || event.pointerId !== g.id) return;
+      state.gesture = null;
+      if (!cancelled && g.mode === "scrub") scrubTo(g, localPoint(event)[0] - g.x); // последнее смещение могло прийти только с pointerup
+      if (cancelled || g.mode !== "pending") return; // после протяжки клика нет
+      if (win.performance.now() - g.at > TAP_MS) return;
+      const [x, y] = localPoint(event);
+      state.lastTap = { x, y, frame: state.frame };
+      onTap(x, y);
+    };
+    on(el.frame, "pointerup", (event) => endGesture(event, false));
+    on(el.frame, "pointercancel", (event) => endGesture(event, true));
+    on(el.frame, "click", (event) => event.preventDefault());
+
     // --- источники: адрес по умолчанию, локальный файл (blob) и загрузка целиком без Range
     const makeScheduler = () => {
       if (state.scheduler) state.scheduler.destroy();
-      state.scheduler = createSeekScheduler(el.video, { step, shot, onFailure: onSeekFailure });
+      state.scheduler = createSeekScheduler(el.video, { step, shot: film, onFailure: onSeekFailure });
       const d = el.video.duration;
       if (Number.isFinite(d)) state.scheduler.setDuration(d);
     };
@@ -1568,21 +1977,26 @@ void main() {
       root.dataset.seekable = "";
       if (state.scheduler) { state.scheduler.destroy(); state.scheduler = null; }
       setSource(`Загрузка: ${label}`);
+      setNotice("");
       el.video.muted = true;
       el.video.src = src;
       el.video.load();
-      syncPanel();
+      syncMenu();
     }
     function enterReplace(reason) {
       if (state.scheduler) { state.scheduler.destroy(); state.scheduler = null; }
       state.mode = "test";
       root.dataset.mode = "test";
-      state.presented = frameMid(Math.min(gridFrame(frameAt(follower.value), step), lastGridFrame(step)));
+      film = filmShot(SHOT.frames);
+      setUnlocked(false);
+      root.dataset.closeup = "none";
+      state.presented = frameMid(Math.min(gridFrame(frameAt(follower.value, film), step, film), lastActiveFrame()), film);
       el.video.removeAttribute("src");
       el.video.load();
       revokeObjectUrl();
-      setSource(`${reason}. Выберите файл фильма или смотрите тест времени: ${fmtSeconds(D, 1)}, ${shot.frames} кадров.`);
-      syncPanel();
+      setSource(`${reason}. Выберите файл фильма${debug ? " или смотрите тест времени" : ""}.`);
+      setNotice(`${reason}. Откройте меню, чтобы выбрать файл.`);
+      syncMenu();
       state.dirty = true;
       wake();
     }
@@ -1605,8 +2019,7 @@ void main() {
       return new Blob(chunks, { type });
     }
     const mb = (n) => (n / 1048576).toFixed(1).replace(".", ",");
-    /** Перемотка не работает (пустой seekable или seek не сдвинул время). Без Range фильм
-     *  загружается целиком в память (blob) — тогда перемотка доступна; иначе честное сообщение. */
+    /** Перемотка не работает: без Range фильм загружается целиком (blob), иначе честное сообщение. */
     async function handleUnseekable(reason) {
       if (state.seekable === false || state.blobLoading || state.destroyed) return;
       if (state.scheduler) state.scheduler.disable();
@@ -1634,14 +2047,32 @@ void main() {
       state.seekable = false;
       root.dataset.seekable = "false";
       setSource(`Перемотка недоступна: ${reason}. Фильм можно смотреть с начала; для прокрутки выберите файл.`);
-      syncPanel();
+      setNotice("Перемотка недоступна. Фильм можно смотреть с начала или выбрать файл в меню.");
+      syncMenu();
       state.dirty = true;
       render();
     }
     function onSeekFailure(info) {
-      if (info.streak >= 2) {
-        handleUnseekable(`seek к ${fmtSeconds(info.requested, 3)} вернул ${fmtSeconds(Math.max(0, info.landed), 3)}`);
+      if (info.streak >= 2) handleUnseekable(`seek к ${fmtSeconds(info.requested, 3)} вернул ${fmtSeconds(Math.max(0, info.landed), 3)}`);
+    }
+    function describeFilm() {
+      const v = el.video;
+      const d = v.duration;
+      const length = hasCloseup() ? `${film.frames} кадров с отражением` : `${film.frames} кадров`;
+      const forced = framesOverride ? " (задано)" : " (по длительности)";
+      setSource(`Фильм: ${state.label} · ${Number.isFinite(d) ? fmtSeconds(d, 2) : "длительность неизвестна"} · ${length}${forced} · `
+        + `${fpsForStep(step)} к/с, кадры 1…${lastGridFrame(step, film)} · ${frameClock.mode}`);
+    }
+    function applyFilm() {
+      const next = detectFrames(el.video.duration, { override: framesOverride });
+      if (next !== film.frames) {
+        film = filmShot(next);
+        if (!hasCloseup()) setUnlocked(false);
       }
+      root.dataset.closeup = state.unlocked ? "open" : hasCloseup() ? "closed" : "none";
+      if (state.scheduler) makeScheduler();
+      describeFilm();
+      syncMenu();
     }
 
     on(el.video, "loadedmetadata", () => {
@@ -1650,27 +2081,31 @@ void main() {
       state.aspect = v.videoWidth > 0 && v.videoHeight > 0 ? v.videoWidth / v.videoHeight : 16 / 9;
       state.mode = "video";
       root.dataset.mode = "video";
+      setNotice("");
       makeScheduler();
-      const d = v.duration;
-      const mismatch = Number.isFinite(d) && Math.abs(d - D) > 1.5 / shot.fps ? ` · ожидалось ${fmtSeconds(D, 1)}` : "";
-      setSource(`Фильм: ${state.label} · ${Number.isFinite(d) ? fmtSeconds(d, 2) : "длительность неизвестна"} · `
-        + `${fpsForStep(step)} к/с, кадры 1…${lastGridFrame(step)} · ${frameClock.mode}${mismatch}`);
-      syncPanel();
+      applyFilm();
       state.dirty = true;
       render();
       if (!canSeek(v)) {
         const span = seekableSpan(v);
-        handleUnseekable(v.seekable && v.seekable.length ? `seekable ${fmtSeconds(span, 2)} из ${fmtSeconds(finite(d), 2)}` : "seekable пуст");
+        handleUnseekable(v.seekable && v.seekable.length ? `seekable ${fmtSeconds(span, 2)} из ${fmtSeconds(finite(v.duration), 2)}` : "seekable пуст");
       } else {
         state.seekable = true;
         root.dataset.seekable = "true";
         state.scheduler.request(follower.value);
+        // Беззвучный автовход, если зритель ещё ничего не сделал и движение не ограничено.
+        if (autoplay && !reduced && !state.autoplayed && !state.menuOpen && state.lastInput < 0 && frameAt(follower.value, film) <= 1) {
+          state.autoplayed = true;
+          play({ auto: true });
+        } else if (autoplay && reduced) {
+          root.dataset.waiting = "gesture";
+        }
       }
       wake();
     });
     on(el.video, "error", () => {
       if (!el.video.getAttribute("src")) return;
-      enterReplace(state.loadKind === "url" ? `Фильм не найден: ${state.label}` : `Файл ${state.label} не воспроизводится`);
+      enterReplace(state.loadKind === "url" ? "Фильм не найден" : `Файл ${state.label} не воспроизводится`);
     });
     on(el.video, "ended", () => {
       if (!state.playing && !state.stopping) return;
@@ -1678,55 +2113,49 @@ void main() {
       finishStop(endTime());
     });
 
-    // --- ввод: прокрутка, клавиатура, мышь и сенсор
+    // --- прокрутка и клавиатура
     on(win, "scroll", () => {
+      if (state.menuOpen) return;
       const y = win.scrollY;
+      if (state.ownScroll && Math.abs(y - state.syncY) <= 3) { state.ownScroll = false; return; } // своя прокрутка
       if ((state.playing || state.rewinding) && Math.abs(y - state.syncY) <= 3) return; // своя синхронизация
       if (state.rewinding) {
         state.rewinding = false; // жест во время возврата забирает управление
+        state.returning = false;
         if (adapter) adapter.settle();
       }
       if (state.playing) pause({ byInput: true });
       if (state.stopping) state.inputDuringStop = true;
       markInput();
+      activity();
       state.intent = scrollIntent();
       if (!adapter) follower.follow(snapToGrid(state.intent));
       wake();
     }, { passive: true });
-
     on(el.slider, "input", () => goToFrame(Number(el.slider.value)));
-    on(el.play, "click", () => togglePlay());
-    on(el.frame, "click", () => togglePlay());
-    on(el.restart, "click", () => {
-      rewind();
-      if (el.play) el.play.focus({ preventScroll: true });
-    });
-    on(el.framing, "click", () => setFit(state.fitMode === "cover" ? "contain" : "cover"));
-    on(el["snow-toggle"], "click", () => {
-      state.snowWanted = !state.snowWanted;
-      ensureSnow();
-      wake();
-    });
-    if (el.path) {
-      el.path.querySelectorAll("[data-chapter]").forEach((node, i) => {
-        on(node, "click", () => goToFrame(firstGridFrameFrom(chapterBounds()[i], step)));
-      });
-    }
-    on(el.fps, "change", (event) => {
-      const value = event.target && event.target.value;
-      if (value) setStep(stepForFps(value));
-    });
+    on(win, "pointermove", () => activity(), { passive: true });
     on(doc, "keydown", (event) => {
-      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (state.menuOpen || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+      activity();
       const target = event.target;
       const tag = target && target.tagName;
       const field = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (target && target.isContentEditable);
       const slider = target === el.slider;
-      const control = field || tag === "BUTTON" || tag === "A" || tag === "LABEL";
+      const control = field || tag === "BUTTON" || tag === "A" || tag === "LABEL" || tag === "SUMMARY";
+      if ((event.code === "KeyM" || event.code === "Escape") && !field) {
+        event.preventDefault();
+        openMenu();
+        return;
+      }
       if ((event.code === "Space" || event.code === "KeyK") && (!control || slider)) {
         event.preventDefault();
+        if (!state.playing && atHold()) { if (hasCloseup()) showHint("Нажмите Enter, чтобы войти в отражение"); return; }
         togglePlay();
         return;
+      }
+      if (event.key === "Enter" && !control) {
+        if (hasCloseup() && !state.unlocked && state.frame >= BALL_WINDOW) { event.preventDefault(); markInput(); enterCloseup(); return; }
+        if (atCloseupEnd() && !state.playing) { event.preventDefault(); returnToHold(); return; }
       }
       if (event.code === "KeyF" && !field) {
         event.preventDefault();
@@ -1737,55 +2166,70 @@ void main() {
       const forth = event.key === "ArrowRight" || event.code === "Period";
       if ((back || forth) && !field) {
         event.preventDefault();
-        const base = gridFrame(frameAt(state.intent), step);
-        goToFrame(base + (forth ? 1 : -1) * (event.shiftKey ? shot.fps : step));
+        const base = gridFrame(frameAt(state.intent, film), step, film);
+        goToFrame(base + (forth ? 1 : -1) * (event.shiftKey ? SHOT.fps : step));
       }
     });
     on(el.file, "change", () => {
       const file = el.file.files && el.file.files[0];
       if (!file) return;
-      if (state.playing) { state.fade += 1; el.video.pause(); finishStop(stopTime()); }
+      if (state.playing) pause({ instant: true });
       revokeObjectUrl();
       state.objectUrl = URL.createObjectURL(file);
       state.blobTried = true;
+      setUnlocked(false);
+      follower.jump(0);
+      state.intent = 0;
+      scrollToTime(0);
       load(state.objectUrl, file.name, "file");
       el.file.value = "";
+      if (state.menuOpen) closeMenu();
+    });
+    on(el.fps, "change", (event) => {
+      const value = event.target && event.target.value;
+      if (value) setStep(stepForFps(value));
+    });
+    on(el.frames, "change", (event) => {
+      const value = event.target && event.target.value;
+      framesOverride = value === "auto" || !value ? null : Number(value);
+      if (state.mode === "video") applyFilm();
     });
 
     function setStep(next) {
       if (next === step) return;
       step = next;
       root.dataset.fps = String(fpsForStep(step));
-      configureSlider();
-      syncFpsInputs();
+      syncRadios();
       if (state.scheduler) {
         makeScheduler();
         if (state.seekable === false) state.scheduler.disable();
         else state.scheduler.request(follower.value);
       }
-      if (state.mode === "video" && state.sourceText.startsWith("Фильм:")) {
-        setSource(state.sourceText.replace(/\d+ к\/с, кадры 1…\d+/, `${fpsForStep(step)} к/с, кадры 1…${lastGridFrame(step)}`));
-      }
+      if (state.mode === "video") describeFilm();
+      syncMenu();
       state.dirty = true;
       wake();
     }
 
-    // --- уменьшение движения, видимость, размеры
-    function applyMotion() {
+    // --- GSAP, уменьшение движения, видимость, размеры
+    function attachAdapter() {
       if (adapter) adapter.destroy();
       adapter = attachScrollTrigger({
-        gsap: options.gsap, ScrollTrigger: options.ScrollTrigger, trigger: el.track, duration: D,
+        gsap: options.gsap, ScrollTrigger: options.ScrollTrigger, trigger: el.track, duration: activeDuration(),
         reducedMotion: reduced,
         onTime: (time) => {
-          if (state.playing || state.stopping || state.rewinding) return;
+          if (state.playing || state.stopping || state.rewinding || state.menuOpen) return;
           markInput();
           follower.setTarget(snapToGrid(time));
           wake();
         },
       });
       follower.setTau(reduced || adapter ? 0 : SMOOTH_TAU); // один контроллер цели
-      if (adapter && !state.playing && !state.stopping) follower.setTarget(adapter.settle());
-      if (adapter && (state.playing || state.stopping)) adapter.hold(true);
+      if (adapter && !state.playing && !state.stopping && !state.rewinding) follower.setTarget(adapter.settle());
+      if (adapter && (state.playing || state.stopping || state.rewinding)) adapter.hold(true);
+    }
+    function applyMotion() {
+      attachAdapter();
       ensureSnow();
       state.dirty = true;
       wake();
@@ -1797,7 +2241,10 @@ void main() {
     on(doc, "visibilitychange", () => {
       if (doc.hidden) {
         state.hidden = true;
-        if (state.playing) pause();
+        if (state.playing) pause({ instant: true }); // никакого звука на скрытой вкладке
+        beeper.cancel();
+        clearTimer("hint");
+        clearTimer("idle");
         frameClock.stop();
         if (state.raf) { win.cancelAnimationFrame(state.raf); state.raf = 0; }
         state.lastTick = 0;
@@ -1812,43 +2259,49 @@ void main() {
         state.hidden = false;
         frameClock.start();
         if (state.snowSuspended) { state.snowSuspended = false; ensureSnow(); }
+        activity();
         state.dirty = true;
         wake();
       }
     });
+    /** Поворот экрана и новый размер окна меняют масштаб прокрутки; неизменным остаётся время:
+     *  кадр сохраняется, а прокрутка переставляется под него. */
     const relayout = () => {
+      const keep = state.playing || state.stopping ? null : (state.rewinding ? follower.value : follower.target);
+      layoutTrack();
       measure();
-      const intent = scrollIntent();
       resizeCanvases();
-      if (!state.playing && !state.stopping) {
-        state.intent = intent;
-        if (!adapter) follower.setTarget(snapToGrid(intent));
+      if (keep !== null) {
+        state.intent = keep;
+        scrollToTime(keep);
+        if (adapter) adapter.settle();
       }
       state.dirty = true;
       wake();
     };
     let observer = null;
     if (typeof win.ResizeObserver === "function") {
-      observer = new win.ResizeObserver(relayout);
-      observer.observe(el.track);
+      observer = new win.ResizeObserver(() => { measure(); resizeCanvases(); state.dirty = true; wake(); });
       observer.observe(stageEl);
-      if (el.intro) observer.observe(el.intro);
     }
     on(win, "resize", relayout);
 
     // --- старт
     configureSlider();
-    syncFpsInputs();
+    syncRadios();
     buildRuler();
+    layoutTrack();
     measure();
     applyMotion();
     resizeCanvases();
     state.intent = scrollIntent();
-    follower.jump(state.intent);
+    follower.jump(snapToGrid(state.intent));
     if (!state.hidden) frameClock.start();
     setPlayingUi(false);
     root.dataset.ready = "true";
-    syncPanel();
+    setNotice("");
+    syncMenu();
+    activity();
     load(options.src || DEFAULT_SRC, options.src || DEFAULT_SRC, "url");
 
     const api = {
@@ -1857,10 +2310,16 @@ void main() {
       toggle: togglePlay,
       goTo,
       goToFrame,
+      goToScene,
       setFit,
       setFps(fps) { setStep(stepForFps(fps)); },
+      openMenu,
+      closeMenu,
+      enterCloseup,
+      returnToHold,
       get snapshot() {
         const fit = state.fit;
+        const ball = fit && state.frame >= 1 ? heroRect(state.frame, fit) : null;
         return {
           mode: state.mode,
           playing: state.playing,
@@ -1871,22 +2330,41 @@ void main() {
           presentedFrames: state.presentedCount,
           presentedSource: state.presentedSource,
           frameClock: frameClock.mode,
+          frameClockActive: frameClock.active,
           targetFrame: targetFrame(),
-          intentFrame: frameAt(state.intent),
+          intentFrame: frameAt(state.intent, film),
           time: follower.value,
           target: follower.target,
           direction: state.direction,
           chapter: state.chapter,
-          chapterName: state.chapter >= 0 ? CHAPTERS[state.chapter].name : "",
-          focus: fit ? fit.focus : 0.5,
+          chapterName: state.chapter >= 0 ? SCENES[state.chapter].name : "",
+          frames: film.frames,
+          hasCloseup: hasCloseup(),
+          unlocked: state.unlocked,
+          holdFrame: holdFrame(),
+          lastFrame: lastActiveFrame(),
+          atHold: atHold(),
+          menuOpen: state.menuOpen,
+          hint: state.hint,
+          notice: state.notice,
+          soundOn: state.soundOn,
+          muted: el.video.muted,
+          autoplayed: state.autoplayed,
+          autoplayRefused: state.autoplayRefused,
+          rewinding: state.rewinding,
+          gesture: state.gesture ? state.gesture.mode : null,
+          lastTap: state.lastTap,
           objectPositionX: fit ? fit.positionX : 0.5,
+          focus: fit ? fit.focus : 0.5,
           fit: fit ? { mode: fit.mode, left: fit.left, top: fit.top, width: fit.width, height: fit.height } : null,
+          ball: ball ? { x: ball.x, y: ball.y, r: ball.r, hitR: Math.max(ball.r, MIN_TARGET / 2) } : null,
           engine: adapter ? "gsap" : "native",
           controller: adapter ? "gsap-scrub" : "follower",
           tau: follower.tau,
           hidden: state.hidden,
-          frameClockActive: frameClock.active,
           looping: Boolean(state.raf),
+          timers: Object.values(timers).filter(Boolean).length,
+          loopErrors: state.loopErrors || 0,
           snow: snow ? { active: snow.active, running: snow.running, frames: snow.frames } : null,
           reducedMotion: reduced,
           seeks: state.scheduler ? state.scheduler.stats : null,
@@ -1895,7 +2373,7 @@ void main() {
           settleMs: state.settleMs,
           step,
           fps: fpsForStep(step),
-          maxFrame: lastGridFrame(step),
+          maxFrame: lastActiveFrame(),
           fileFps: state.fileFps,
           debug,
         };
@@ -1904,6 +2382,10 @@ void main() {
         state.destroyed = true;
         if (state.raf) win.cancelAnimationFrame(state.raf);
         state.raf = 0;
+        clearTimer("hint");
+        clearTimer("idle");
+        if (state.menuOpen && el.menu && typeof el.menu.close === "function" && el.menu.open) el.menu.close();
+        doc.documentElement.style.overflow = "";
         offs.splice(0).forEach((off) => off());
         frameClock.destroy();
         if (observer) observer.disconnect();
@@ -1947,13 +2429,22 @@ void main() {
   }
 
   /** Настройки автозапуска. Частота файла передаётся явно: data-fps на корне или ?fps=60|30
-   *  (по длине 4,8 с её не определить). ?debug=1 открывает диагностику, ?snow=1 вместе с ней
-   *  включает внешний снег, ?modules= подключает локальные GSAP и Three.js. */
+   *  (по длительности её не определить). Длина распознаётся по файлу (4,8 с — 288 кадров,
+   *  7,2 с — 432 с отражением); data-frames или ?frames=288|432 задают её явно. ?debug=1
+   *  открывает диагностику, ?snow=1 вместе с ней — внешний снег, ?autoplay=0 отключает
+   *  беззвучный автовход, ?modules= подключает локальные GSAP и Three.js. */
   function readConfig(root, href) {
     const params = new URL(href).searchParams;
     const config = { debug: params.get("debug") === "1" };
     config.snow = config.debug && params.get("snow") === "1";
+    if (params.get("autoplay") === "0") config.autoplay = false;
     if (root.dataset.src) config.src = root.dataset.src;
+    for (const candidate of [params.get("frames"), root.dataset.frames]) {
+      if (!candidate) continue;
+      if (candidate === "auto") { config.frames = "auto"; break; }
+      if (FILM_FRAMES.includes(Number(candidate))) { config.frames = Number(candidate); break; }
+      config.configError = `frames=${candidate} не поддерживается: 288, 432 или auto`;
+    }
     const asked = params.get("fps");
     for (const candidate of [asked, root.dataset.fps]) {
       if (!candidate) continue;
@@ -1989,6 +2480,10 @@ void main() {
     CROSSINGS,
     FOCUS_KEYS,
     STATE_LABELS,
+    SCENES,
+    FILM_FRAMES,
+    MIN_TARGET,
+    CROP_START,
     DEFAULT_SRC,
     SMOOTH_TAU,
     SCRUB_SECONDS,
@@ -2017,6 +2512,10 @@ void main() {
     screenX,
     spans,
     project,
+    cameraAt,
+    projectUv,
+    filmShot,
+    detectFrames,
     postWidthAt,
     stageBands,
     crossings,
@@ -2030,9 +2529,15 @@ void main() {
     fitFrame,
     toViewport,
     heroRect,
+    ballHit,
+    ballCentre,
+    cropPositionAt,
+    sceneFrame,
     postEdgeX,
     scrollProgress,
     scrollYFor,
+    scrollTimeAt,
+    scrollYForTime,
     seekableSpan,
     canSeek,
     createFollower,

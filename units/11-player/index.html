@@ -7,15 +7,16 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file:; style-src 'self' file:; img-src 'self' file: blob: data:; media-src 'self' file: blob:; connect-src 'self' file:; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#121519">
+  <meta name="theme-color" content="#0f1215">
   <title>Четыре окна</title>
   <link rel="stylesheet" href="style.css">
   <script src="player.mjs" defer></script>
 </head>
 <body>
-  <!-- data-fps: частота файла (60 или 30), по длине 4,8 с её не определить. ?fps= переопределяет. -->
-  <main class="player" data-motion-player="auto" data-fps="60" data-src="../../build/preview.mp4" data-mode="loading">
-    <section class="track" data-role="track" aria-label="Фильм 4,8 секунды: прокрутка вниз ведёт вперёд, вверх — назад">
+  <!-- data-fps: частота файла (60 или 30) — по длительности её не определить, ?fps= переопределяет.
+       data-frames: auto распознаёт 4,8 с (288 кадров) и 7,2 с (432, с отражением); ?frames=288|432. -->
+  <main class="player" data-motion-player="auto" data-fps="60" data-frames="auto" data-src="../../build/preview.mp4" data-mode="loading">
+    <section class="track" data-role="track" aria-label="Фильм «Четыре окна». Прокрутка ведёт время, касание — пуск и пауза, меню — клавиша M">
       <div class="stage" data-role="stage">
         <div class="frame" data-role="frame">
           <video data-role="video" playsinline muted preload="auto" disablepictureinpicture disableremoteplayback
@@ -23,68 +24,76 @@
           <canvas class="testcard" data-role="testcard" aria-hidden="true"></canvas>
           <canvas class="snow" data-role="snow" aria-hidden="true"></canvas>
         </div>
-
-        <svg class="mark" viewBox="0 0 40 28" width="40" height="28" role="img" aria-label="Знак: четыре проёма и одна линия света">
-          <g fill="none" stroke="currentColor" stroke-width="1">
-            <rect x="1.5" y="1.5" width="7" height="25"/>
-            <rect x="11.5" y="1.5" width="7" height="25"/>
-            <rect x="21.5" y="1.5" width="7" height="25"/>
-            <rect x="31.5" y="1.5" width="7" height="25"/>
-          </g>
-          <path class="mark-light" d="M2 18.5h6M12 18.5h6M22 18.5h6M32 18.5h6"/>
-        </svg>
-
-        <div class="intro" data-role="intro">
-          <h1>Четыре окна</h1>
-          <p>Одна комната меняется со временем</p>
-        </div>
-
-        <button class="watch" data-role="play" type="button" aria-keyshortcuts="Space K">Смотреть со звуком</button>
-        <span class="hint" data-role="hint" aria-hidden="true"></span>
-        <button class="restart" data-role="restart" type="button" hidden>К первому кадру</button>
-        <button class="framing" data-role="framing" type="button" aria-pressed="false" aria-keyshortcuts="F">Весь кадр</button>
-
-        <nav class="path" data-role="path" aria-label="Главы фильма">
-          <p class="chapter" data-role="chapter" aria-live="polite">01 Бетон</p>
-          <ol>
-            <li><button type="button" data-chapter="0" aria-label="Глава 1: Бетон"><span></span></button></li>
-            <li><button type="button" data-chapter="1" aria-label="Глава 2: Чертёж"><span></span></button></li>
-            <li><button type="button" data-chapter="2" aria-label="Глава 3: Материал"><span></span></button></li>
-            <li><button type="button" data-chapter="3" aria-label="Глава 4: Дом"><span></span></button></li>
-          </ol>
-        </nav>
-
-        <!-- Замена недоступного файла и диагностика (?debug=1). В обычном просмотре скрыто. -->
-        <section class="panel" data-role="panel" aria-label="Файл фильма и диагностика" hidden>
-          <p class="status" role="status" aria-live="polite">
-            <span data-role="source">Плеер запускается</span>
-            <span data-role="engine"></span>
-          </p>
-          <div class="replace">
-            <label class="pick">
-              <input data-role="file" type="file" accept="video/*">
-              <span>Выбрать файл…</span>
-            </label>
-            <fieldset class="rate" data-role="fps">
-              <legend>Частота файла</legend>
-              <label><input type="radio" name="motion-fps" value="60"> 60 к/с</label>
-              <label><input type="radio" name="motion-fps" value="30"> 30 к/с</label>
-            </fieldset>
-          </div>
-          <div class="diag">
-            <p class="hud" data-role="hud"></p>
-            <div class="scale">
-              <input class="slider" data-role="slider" id="motion-frame" type="range" min="1" max="288" step="1" value="1"
-                aria-label="Кадр фильма">
-              <div class="ruler" data-role="ruler" aria-hidden="true"></div>
-            </div>
-            <output class="readout" data-role="readout" for="motion-frame">00:00 · &#8199;&#8199;1/288</output>
-            <button class="snow-toggle" data-role="snow-toggle" type="button" aria-pressed="false" hidden>Снег Three.js</button>
-          </div>
-        </section>
+        <button class="menu-entry" data-role="menu-button" type="button" aria-haspopup="dialog" aria-controls="motion-menu"
+          aria-keyshortcuts="M Escape">Меню</button>
+        <p class="hint" data-role="hint" role="status" aria-live="polite"></p>
+        <p class="notice" data-role="notice" role="alert"></p>
+        <p class="hud" data-role="hud" aria-hidden="true"></p>
       </div>
     </section>
-    <noscript><p class="boot">Для плеера нужен JavaScript. Внешние адреса не используются.</p></noscript>
+
+    <dialog class="menu" id="motion-menu" data-role="menu" aria-labelledby="motion-menu-title">
+      <div class="menu-body">
+        <p class="menu-title" id="motion-menu-title">Четыре окна</p>
+        <div class="menu-actions">
+          <button type="button" data-role="continue" data-menu-item>Продолжить</button>
+          <button type="button" data-role="restart" data-menu-item>С начала</button>
+        </div>
+
+        <section class="menu-group" aria-labelledby="motion-scenes">
+          <h2 id="motion-scenes">Сцены</h2>
+          <ol class="scenes" data-role="scenes">
+            <li><button type="button" data-scene="0" data-menu-item>Бетон</button></li>
+            <li><button type="button" data-scene="1" data-menu-item>Чертёж</button></li>
+            <li><button type="button" data-scene="2" data-menu-item>Материал</button></li>
+            <li><button type="button" data-scene="3" data-menu-item>Дом</button></li>
+            <li><button type="button" data-scene="4" data-menu-item>Отражение</button></li>
+          </ol>
+        </section>
+
+        <section class="menu-group" aria-labelledby="motion-view">
+          <h2 id="motion-view">Просмотр</h2>
+          <div class="toggles">
+            <button type="button" data-role="sound" aria-pressed="false" data-menu-item>Звук</button>
+            <button type="button" data-role="fit" aria-pressed="false" aria-keyshortcuts="F" data-menu-item>Весь кадр</button>
+          </div>
+        </section>
+
+        <!-- Свой файл: локальный blob, частота и длина задаются явно. Состояние — без фильма или в ?debug=1. -->
+        <section class="menu-group" data-role="file-section" aria-labelledby="motion-file">
+          <h2 id="motion-file">Свой файл</h2>
+          <p class="status" role="status" aria-live="polite" data-role="source" hidden></p>
+          <label class="pick">
+            <input data-role="file" type="file" accept="video/*">
+            <span>Выбрать файл…</span>
+          </label>
+          <fieldset class="choice" data-role="fps">
+            <legend>Частота</legend>
+            <label><input type="radio" name="motion-fps" value="60"> 60 к/с</label>
+            <label><input type="radio" name="motion-fps" value="30"> 30 к/с</label>
+          </fieldset>
+          <fieldset class="choice" data-role="frames">
+            <legend>Длина</legend>
+            <label><input type="radio" name="motion-frames" value="auto"> по файлу</label>
+            <label><input type="radio" name="motion-frames" value="288"> 4,8 с</label>
+            <label><input type="radio" name="motion-frames" value="432"> 7,2 с</label>
+          </fieldset>
+        </section>
+
+        <!-- Диагностика только в ?debug=1. -->
+        <section class="menu-group diag" data-role="debug-section" aria-label="Диагностика" hidden>
+          <p class="engine" data-role="engine"></p>
+          <div class="scale">
+            <input class="slider" data-role="slider" id="motion-frame" type="range" min="1" max="288" step="1" value="1"
+              aria-label="Кадр фильма">
+            <div class="ruler" data-role="ruler" aria-hidden="true"></div>
+          </div>
+          <output class="readout" data-role="readout" for="motion-frame">00:00 · &#8199;&#8199;1/288</output>
+          <button class="snow-toggle" data-role="snow-toggle" type="button" aria-pressed="false" hidden>Снег Three.js</button>
+        </section>
+      </div>
+    </dialog>
+    <noscript><p class="boot">Для фильма нужен JavaScript. Внешние адреса не используются.</p></noscript>
   </main>
 </body>
 </html>

@@ -1,19 +1,17 @@
-/* Motion · 11 · плеер. Молочный текст, холодный графит, один приглушённый золотой акцент.
-   Без внешних шрифтов и ресурсов. */
+/* Motion · 11 · плеер. На экране только фильм и тихий вход в меню. Молочный текст,
+   холодный графит, один приглушённый золотой акцент. Без внешних шрифтов и ресурсов. */
 :root {
   color-scheme: dark;
-  --graphite: #121519;
-  --graphite-2: #1b2026;
+  --graphite: #0f1215;
   --milk: #eae3d7;
-  --milk-2: rgba(234, 227, 215, 0.7);
-  --milk-3: rgba(234, 227, 215, 0.3);
+  --milk-2: rgba(234, 227, 215, 0.68);
+  --milk-3: rgba(234, 227, 215, 0.28);
   --gold: #b39257;
-  --scroll-screens: 4.2; /* сколько высот окна прокручивается за 4,8 с фильма */
   --safe-t: env(safe-area-inset-top, 0px);
   --safe-r: env(safe-area-inset-right, 0px);
   --safe-b: env(safe-area-inset-bottom, 0px);
   --safe-l: env(safe-area-inset-left, 0px);
-  --edge: clamp(24px, 6vw, 96px);
+  --edge: clamp(16px, 4vw, 40px);
   --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", "URW Palladio L", Georgia, serif;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -42,13 +40,14 @@ body {
   outline-offset: 3px;
 }
 
+/* Высоту трека задаёт player.mjs: постоянные пиксели на секунду, продолжение удлиняет трек. */
 .track {
   position: relative;
-  height: calc(100vh * (1 + var(--scroll-screens)));
-  height: calc(100svh * (1 + var(--scroll-screens)));
+  height: calc(100vh * 5.2);
+  height: calc(100svh * 5.2);
 }
 
-/* Фильм на всю высоту окна, высота следует за панелью браузера (dvh). */
+/* Фильм во всё окно; высота следует за панелью браузера (dvh). */
 .stage {
   position: sticky;
   top: 0;
@@ -62,7 +61,9 @@ body {
   position: absolute;
   inset: 0;
   background: var(--graphite);
-  cursor: pointer;
+  touch-action: pan-y; /* вертикаль — прокрутка браузера, горизонталь — точная наводка */
+  user-select: none;
+  -webkit-user-select: none;
   -webkit-tap-highlight-color: transparent;
 }
 
@@ -77,7 +78,7 @@ body {
 
 .frame > video {
   object-fit: cover;
-  object-position: 50% 50%;
+  object-position: 43% 50%;
   background: var(--graphite);
 }
 
@@ -91,294 +92,235 @@ body {
 
 .player[data-mode="test"] video,
 .player:not([data-mode="test"]) .testcard,
+.player:not([data-debug="true"]) .testcard,
 .player[data-snow="off"] .snow {
   visibility: hidden;
 }
 
-/* Мягкое затемнение краёв под текст — не карточка и не рамка. Центр кадра с шаром открыт. */
-.stage::before,
-.stage::after {
-  content: "";
-  position: absolute;
-  right: 0;
-  left: 0;
-  z-index: 1;
-  pointer-events: none;
-}
-
-.stage::before {
-  top: 0;
-  height: 20%;
-  background: linear-gradient(to bottom, rgba(10, 12, 15, 0.5), rgba(10, 12, 15, 0));
-}
-
-.stage::after {
-  bottom: 0;
-  height: 40%;
-  background: linear-gradient(to top, rgba(10, 12, 15, 0.7), rgba(10, 12, 15, 0));
-}
-
-.mark,
-.intro,
-.watch,
-.hint,
-.restart,
-.framing,
-.path,
-.panel {
+/* Единственный вход. В покое отступает по контрасту, при движении, касании и фокусе читается. */
+.menu-entry {
   position: absolute;
   z-index: 2;
-}
-
-/* Знак: четыре проёма, линия света проходит сквозь них и прерывается стойками. */
-.mark {
-  top: calc(var(--safe-t) + 22px);
-  left: calc(var(--safe-l) + var(--edge));
-  width: 40px;
-  height: 28px;
-  color: var(--milk);
-}
-
-.mark-light {
-  fill: none;
-  stroke: var(--gold);
-  stroke-width: 1;
-}
-
-/* Надпись уходит за вертикальную кромку стойки: правую часть срезает --wipe из player.mjs. */
-.intro {
-  bottom: calc(var(--safe-b) + clamp(150px, 26vh, 260px));
-  left: calc(var(--safe-l) + var(--edge));
-  max-width: calc(100% - var(--edge) * 2);
-  margin: 0;
-  clip-path: inset(0 var(--wipe, 0px) 0 0);
-  pointer-events: none;
-}
-
-.intro h1 {
-  margin: 0;
-  color: var(--milk);
-  font-family: var(--serif);
-  font-size: clamp(44px, 8.4vw, 128px);
-  font-weight: 400;
-  line-height: 0.92;
-  letter-spacing: -0.015em;
-  white-space: nowrap;
-}
-
-.intro p {
-  margin: 0.9em 0 0;
-  color: var(--milk-2);
-  font-size: clamp(15px, 1.35vw, 19px);
-  letter-spacing: 0.01em;
-}
-
-.watch,
-.restart,
-.framing {
-  display: inline-flex;
-  align-items: center;
+  top: calc(var(--safe-t) + 6px);
+  right: calc(var(--safe-r) + var(--edge) - 12px);
+  min-width: 44px;
   min-height: 44px;
-  padding: 0 2px;
+  padding: 0 12px;
   border: 0;
   background: none;
   color: var(--milk);
-  font: 500 15px/1 var(--sans);
-  letter-spacing: 0.04em;
+  font: 500 13px/1 var(--sans);
+  letter-spacing: 0.08em;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+  opacity: 0.9;
   cursor: pointer;
+  transition: opacity 0.6s ease;
 }
 
-/* Единственная видимая команда первого экрана. Золотая черта — нить света. */
-.watch {
-  bottom: calc(var(--safe-b) + clamp(84px, 14vh, 140px));
-  left: calc(var(--safe-l) + var(--edge));
-  gap: 14px;
+.player[data-active="false"] .menu-entry:not(:focus-visible):not(:hover) {
+  opacity: 0.3;
 }
 
-.watch::before {
-  content: "";
-  width: 28px;
-  height: 1px;
-  background: var(--gold);
-  transition: width 0.3s ease;
+.player[data-menu="open"] .menu-entry {
+  visibility: hidden; /* под открытым меню вход не просвечивает */
 }
 
-.watch:hover::before,
-.watch:focus-visible::before {
-  width: 44px;
-}
-
-.player[data-playing="true"] .watch::before {
-  background: var(--milk);
-}
-
-/* Едва заметный жест прокрутки: гаснет с первыми кадрами и возвращается в начале. */
-.hint {
-  right: calc(var(--safe-r) + var(--edge));
-  bottom: calc(var(--safe-b) + clamp(88px, 14vh, 144px));
-  width: 1px;
-  height: 36px;
-  background: var(--milk-3);
-  opacity: var(--hint, 1);
+/* Исчезающая подсказка — ниже шара, без рамки и значков. */
+.hint,
+.notice {
+  position: absolute;
+  z-index: 2;
+  right: var(--edge);
+  left: var(--edge);
+  margin: 0;
+  color: var(--milk);
+  font: 400 15px/1.4 var(--sans);
+  letter-spacing: 0.02em;
+  text-align: center;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
   pointer-events: none;
 }
 
-.hint::after {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: -1px;
-  width: 3px;
-  height: 8px;
-  border-radius: 2px;
-  background: var(--milk);
-  animation: hint 2.6s cubic-bezier(0.6, 0, 0.4, 1) infinite;
+.hint {
+  bottom: calc(var(--safe-b) + 12vh);
+  opacity: 0;
+  transition: opacity 0.8s ease;
 }
 
-@keyframes hint {
-  0% { opacity: 0; transform: translateY(0); }
-  25% { opacity: 1; }
-  80%,
-  100% { opacity: 0; transform: translateY(28px); }
+.player[data-hint="on"] .hint {
+  opacity: 0.92;
 }
 
-.player[data-end="true"] .hint {
+.notice {
+  top: 50%;
+  transform: translateY(-50%);
+  font-family: var(--serif);
+  font-size: clamp(18px, 2.4vw, 26px);
   visibility: hidden;
 }
 
-/* Возврат в начало — в строке главы справа, не над шаром и не на месте команды. */
-.restart {
-  right: calc(var(--safe-r) + var(--edge));
-  bottom: calc(var(--safe-b) + 44px);
-  gap: 10px;
-  font-size: 14px;
+.player[data-notice="on"] .notice {
+  visibility: visible;
 }
 
-.restart::before {
-  content: "↺";
-  color: var(--gold);
-  font-size: 17px;
+.hud {
+  position: absolute;
+  z-index: 2;
+  top: calc(var(--safe-t) + 10px);
+  left: calc(var(--safe-l) + 10px);
+  max-width: min(560px, calc(100% - 96px));
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: rgba(8, 10, 12, 0.7);
+  color: var(--milk-2);
+  font: 500 11px/1.45 var(--mono);
+  pointer-events: none;
 }
 
-.restart[hidden] {
+.player:not([data-debug="true"]) .hud {
   display: none;
 }
 
-.framing {
-  top: calc(var(--safe-t) + 14px);
-  right: calc(var(--safe-r) + var(--edge));
-  color: var(--milk-2);
-  font-size: 13px;
-}
-
-.framing[aria-pressed="true"] {
+/* Меню — отдельный полноэкранный слой со своим фокусом. */
+.menu {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  padding:
+    calc(var(--safe-t) + 48px)
+    calc(var(--safe-r) + var(--edge))
+    calc(var(--safe-b) + 40px)
+    calc(var(--safe-l) + var(--edge));
+  border: 0;
+  background: rgba(13, 16, 19, 0.95);
   color: var(--milk);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
-/* Первый экран: одна команда. Режим охвата появляется после начала движения (клавиша F — всегда). */
-.player[data-start="true"] .framing {
-  visibility: hidden;
+.menu::backdrop {
+  background: transparent;
 }
 
-/* Путь из четырёх отрезков: длины равны длительности глав, зазоры — стойки. */
-.path {
-  right: calc(var(--safe-r) + var(--edge));
-  bottom: calc(var(--safe-b) + 18px);
-  left: calc(var(--safe-l) + var(--edge));
-  max-width: 560px;
+.menu-body {
+  max-width: 520px;
+  margin: 0 auto;
 }
 
-.chapter {
-  margin: 0 0 4px;
+.menu-title {
+  margin: 0 0 28px;
   color: var(--milk-2);
-  font: 500 12px/1.2 var(--sans);
-  letter-spacing: 0.14em;
+  font: 500 12px/1 var(--sans);
+  letter-spacing: 0.24em;
   text-transform: uppercase;
 }
 
-.path ol {
+.menu-title::before {
+  content: "";
+  display: inline-block;
+  width: 24px;
+  height: 1px;
+  margin-right: 12px;
+  background: var(--gold);
+  vertical-align: middle;
+}
+
+.menu-actions {
   display: flex;
-  gap: 6px;
+  flex-direction: column;
+  align-items: flex-start;
+  margin-bottom: 32px;
+}
+
+.menu-actions button,
+.scenes button,
+.toggles button {
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--milk);
+  cursor: pointer;
+  text-align: left;
+}
+
+.menu-actions button {
+  font: 400 clamp(30px, 6vw, 44px)/1.15 var(--serif);
+}
+
+.menu-group {
+  margin: 0 0 26px;
+  padding: 0;
+  border: 0;
+}
+
+.menu-group h2,
+.choice legend {
+  margin: 0 0 6px;
+  padding: 0;
+  color: var(--milk-2);
+  font: 500 11px/1.4 var(--sans);
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+
+.scenes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 22px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.path li:nth-child(1),
-.path li:nth-child(4) {
-  flex: 80.25 1 0;
-}
-
-.path li:nth-child(2),
-.path li:nth-child(3) {
-  flex: 63.25 1 0;
-}
-
-.path button {
-  position: relative;
-  display: block;
-  width: 100%;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  background: none;
-  cursor: pointer;
-}
-
-.path button span {
-  position: absolute;
-  top: 50%;
-  right: 0;
-  left: 0;
-  height: 1px;
-  background: var(--milk-3);
-}
-
-.path button span::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: var(--milk);
-  transform: scaleX(var(--fill, 0));
-  transform-origin: left center;
-}
-
-.path button[aria-current="step"] span::after {
-  background: var(--gold);
-}
-
-/* Замена недоступного файла и диагностика: только в этих состояниях. */
-.panel {
-  top: calc(var(--safe-t) + 70px);
-  right: calc(var(--safe-r) + var(--edge));
-  width: min(440px, calc(100% - var(--edge) * 2));
-  color: var(--milk);
-  font-size: 13px;
-  line-height: 1.45;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
-}
-
-.panel[hidden] {
+.scenes li[hidden] {
   display: none;
 }
 
-.status {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin: 0 0 10px;
-  color: var(--milk-2);
+.scenes button {
+  font: 400 19px/1.2 var(--serif);
 }
 
-.status [data-role="source"] {
-  color: var(--milk);
+.scenes button[aria-current="true"] {
+  text-decoration: underline;
+  text-decoration-color: var(--gold);
+  text-underline-offset: 6px;
 }
 
-.replace {
+.toggles {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 18px;
+  gap: 0 26px;
+}
+
+.toggles button {
+  font: 400 16px/1.2 var(--sans);
+}
+
+.toggles button::before {
+  content: "";
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 10px;
+  border: 1px solid var(--milk-2);
+  border-radius: 50%;
+  vertical-align: 1px;
+}
+
+.toggles button[aria-pressed="true"]::before {
+  border-color: var(--gold);
+  background: var(--gold);
+}
+
+.status {
+  margin: 0 0 12px;
+  color: var(--milk-2);
+  font-size: 13px;
+  line-height: 1.5;
 }
 
 .pick {
@@ -386,6 +328,7 @@ body {
   display: inline-flex;
   align-items: center;
   min-height: 44px;
+  margin-bottom: 10px;
   padding: 0 16px;
   border: 1px solid var(--milk-3);
   border-radius: 22px;
@@ -406,56 +349,49 @@ body {
   outline-offset: 3px;
 }
 
-.rate {
+.choice {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0 14px;
-  margin: 0;
+  gap: 0 16px;
+  margin: 0 0 8px;
   padding: 0;
   border: 0;
 }
 
-.rate legend {
+.choice legend {
   float: left;
-  margin-right: 10px;
-  padding: 0;
-  color: var(--milk-2);
+  margin-right: 12px;
 }
 
-.rate label {
+.choice label {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-height: 44px;
+  font-size: 14px;
   cursor: pointer;
 }
 
-.rate input {
+.choice input {
   accent-color: var(--gold);
 }
 
-.player:not([data-debug="true"]) .diag {
-  display: none;
-}
-
 .diag {
-  margin-top: 10px;
-  padding: 10px 12px;
+  padding: 12px;
   border-radius: 6px;
-  background: rgba(12, 14, 17, 0.78);
-  text-shadow: none;
+  background: rgba(6, 8, 10, 0.6);
 }
 
-.hud {
-  margin: 0 0 8px;
+.engine {
+  margin: 0 0 10px;
   color: var(--milk-2);
   font: 500 11px/1.45 var(--mono);
 }
 
 .scale {
   position: relative;
-  padding-bottom: 26px;
+  padding-bottom: 24px;
 }
 
 .slider {
@@ -505,22 +441,12 @@ body {
   top: 28px;
   right: 8px;
   left: 8px;
-  height: 24px;
+  height: 14px;
   pointer-events: none;
-}
-
-.ruler .band {
-  position: absolute;
-  top: calc(var(--row) * 3px);
-  left: calc(var(--from) * 100%);
-  width: calc((var(--to) - var(--from)) * 100%);
-  height: 2px;
-  background: var(--milk-3);
 }
 
 .ruler .tick {
   position: absolute;
-  top: 14px;
   left: calc(var(--at) * 100%);
   color: var(--milk-2);
   font: 10px/1 var(--mono);
@@ -529,7 +455,7 @@ body {
 
 .readout {
   display: block;
-  margin: 4px 0 6px;
+  margin: 4px 0 8px;
   font: 600 12px/1 var(--mono);
   font-variant-numeric: tabular-nums;
 }
@@ -545,47 +471,15 @@ body {
   cursor: pointer;
 }
 
-.snow-toggle[hidden] {
+.snow-toggle[hidden],
+.menu-group[hidden],
+.status[hidden] {
   display: none;
 }
 
 .boot {
   padding: 24px;
   color: var(--milk-2);
-}
-
-/* Портрет: текст выше, путь во всю ширину. Кадрирование ведёт object-position из player.mjs. */
-@media (max-aspect-ratio: 3 / 4) {
-  .intro {
-    bottom: calc(var(--safe-b) + clamp(160px, 25vh, 280px));
-  }
-
-  .path {
-    max-width: none;
-  }
-}
-
-@media (max-height: 520px) and (min-aspect-ratio: 4 / 3) {
-  .intro {
-    bottom: calc(var(--safe-b) + 104px);
-  }
-
-  .intro h1 {
-    font-size: clamp(36px, 7vh, 64px);
-  }
-
-  .watch,
-  .hint {
-    bottom: calc(var(--safe-b) + 54px);
-  }
-
-  .restart {
-    bottom: calc(var(--safe-b) + 28px);
-  }
-
-  .path {
-    bottom: calc(var(--safe-b) + 6px);
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
