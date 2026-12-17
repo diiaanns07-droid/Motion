@@ -528,6 +528,206 @@ def _point_triangle(np, p, a, b, c):
     return float(np.linalg.norm(p - (a + ab * vb * den + ac * vc * den)))
 
 
+def point_triangle_many(np, P, A, B, C):
+    """Distances from points P (n, 3) to triangles A, B, C (m, 3 each), shape (n, m)."""
+    P = P[:, None, :]
+    A, B, C = A[None], B[None], C[None]
+    ab, ac, ap = B - A, C - A, P - A
+    d1, d2 = (ab * ap).sum(-1), (ac * ap).sum(-1)
+    bp = P - B
+    d3, d4 = (ab * bp).sum(-1), (ac * bp).sum(-1)
+    cp = P - C
+    d5, d6 = (ab * cp).sum(-1), (ac * cp).sum(-1)
+    va, vb, vc = d3 * d6 - d5 * d4, d5 * d2 - d1 * d6, d1 * d4 - d3 * d2
+    den = va + vb + vc
+    den = np.where(np.abs(den) < 1e-30, 1e-30, den)
+    X = A + ab * (vb / den)[..., None] + ac * (vc / den)[..., None]
+
+    def safe(x):
+        return np.where(np.abs(x) < 1e-30, 1e-30, x)
+    done = np.zeros(d1.shape, dtype=bool)
+    for cond, val in (((d1 <= 0) & (d2 <= 0), lambda: A + 0 * ab),
+                      ((d3 >= 0) & (d4 <= d3), lambda: B + 0 * ab),
+                      ((d6 >= 0) & (d5 <= d6), lambda: C + 0 * ab),
+                      ((vc <= 0) & (d1 >= 0) & (d3 <= 0), lambda: A + ab * (d1 / safe(d1 - d3))[..., None]),
+                      ((vb <= 0) & (d2 >= 0) & (d6 <= 0), lambda: A + ac * (d2 / safe(d2 - d6))[..., None]),
+                      ((va <= 0) & (d4 - d3 >= 0) & (d5 - d6 >= 0),
+                       lambda: B + (C - B) * ((d4 - d3) / safe((d4 - d3) + (d5 - d6)))[..., None])):
+        sel = cond & ~done
+        if sel.any():
+            X = np.where(sel[..., None], val(), X)
+        done |= sel
+    return np.linalg.norm(P - X, axis=-1)
+
+
+def tri_arrays(np, buf, keep=None, shift=(0.0, 0.0, 0.0)):
+    """Corner arrays A, B, C of the triangles of a buffer (fans), optionally filtered by material."""
+    V = np.asarray(buf.verts, dtype=np.float64) + np.asarray(shift)
+    tris = [(f[0], f[i], f[i + 1]) for f, m in zip(buf.faces, buf.mats) if keep is None or m in keep
+            for i in range(1, len(f) - 1)]
+    T = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+    return V[T[:, 0]], V[T[:, 1]], V[T[:, 2]]
+
+
+def needle_sphere_hits(np, buf, center, radius, reach=0.06):
+    """Needle triangles that touch or enter the ball (count, smallest surface clearance in metres)."""
+    A, B, C = tri_arrays(np, buf)
+    c = np.asarray(center, dtype=np.float64)
+    cen = (A + B + C) / 3.0
+    near = np.nonzero(np.linalg.norm(cen - c, axis=1) < radius + reach)[0]
+    if not len(near):
+        return 0, float("inf")
+    dist = np.concatenate([point_triangle_many(np, c[None], A[near[i:i + 20000]], B[near[i:i + 20000]],
+                                               C[near[i:i + 20000]])[0] for i in range(0, len(near), 20000)])
+    return int((dist <= radius).sum()), float(dist.min() - radius)
+
+
+def _seg_seg_np(np, P0, P1, Q0, Q1):
+    """Closest distance and parameter on Q of one segment P against many segments Q."""
+    d1, d2, r = P1 - P0, Q1 - Q0, P0 - Q0
+    a, e, f = d1 @ d1, (d2 * d2).sum(-1), (d2 * r).sum(-1)
+    c, b = r @ d1, d2 @ d1
+    den = a * e - b * b
+    s = np.where(den > 1e-24, np.clip((b * f - c * e) / np.where(den > 1e-24, den, 1.0), 0, 1), 0.0)
+    t = (b * s + f) / np.where(e > 1e-24, e, 1.0)
+    s = np.where(t < 0, np.clip(-c / max(a, 1e-24), 0, 1), np.where(t > 1, np.clip((b - c) / max(a, 1e-24), 0, 1), s))
+    t = np.clip(t, 0, 1)
+    p = P0 + d1 * s[:, None]
+    q = Q0 + d2 * t[:, None]
+    return np.linalg.norm(p - q, axis=1), t
+
+
+def capsule_arrays(np, lines):
+    a, b, ra, rb = [], [], [], []
+    for line in lines:
+        P, R = line.points, line.radii
+        for i in range(len(P) - 1):
+            a.append(P[i]), b.append(P[i + 1]), ra.append(R[i]), rb.append(R[i + 1])
+    return np.asarray(a), np.asarray(b), np.asarray(ra), np.asarray(rb)
+
+
+def polyline_capsule_hits(np, points, radius, caps, tol=1e-7):
+    """Segments of a tube polyline (radius) that cut into capsules (index, depth in metres)."""
+    QA, QB, RA, RB = caps
+    lo, hi = np.minimum(QA, QB) - np.maximum(RA, RB)[:, None], np.maximum(QA, QB) + np.maximum(RA, RB)[:, None]
+    P = np.asarray(points, dtype=np.float64)
+    hits = []
+    for i in range(len(P) - 1):
+        plo, phi = np.minimum(P[i], P[i + 1]) - radius, np.maximum(P[i], P[i + 1]) + radius
+        cand = np.nonzero(((lo <= phi) & (hi >= plo)).all(1))[0]
+        if not len(cand):
+            continue
+        d, t = _seg_seg_np(np, P[i], P[i + 1], QA[cand], QB[cand])
+        clear = d - (RA[cand] + (RB[cand] - RA[cand]) * t) - radius
+        if clear.min() < -tol:
+            hits.append((i, float(clear.min())))
+    return hits
+
+
+def bulb_rest(np, w, model, bufs, scale, center=(0.0, 0.0, 0.0)):
+    """Per bulb: distance from its centre to the nearest needle or bark surface,
+    and the deepest point of its body inside a branch (negative = inside)."""
+    kz, kr = scale["scale_z"], scale["scale_r"]
+    shift = np.asarray(center)
+    pts = np.asarray([(b["center"][0] * kr, b["center"][1] * kr, b["center"][2] * kz) for b in model["bulbs"]]) + shift
+    out = []
+    for name in (w.PREFIX + "spruce_needles", w.PREFIX + "spruce_wood"):
+        A, B, C = tri_arrays(np, bufs[name], shift=center)
+        cen = (A + B + C) / 3.0
+        best = np.full(len(pts), np.inf)
+        for i, p in enumerate(pts):
+            sel = np.nonzero(np.abs(cen - p).max(axis=1) < 0.04)[0]
+            if len(sel):
+                best[i] = point_triangle_many(np, p[None], A[sel], B[sel], C[sel]).min()
+        out.append(best)
+    caps = capsule_arrays(np, [model["trunk"]] + [it["line"] for it in model["branches"] + model["twigs"]
+                                                   + model.get("near_small", [])])
+    QA, QB, RA, RB = caps
+    body = []
+    ra, rl = w.BULB_SIZE
+    for b in model["bulbs"]:                       # ellipsoid surface samples against the capsules
+        ax = np.asarray(b["axis"])
+        u = np.cross(ax, [0.0, 0.0, 1.0] if abs(ax[2]) < 0.9 else [1.0, 0.0, 0.0])
+        u /= np.linalg.norm(u)
+        v = np.cross(ax, u)
+        c = np.asarray(b["center"])
+        worst = np.inf
+        for th in np.linspace(0.0, np.pi, 7):
+            for ph in np.linspace(0.0, 2 * np.pi, 12, endpoint=False):
+                q = c + ax * rl * np.cos(th) + (u * np.cos(ph) + v * np.sin(ph)) * ra * np.sin(th)
+                ab = QB - QA
+                f = np.clip(((q - QA) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-24), 0, 1)
+                d = np.linalg.norm(q - (QA + ab * f[:, None]), axis=1) - (RA + (RB - RA) * f)
+                worst = min(worst, float(d.min()))
+        body.append(worst)
+    return {"surface_m": np.minimum(out[0], out[1]), "needle_m": out[0], "wood_m": out[1],
+            "body_clearance_m": np.asarray(body)}
+
+
+def _part_tris(np, buf, span, shift):
+    sub = type(buf)("part") if hasattr(type(buf), "__call__") else None
+    faces = buf.faces[span[0]:span[1]]
+    V = np.asarray(buf.verts, dtype=np.float64) + np.asarray(shift)
+    T = np.asarray([(f[0], f[i], f[i + 1]) for f in faces for i in range(1, len(f) - 1)], dtype=np.int64)
+    return V[T[:, 0]], V[T[:, 1]], V[T[:, 2]], np.unique(T.ravel())
+
+
+def _mesh_gap(np, A1, B1, C1, V1, A2, B2, C2, V2, verts1, verts2, around, reach):
+    """Smallest vertex-to-triangle distance between two meshes near a point."""
+    best = np.inf
+    for (A, B, C), pts in (((A2, B2, C2), verts1[V1]), ((A1, B1, C1), verts2[V2])):
+        pts = pts[np.linalg.norm(pts - around, axis=1) < reach]
+        cen = (A + B + C) / 3.0
+        sel = np.nonzero(np.linalg.norm(cen - around, axis=1) < reach + 0.005)[0]
+        if len(pts) and len(sel):
+            best = min(best, float(point_triangle_many(np, pts, A[sel], B[sel], C[sel]).min()))
+    return best
+
+
+def chain_mesh(np, w, model, bufs, scale, center=(0.0, 0.0, 0.0)):
+    """Round 5: the hanger chain measured on the built meshes (metres).
+
+    carrier-hook, hook-eyelet and eyelet-cap: smallest vertex-to-triangle
+    distance near each contact (0 when the surfaces touch or cross);
+    hook_into_bark: deepest hook vertex inside the carrier tube (signed,
+    from the carrier capsule); bead_glass: signed distance of the cap bead
+    triangles to the ball surface (negative = pressed in).
+    """
+    hero = model["ornaments"]["polished"]
+    pol = bufs[w.PREFIX + "ornament_polished"]
+    wood = bufs[w.PREFIX + "spruce_wood"]
+    sh = np.asarray(center)
+    parts = {k: _part_tris(np, pol, span, sh) for k, span in hero["parts"].items()}
+    car = _part_tris(np, wood, scale["carrier_faces"], sh)
+    Vp = np.asarray(pol.verts) + sh
+    Vw = np.asarray(wood.verts) + sh
+    c = np.asarray(hero["center"]) + sh
+    support = np.asarray(hero["chain"]["support_point"]) + sh
+    hook, eye, cap = parts["hook"], parts["eyelet"], parts["cap"]
+    out = {"carrier_hook": _mesh_gap(np, *car, *hook, Vw, Vp, support, 0.004)}
+    low = c + np.asarray((0.0, 0.0, hero["radius"] + w.CAP[0] + w.EYELET[2] + w.EYELET[3] + w.EYELET[1]))
+    out["hook_eyelet"] = _mesh_gap(np, *hook, *eye, Vp, Vp, low, 0.003)
+    capt = c + np.asarray((0.0, 0.0, hero["radius"] + w.CAP[0]))
+    out["eyelet_cap"] = _mesh_gap(np, *eye, *cap, Vp, Vp, capt, 0.003)
+    # hook vertices against the carrier capsule (the modelled axis, scaled like the mesh)
+    line = next(b for b in model["branches"] if b.get("carrier"))["line"]
+    kz, kr = scale["scale_z"], scale["scale_r"]
+    P = np.asarray([(x * kr, y * kr, z * kz) for x, y, z in line.points]) + sh
+    R = np.asarray(line.radii)
+    hv = Vp[hook[3]]
+    ab = P[1:] - P[:-1]
+    depth = np.inf
+    for q in hv[np.linalg.norm(hv - support, axis=1) < 0.012]:
+        f = np.clip(((q - P[:-1]) * ab).sum(1) / (ab * ab).sum(1), 0, 1)
+        d = np.linalg.norm(q - (P[:-1] + ab * f[:, None]), axis=1) - (R[:-1] + (R[1:] - R[:-1]) * f)
+        depth = min(depth, float(d.min()))
+    out["hook_into_bark"] = depth
+    A, B, C, _ = cap
+    near = np.nonzero(np.abs((A[:, 2] + B[:, 2] + C[:, 2]) / 3.0 - (c[2] + hero["radius"])) < 0.004)[0]
+    out["bead_glass"] = float(point_triangle_many(np, c[None], A[near], B[near], C[near]).min() - hero["radius"])
+    return out
+
+
 def read_png(np, path, rows=None):
     """Pixels of a non-interlaced 8/16 bit grey, grey+alpha, RGB or RGBA PNG.
 

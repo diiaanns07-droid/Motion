@@ -20,6 +20,11 @@ build(ctx) is called once per clean stage state (see CLAUDE.md).
   about their base or root, so the outline reads against a gap; the two
   bulb groups nearest the ball part by frame 269, stay calm through 288 and
   return to the common level before the glass.
+  Round 5: the ball hangs on a closed chain carrier bark -> wire S-hook ->
+  spring-wire eyelet -> crimped cap (ribs, rolled flange) -> glass, both
+  hook bends on the plumb line through the fixed ball centre; the carrier
+  load is checked with a beam model.  The garland wire rests on real shoots
+  and goes around every branch; bulbs stand only at supports.
 
 The generators below never import bpy, so plain Python tests can run them.
 Random values come from a counter-based hash of spec.seed and a stable key
@@ -77,7 +82,8 @@ SNOW_EDGE = (0.30, 0.95, 0.12)  # facing smoothstep range, transparency at the c
 
 # Garland look.  Strength is scene-linear emission for local tuning.
 WIRE_RADIUS = 0.0011
-BULB_SPACING = 0.105
+BULB_SPACING = 0.105           # rounds 1-4; round 5 spreads BULB_COUNT bulbs over the supports
+BULB_COUNT = 123              # as in rounds 2-4: the same light, not more
 BULB_SIZE = (0.0026, 0.0040)  # radius across and along the bulb axis
 BULB_STRENGTH = 180.0
 BULB_LEVEL = (0.70, 0.30)     # level = gain * base + swing * sin(omega * t + phase)
@@ -91,13 +97,31 @@ LEAD_CALM = 0.6               # while they lead, both groups twinkle at 40 % of 
 
 # Hero hardware, metres.
 CAP = (0.011, 0.0004, 0.0145)  # height above the ball top, inset below, radius
-CAP_RIM = (0.0158, 0.0009)     # rolled rim: ring radius on the ball, wire radius
-CAP_FLUTES = (28, 0.035)       # fine fluting: number of flutes, relative depth
-RING = (0.0055, 0.0011)        # torus major and minor radius
-CORD = (0.045, 0.0007)         # cord length from ring to twig, radius
+RING = (0.0055, 0.0011)        # round 4 ring and cord: they only fix the hang height now,
+CORD = (0.045, 0.0007)         # so the carrier, its twigs and the halo stay where they were
 TWIG_AT_HANG = 0.004           # carrier twig radius at the hang point
-CARRIER_SIDES = 12             # round enough for the cord to touch along its loop
-CONTACT = 0.0001               # the cord presses 0.1 mm into the carrier bark
+CARRIER_SIDES = 16             # round 16-gon: the hook rests on its top face
+
+# Round 5: the hanger chain carrier bark -> wire hook -> eyelet -> crimped cap
+# -> glass.  Each link presses PRESS into the next, so no gap opens at any zoom.
+CAP_BEAD = (0.0160, 0.00042)   # rolled flange: ring radius, bead radius; the bead rests on the glass
+CAP_RIBS = (30, 8)             # crimp ribs around the skirt, mesh segments per rib
+CAP_PROFILE = (                # (radius, height above the ball top, rib depth peak to valley)
+    (0.01540, -0.00030, 0.00012), (0.01512, 0.00055, 0.00048), (0.01508, 0.00160, 0.00070),
+    (0.01520, 0.00300, 0.00066), (0.01532, 0.00460, 0.00056), (0.01530, 0.00620, 0.00042),
+    (0.01510, 0.00760, 0.00026), (0.01460, 0.00880, 0.00010), (0.01370, 0.00965, 0.0),
+    (0.01250, 0.01025, 0.0), (0.01100, 0.01060, 0.0), (0.00800, 0.01085, 0.0),
+    (0.00500, 0.01097, 0.0), (0.00250, 0.01100, 0.0))
+EYELET = (0.00035, 0.0020, 0.0005, 0.0026)  # wire radius, loop radius, neck above the cap, neck to loop centre
+HOOK = (0.00045, 0.0056, 0.0019)            # wire radius, top and bottom bend radius (centre lines)
+HOOK_ENDS = (-30.0, 145.0)     # the top bend ends 30 deg under the far side, the bottom bend rises to 145 deg
+WIRE_SIDES = 8                 # hook and eyelet tubes
+PRESS = 0.00003                # contact press, 0.03 mm
+WIRE_PLAY = 0.00003            # eyelet legs in the cap hole
+# Load on the carrier: blown glass ball, fresh spruce branch wood.
+HERO_GLASS = (2500.0, 0.0006)  # glass density kg/m3, wall thickness m
+HARDWARE_KG = 0.003            # cap, eyelet and hook
+WOOD = (6.0e9, 35.0e6, 0.4)    # modulus of elasticity, bending strength (Pa), wire-on-bark friction
 
 # Hero metal: a moderately warm gold, physically reflective, no emission.
 # Round 3 compared roughness 0.014 and 0.025 (NOTES.md); 0.07 blurred the
@@ -1056,20 +1080,19 @@ def _seg_dist(p, a, b):
 
 
 def hero_layout(center, radius, hang_twig_r=TWIG_AT_HANG):
-    """Vertical stack of the hero: ball, cap, ring, cord, twig axis (local).
+    """Vertical stack of the hero: ball, cap, carrier twig axis (local).
 
-    The rolled rim of the cap sits on the ball surface; the ring dips into the
-    cap; the cord runs CORD[0] from the ring to the underside of the twig.
+    The hang height is the one of rounds 2-4 (ring and cord lengths), so the
+    carrier and the crown around the ball keep their place; round 5 hangs
+    the ball there on a wire hook and an eyelet (see _hero_buffer).
     """
     top = center[2] + radius
     cap_top = top + CAP[0]
-    seat = center[2] + math.sqrt(radius * radius - CAP_RIM[0] ** 2)
-    ring_c = cap_top + RING[0] * 0.75
-    ring_top = ring_c + RING[0] + RING[1]
+    seat = center[2] + math.sqrt((radius + CAP_BEAD[1] - PRESS) ** 2 - CAP_BEAD[0] ** 2)
+    ring_top = (cap_top + RING[0] * 0.75) + RING[0] + RING[1]      # same float steps as round 4
     twig_axis = ring_top + CORD[0] + hang_twig_r
     return {"center": center, "radius": radius, "stretch": 1.0, "kind": "polished",
-            "cap": (seat, cap_top), "ring": ring_c, "ring_top": ring_top,
-            "hang": (center[0], center[1], twig_axis)}
+            "cap": (seat, cap_top), "hang": (center[0], center[1], twig_axis)}
 
 
 def tree_model(seed, front=-math.pi / 2, period=4.8, spec=None, density=None, cams=None, pose=None):
@@ -1244,8 +1267,10 @@ def tree_model(seed, front=-math.pi / 2, period=4.8, spec=None, density=None, ca
               and halo.touches(t[0], t[3] + t[4])}
     profile = _crown_profile(tufts, envelope, asym)
     hold_eye = _sub(camera_at(continuity(spec)["marks"]["hold"], sp, pose)[0], tc)
+    wood_lines = [trunk] + [it["line"] for it in branches + twigs]
+    shoots = Capsules.of([it["line"] for it in branches + twigs + small])
     garland, bulbs, laid = _garland(profile, tufts, axis, trunk_r, rnd("garland"), front, period, seed,
-                                    guard, hero, hold_eye)
+                                    guard, hero, hold_eye, shoots=shoots, wood=Capsules.of(wood_lines))
     matte = _ornaments(branches, garland, bulbs, front, rnd("ornaments"), trunk, profile, guard, hero, rmax)
     return {
         "trunk": trunk, "whorls": zs, "branches": branches, "twigs": twigs, "small": small,
@@ -1258,27 +1283,169 @@ def tree_model(seed, front=-math.pi / 2, period=4.8, spec=None, density=None, ca
     }
 
 
-def _garland(profile, tufts, axis, trunk_r, g, front, period, seed, guard, hero, hold_eye=None):
-    """Spiral wire laid on the foliage tops, kept behind the hero, with bulbs."""
+class Capsules:
+    """Round segments (branch and shoot axes with radii) in a hash grid."""
+
+    def __init__(self, segs, cell=0.03):
+        self.segs, self.cell, self.grid = segs, cell, {}
+        for i, (a, b, ra, rb) in enumerate(segs):
+            r = max(ra, rb)
+            lo = [math.floor((min(a[k], b[k]) - r) / cell) for k in range(3)]
+            hi = [math.floor((max(a[k], b[k]) + r) / cell) for k in range(3)]
+            for x in range(lo[0], hi[0] + 1):
+                for y in range(lo[1], hi[1] + 1):
+                    for z in range(lo[2], hi[2] + 1):
+                        self.grid.setdefault((x, y, z), []).append(i)
+
+    @classmethod
+    def of(cls, items, cell=0.03):
+        segs = []
+        for line in items:
+            pts, radii = line.points, line.radii
+            segs += [(pts[i], pts[i + 1], radii[i], radii[i + 1]) for i in range(len(pts) - 1)]
+        return cls(segs, cell)
+
+    def near(self, p, reach):
+        c = self.cell
+        lo = [math.floor((p[k] - reach) / c) for k in range(3)]
+        hi = [math.floor((p[k] + reach) / c) for k in range(3)]
+        out = set()
+        for x in range(lo[0], hi[0] + 1):
+            for y in range(lo[1], hi[1] + 1):
+                for z in range(lo[2], hi[2] + 1):
+                    out.update(self.grid.get((x, y, z), ()))
+        return out
+
+    def axis_point(self, i, p):
+        a, b, ra, rb = self.segs[i]
+        ab = _sub(b, a)
+        den = _dot(ab, ab)
+        f = _clamp(_dot(_sub(p, a), ab) / den) if den > 0.0 else 0.0
+        return _add(a, _mul(ab, f)), ra + (rb - ra) * f
+
+    def clearance(self, p, reach=0.02):
+        """Distance from p to the nearest capsule surface (negative inside), axis point, radius."""
+        best = (float("inf"), None, 0.0)
+        for i in self.near(p, reach):
+            q, r = self.axis_point(i, p)
+            c = math.dist(p, q) - r
+            if c < best[0]:
+                best = (c, q, r)
+        return best
+
+    def segment_clearance(self, p0, p1, reach=0.02):
+        """Smallest surface distance of the segment p0-p1 to the capsules
+        (radius taken at the closest point of each capsule axis)."""
+        mid = _mul(_add(p0, p1), 0.5)
+        best = float("inf")
+        for i in self.near(mid, reach + 0.5 * math.dist(p0, p1)):
+            a, b, ra, rb = self.segs[i]
+            d, t = _seg_seg(p0, p1, a, b, with_t=True)
+            best = min(best, d - (ra + (rb - ra) * t))
+        return best
+
+
+def _push_out(p, wood, margin):
+    """Move p out of every capsule it is in: along the normal of the deepest
+    one, then straight up if it lands in another (branch forks)."""
+    for k in range(12):
+        c, q, r = wood.clearance(p, 0.02)
+        if q is None or c >= margin:
+            return p
+        d = _sub(p, q)
+        n = math.sqrt(_dot(d, d))
+        out = _mul(d, 1.0 / n) if n > 1e-9 and k < 6 else (0.0, 0.0, 1.0)
+        p = _add(q, _mul(out, r + margin + 1e-5)) if k < 6 else _add(p, (0.0, 0.0, margin - c + 1e-5))
+    return p
+
+
+def _drape(guide, ramps, shoots, wood, guard, step=0.005, gap=0.03, reach=(0.035, 0.06)):
+    """Lay the wire on real shoots: supports every ``gap`` along the guide, a
+    light sag between them, and never through a branch.
+
+    A support is the top of the shoot nearest the guide point, at most
+    reach[0] aside and reach[1] below it, raised by the shoot and wire radii:
+    the wire rests on the bark inside the needles.  Returns the path, ramp
+    per point and the indices of the supports in the path.
+    """
+    line = Polyline(guide, [0.0] * len(guide))
+    n = max(2, int(line.length / step))
+    cum = line.cum
+    path, ramp, pinned = [], [], []
+    last = -gap
+    side, drop = reach
+    for i in range(n + 1):
+        s = line.length * i / n
+        p, _, _ = line.at(s)
+        j = min(bisect.bisect_right(cum, s), len(ramps) - 1)
+        path.append(p)
+        ramp.append(ramps[j])
+        pinned.append(False)
+        if ramps[j] < 0.999 or s - last < gap:
+            continue
+        best = None
+        for k in shoots.near(p, max(side, drop)):
+            q, r = shoots.axis_point(k, p)
+            top = (q[0], q[1], q[2] + r + WIRE_RADIUS)
+            dh, dz = math.hypot(top[0] - p[0], top[1] - p[1]), p[2] - top[2]
+            if dh > side or not -0.012 <= dz <= drop or guard.blocks(top, WIRE_RADIUS + 0.004):
+                continue
+            score = dh + 0.5 * abs(dz)
+            if best is None or score < best[0]:
+                best = (score, top)
+        if best is not None:
+            path[-1] = best[1]
+            pinned[-1] = True
+            last = s
+    # Between supports the wire hangs straight with a small sag (5 % of the span).
+    marks = [i for i, f in enumerate(pinned) if f]
+    for a, b in zip(marks, marks[1:]):
+        pa, pb = path[a], path[b]
+        span = math.dist(pa, pb)
+        for i in range(a + 1, b):
+            t = (i - a) / (b - a)
+            q = _add(pa, _mul(_sub(pb, pa), t))
+            path[i] = (q[0], q[1], q[2] - 0.05 * span * 4.0 * t * (1.0 - t))
+    # Round 5: the wire goes around every branch it meets, never through the
+    # wood.  Points inside a branch move out (a light smoothing keeps the wire
+    # stiff), then segments that still graze a branch get a point lifted out.
+    margin = WIRE_RADIUS + 0.0002
+    for _ in range(8):
+        path = [_push_out(p, wood, margin) for p in path]
+        for i in range(1, len(path) - 1):
+            if not pinned[i]:
+                path[i] = tuple(0.5 * path[i][k] + 0.25 * (path[i - 1][k] + path[i + 1][k]) for k in range(3))
+    path = [_push_out(p, wood, margin) for p in path]
+    for _ in range(6):
+        out, flags, ramps2 = [path[0]], [pinned[0]], [ramp[0]]
+        for i in range(1, len(path)):
+            if math.dist(path[i - 1], path[i]) > 0.0005 and \
+                    wood.segment_clearance(path[i - 1], path[i]) < WIRE_RADIUS - 1e-7:
+                out.append(_push_out(_mul(_add(path[i - 1], path[i]), 0.5), wood, margin))
+                flags.append(False)
+                ramps2.append(ramp[i])
+            out.append(path[i])
+            flags.append(pinned[i])
+            ramps2.append(ramp[i])
+        if len(out) == len(path):
+            break
+        path, pinned, ramp = out, flags, ramps2
+    return path, ramp, [i for i, f in enumerate(pinned) if f]
+
+
+def _garland(profile, tufts, axis, trunk_r, g, front, period, seed, guard, hero, hold_eye=None,
+             shoots=None, wood=None):
+    """Spiral wire draped on the shoots, kept behind the hero, with bulbs.
+
+    The guide spiral sits just inside the foliage surface; the wire rests on
+    real shoots near it (supports), sags a little between them and never
+    passes through wood.  Bulbs stand on the wire at supports only, so each
+    one sits on a shoot among the needles; their number follows the length.
+    """
     turns, z0, z1 = 6.0, 0.50, 2.08
     th0 = front + math.pi + g.uniform(-0.4, 0.4)
     support = math.radians(42.0)
     n = int(turns * 160)
-    tops = {}
-    for t in tufts:
-        p = t[0]
-        tops.setdefault((math.floor(p[0] / 0.03), math.floor(p[1] / 0.03)), []).append(p[2] + 0.004)
-
-    def rest(x, y, z):
-        ix, iy = math.floor(x / 0.03), math.floor(y / 0.03)
-        best = None
-        for a in (-1, 0, 1):
-            for b in (-1, 0, 1):
-                for zt in tops.get((ix + a, iy + b), ()):
-                    if z - 0.12 <= zt <= z + 0.015 and (best is None or zt > best):
-                        best = zt
-        return best
-
     raw = []
     for i in range(n + 1):
         w = i / n
@@ -1289,7 +1456,7 @@ def _garland(profile, tufts, axis, trunk_r, g, front, period, seed, guard, hero,
     for i, item in enumerate(raw):                # stiff wire: smooth the radius
         window = raw[max(0, i - 6):i + 7]
         item.append(sum(r[3] for r in window) / len(window))
-    pts, ramps, rests = [], [], []
+    pts, ramps = [], []
     for w, th, z, _, radius in raw:
         ramp = _smooth(0.0, 0.035, w) * _smooth(1.0, 0.975, w)
         rt = trunk_r(z)
@@ -1301,30 +1468,36 @@ def _garland(profile, tufts, axis, trunk_r, g, front, period, seed, guard, hero,
                 break
             rad = max(rt, rad - 0.01)
             p = [a[0] + rad * math.cos(th), a[1] + rad * math.sin(th), z]
-        top = rest(p[0], p[1], p[2]) if ramp > 0.999 else None
-        if top is not None:
-            p[2] = top + WIRE_RADIUS
-        pts.append(p)
+        pts.append(tuple(p))
         ramps.append(ramp)
-        rests.append(top)
-    smooth = []
-    for i in range(len(pts)):                     # let it hang between supports, not sink
-        window = pts[max(0, i - 3):i + 4]
-        z = sum(q[2] for q in window) / len(window)
-        if rests[i] is not None:
-            z = max(z, rests[i] + WIRE_RADIUS)
-        smooth.append((pts[i][0], pts[i][1], z))
-    laid = sum(1 for p, r in zip(smooth, rests) if r is not None and p[2] - r < 0.012) / len(smooth)
-    line = Polyline(smooth, [WIRE_RADIUS] * len(smooth))
+    path, ramp, holds = _drape(pts, ramps, shoots, wood, guard)
+    line = Polyline(path, [WIRE_RADIUS] * len(path))
+    line.holds = holds
+    laid = sum(line.cum[i + 1] - line.cum[i] for i in range(len(path) - 1)
+               if shoots.clearance(path[i], 0.02)[0] < 0.012) / line.length
+    # Bulbs stand on the wire at supports only (never in a free span), evenly
+    # along the wire; the count stays BULB_COUNT, so the light is not multiplied.
+    def free(i):
+        p = path[i]
+        if ramp[i] < 0.999 or math.dist(p, hero["center"]) <= BULB_HERO_GAP \
+                or guard.blocks(p, BULB_SIZE[1] + 0.004):
+            return False
+        a = axis(p[2])
+        stem = _unit(_add(_mul(_unit((p[0] - a[0], p[1] - a[1], 0.0)), 0.8), (0.0, 0.0, 0.6)))
+        c = _add(p, _mul(stem, WIRE_RADIUS + BULB_SIZE[1] * 0.92))
+        ends = (_add(c, _mul(stem, BULB_SIZE[0] - BULB_SIZE[1])), _add(c, _mul(stem, BULB_SIZE[1] - BULB_SIZE[0])))
+        return wood.segment_clearance(*ends) > BULB_SIZE[0] + 0.0001
+    ok = [i for i in holds if free(i)]
     spots = []
-    s = 0.5 * BULB_SPACING
-    while s < line.length:
-        p, _, _ = line.at(s)
-        i = min(bisect.bisect_right(line.cum, s), len(ramps) - 1)
-        if ramps[i] > 0.999 and math.dist(p, hero["center"]) > BULB_HERO_GAP \
-                and not guard.blocks(p, BULB_SIZE[1] + 0.004):
-            spots.append(p)
-        s += BULB_SPACING
+    if ok:
+        s0, s1 = line.cum[ok[0]], line.cum[ok[-1]]
+        count = min(BULB_COUNT, len(ok))
+        used = set()
+        for k in range(count):
+            target = s0 + (s1 - s0) * (k + 0.5) / count
+            i = min((i for i in ok if i not in used), key=lambda i: abs(line.cum[i] - target))
+            used.add(i)
+        spots = [path[i] for i in sorted(used)]
     # Lead groups: the bulbs nearest the hero on the camera side (A) and the
     # next ones (B).  A rises and B dips with equal and opposite power over
     # LEAD_FRAMES, so the eye is led to the ball while the total stays.
@@ -1361,9 +1534,10 @@ def _garland(profile, tufts, axis, trunk_r, g, front, period, seed, guard, hero,
         out = _unit((p[0] - a[0], p[1] - a[1], 0.0))
         gb = Stream(seed, "09-bulb", i)
         gb.random()
+        stem = _unit(_add(_mul(out, 0.8), (0.0, 0.0, 0.6)))
         bulbs.append({
-            "center": _add(p, _mul(out, WIRE_RADIUS + BULB_SIZE[0] * 0.9)),
-            "axis": _unit(_add(_mul(out, 0.8), (0.0, 0.0, 0.6))),
+            "center": _add(p, _mul(stem, WIRE_RADIUS + BULB_SIZE[1] * 0.92)),   # base on the wire
+            "axis": stem,
             "omega": TAU * cycles[i] / period,
             "phase": phases[i],
             "base": gb.uniform(0.75, 1.0) * BULB_LEVEL[0],
@@ -1732,77 +1906,285 @@ def _cap(buf, o):
         tube(buf, [(c[0], c[1], top), hang], [0.0005, 0.0005], 4, mat=1, end=None)
 
 
-def _fluted_ring(buf, c, z, r, flutes, segs, depth):
-    base = len(buf.verts)
-    for k in range(segs):
-        a = TAU * k / segs
-        q = r * (1.0 + depth * math.cos(flutes * a))
-        buf.verts.append((c[0] + q * math.cos(a), c[1] + q * math.sin(a), z))
-    return base
+def _arc(cx, cz, r, th0, th1, step=6.0, keys=()):
+    """Points of a circle in a vertical (a, z) plane from th0 to th1 degrees,
+    in either direction, at most ``step`` degrees apart, with every angle of
+    ``keys`` (contact points) sampled exactly."""
+    lo, hi = min(th0, th1), max(th0, th1)
+    cuts = sorted({float(th0), float(th1)} | {float(k) for k in keys if lo < k < hi})
+    if th1 < th0:
+        cuts.reverse()
+    out = []
+    for a, b in zip(cuts, cuts[1:]):
+        n = max(1, int(math.ceil(abs(b - a) / step)))
+        for i in range(n):
+            t = math.radians(a + (b - a) * i / n)
+            out.append((cx + r * math.cos(t), cz + r * math.sin(t)))
+    t = math.radians(th1)
+    out.append((cx + r * math.cos(t), cz + r * math.sin(t)))
+    return out
 
 
-def _hero_cap(buf, hero, segs=112):
-    """Brass cap: rolled rim on the ball, finely fluted skirt, shoulder, dimple."""
-    c = hero["center"]
-    seat, top = hero["cap"]
-    zt = c[2] + hero["radius"]
-    flutes, depth = CAP_FLUTES
-    torus(buf, (c[0], c[1], seat + CAP_RIM[1] * 0.6), (0.0, 0.0, 1.0), CAP_RIM[0], CAP_RIM[1], segs, 8, 1)
-    profile = ((seat + 0.0003, CAP_RIM[0] - 0.0004, 0.0), (seat + 0.0025, 0.0156, depth),
-               (zt + 0.004, 0.0150, depth), (zt + 0.0085, 0.0144, depth),
-               (top - 0.0008, 0.0132, 0.0), (top, 0.0118, 0.0), (top - 0.0003, 0.0022, 0.0))
-    rings = [_fluted_ring(buf, c, z, r, flutes, segs, d) for z, r, d in profile]
+def _hermite(p0, t0, p1, t1, n):
+    """Interior points of a cubic Hermite curve between two 2D points."""
+    out = []
+    for i in range(1, n):
+        s = i / n
+        h = (2 * s ** 3 - 3 * s * s + 1, s ** 3 - 2 * s * s + s, -2 * s ** 3 + 3 * s * s, s ** 3 - s * s)
+        out.append(tuple(h[0] * a + h[1] * ta + h[2] * b + h[3] * tb for a, ta, b, tb in zip(p0, t0, p1, t1)))
+    return out
+
+
+def _plane_points(c, axis, pts):
+    """3D points of (a, z) pairs in the vertical plane through c along a horizontal axis."""
+    return [(c[0] + a * axis[0], c[1] + a * axis[1], z) for a, z in pts]
+
+
+def _crimped_cap(buf, c, radius, mat=1):
+    """Crimped sheet cap: rolled flange (bead) resting on the glass, a skirt
+    with sharp crimp ribs that fade into a smooth shoulder, a domed top with
+    the hole the eyelet legs pass through.  Returns the bead centre height
+    and the hole radius."""
+    ribs, per = CAP_RIBS
+    segs = ribs * per
+    top = c[2] + radius
+    rb, bead = CAP_BEAD
+    zb = c[2] + math.sqrt((radius + bead - PRESS) ** 2 - rb * rb)       # touches the glass
+    torus(buf, (c[0], c[1], zb), (0.0, 0.0, 1.0), rb, bead, segs, 8, mat)
+    hole = 2.0 * EYELET[0] + WIRE_PLAY
+    joint = (rb - bead * math.sqrt(0.5), zb - top + bead * math.sqrt(0.5), 0.0)   # sheet leaves the bead
+    profile = [joint] + list(CAP_PROFILE) + [(hole, CAP_PROFILE[-1][1], 0.0)]
+    rings = []
+    for r, dz, depth in profile:
+        base = len(buf.verts)
+        for k in range(segs):
+            a = TAU * k / segs
+            q = r + 0.5 * depth * (1.0 - 2.0 * abs(math.sin(0.5 * ribs * a)))   # ridge on the rib line
+            buf.verts.append((c[0] + q * math.cos(a), c[1] + q * math.sin(a), top + dz))
+        rings.append(base)
     for a, b in zip(rings, rings[1:]):
         for k in range(segs):
             k1 = (k + 1) % segs
-            buf.face((a + k, a + k1, b + k1, b + k), 1)
-    dimple = len(buf.verts)
-    buf.verts.append((c[0], c[1], top - 0.0012))
-    last = rings[-1]
-    for k in range(segs):
-        buf.face((last + k, last + (k + 1) % segs, dimple), 1)
+            buf.face((a + k, a + k1, b + k1, b + k), mat)
+    return zb, hole
 
 
-def _hero_buffer(hero, hang):
-    """Gold ball, fluted cap with a rolled rim, ring and a cord loop on the twig.
+def eyelet_line(hero):
+    """Centre line (a, z) of the spring-wire eyelet in its plane along the carrier.
 
-    The cord wraps the carrier at its polygon inradius plus the cord radius,
-    minus CONTACT, so it touches the bark all along the top of the loop.
+    The two legs are pinched side by side through the cap hole and splay
+    under the cap top (hidden); above the cap they open into a round loop
+    through smooth necks.  The loop top, sampled exactly, carries the ball.
+    """
+    re, R, neck, rise = EYELET
+    c = hero["center"]
+    top = c[2] + hero["radius"] + CAP[0]
+    hc, zn = top + neck + rise, top + neck
+    th = math.radians(-50.0)
+    cr = (R * math.cos(th), hc + R * math.sin(th))
+    k = math.dist((re, zn), cr)
+    legs = [(re + 0.0017, top - 0.0024), (re + 0.0011, top - 0.0015), (re + 0.0002, top - 0.0007),
+            (re, top - 0.0003), (re, zn)]
+    side = legs + _hermite((re, zn), (0.0, k), cr, (-math.sin(th) * k, math.cos(th) * k), 6)
+    loop = _arc(0.0, hc, R, -50.0, 230.0, 6.0, keys=(90.0,))
+    return side + loop + [(-a, z) for a, z in reversed(side)]
+
+
+def plane_section(verts, faces, origin, normal, axis):
+    """(a, z) points where face edges cross the plane through ``origin``."""
+    out = []
+    for f in faces:
+        for i in range(len(f)):
+            p, q = verts[f[i]], verts[f[(i + 1) % len(f)]]
+            dp, dq = _dot(_sub(p, origin), normal), _dot(_sub(q, origin), normal)
+            if (dp < 0.0) != (dq < 0.0):
+                x = _add(p, _mul(_sub(q, p), dp / (dp - dq)))
+                out.append((_dot(_sub(x, origin), axis), x[2]))
+    return out
+
+
+def hook_line(hero, section):
+    """Centre line (a, z) of the S-hook in the vertical plane across the carrier.
+
+    Both bends are centred on the plumb line through the ball centre: the
+    bottom bend carries the eyelet at its lowest point, the top bend comes
+    down on the carrier section (its polygon in this plane) until the bark
+    touches its inner side, pressed PRESS.  A straight shank joins the
+    bends on their inner common tangent, as on a bent S-hook.
+    """
+    rh, rt, rb = HOOK
+    re, R, neck, rise = EYELET
+    c = hero["center"]
+    hc = c[2] + hero["radius"] + CAP[0] + neck + rise
+    low = hc + R - re - rh + PRESS
+    zb = low + rb
+    rin = rt - rh + PRESS
+    zt, a_c, z_c = max((z - math.sqrt(rin * rin - a * a), a, z) for a, z in section if abs(a) < rin)
+    span = zt - zb
+    nz = (rt + rb) / span
+    na = math.sqrt(1.0 - nz * nz)
+    th_t = math.degrees(math.atan2(-nz, -na)) % 360.0
+    th_b = math.degrees(math.atan2(nz, na))
+    upper = _arc(0.0, zt, rt, HOOK_ENDS[0], th_t, 6.0, keys=(90.0,))
+    lower = _arc(0.0, zb, rb, th_b, HOOK_ENDS[1] - 360.0, 6.0, keys=(-90.0,))
+    p, q = upper[-1], lower[0]
+    shank = [(p[0] + (q[0] - p[0]) * i / 8.0, p[1] + (q[1] - p[1]) * i / 8.0) for i in range(1, 8)]
+    info = {"top_center": zt, "bottom_center": zb, "low": low, "span": span,
+            "shank_tilt_deg": math.degrees(math.asin(nz)),
+            "support": (a_c, z_c), "support_angle_deg": math.degrees(math.asin(abs(a_c) / rin))}
+    return upper + shank + lower, info
+
+
+def _polyline_gap(a, b):
+    """Smallest distance between two 3D polylines (segment pairs)."""
+    best = float("inf")
+    for p0, p1 in zip(a, a[1:]):
+        for q0, q1 in zip(b, b[1:]):
+            best = min(best, _seg_seg(p0, p1, q0, q1))
+    return best
+
+
+def _seg_seg(p0, p1, q0, q1, with_t=False):
+    """Closest distance of segments p0-p1 and q0-q1 (and the parameter on q)."""
+    d1, d2, r = _sub(p1, p0), _sub(q1, q0), _sub(p0, q0)
+    a, e, f = _dot(d1, d1), _dot(d2, d2), _dot(d2, r)
+    c, b = _dot(d1, r), _dot(d1, d2)
+    den = a * e - b * b
+    s = _clamp((b * f - c * e) / den) if den > 1e-24 else 0.0
+    t = (b * s + f) / e if e > 1e-24 else 0.0
+    if t < 0.0:
+        t, s = 0.0, _clamp(-c / a) if a > 1e-24 else 0.0
+    elif t > 1.0:
+        t, s = 1.0, _clamp((b - c) / a) if a > 1e-24 else 0.0
+    d = math.dist(_add(p0, _mul(d1, s)), _add(q0, _mul(d2, t)))
+    return (d, t) if with_t else d
+
+
+def _hero_buffer(hero, hang, section):
+    """Gold ball with its hanger chain: crimped cap, eyelet and wire hook.
+
+    ``section`` is the carrier polygon in the hook plane (a across the
+    carrier, z), from the scaled wood mesh.  The chain gaps are measured on
+    the built centre lines and stored in hero["chain"] (metres, negative
+    when the parts press into each other).
     """
     buf = Buf(PREFIX + "ornament_polished")
     c, r = hero["center"], hero["radius"]
+    parts = {}
+
+    def part(name, first):
+        parts[name] = (first, len(buf.faces))
+    first = len(buf.faces)
     sphere(buf, c, r, 1.0, HERO_SEGMENTS[0], HERO_SEGMENTS[1], 0)
-    _hero_cap(buf, hero)
+    part("ball", first)
+    first = len(buf.faces)
+    zb, hole = _crimped_cap(buf, c, r)
+    part("cap", first)
     across = (-math.sin(hero["dir"]), math.cos(hero["dir"]), 0.0)
     along = (math.cos(hero["dir"]), math.sin(hero["dir"]), 0.0)
-    torus(buf, (c[0], c[1], hero["ring"]), along, RING[0], RING[1], 32, 10, 1)
-    start = (c[0], c[1], hero["ring_top"] - RING[1])
-    wrap = TWIG_AT_HANG * math.cos(math.pi / CARRIER_SIDES) + CORD[1] - CONTACT
-    side_a = _add(hang, _mul(across, wrap))
-    side_b = _add(hang, _mul(across, -wrap))
-    path = [_add(start, _mul(_sub(side_a, start), i / 8.0)) for i in range(8)]
-    for i in range(13):                        # over the top of the twig
-        a = math.pi * i / 12.0
-        path.append(_add(hang, _add(_mul(across, wrap * math.cos(a)), (0.0, 0.0, wrap * math.sin(a)))))
-    path += [_add(side_b, _mul(_sub(start, side_b), i / 8.0)) for i in range(1, 9)]
-    tube(buf, path, [CORD[1]] * len(path), 8, mat=1, end=None)
-    hero["contact"] = _add(hang, (0.0, 0.0, wrap))
+    eye = _plane_points(c, along, eyelet_line(hero))
+    first = len(buf.faces)
+    tube(buf, eye, [EYELET[0]] * len(eye), WIRE_SIDES, mat=1, end="flat", start="flat")
+    part("eyelet", first)
+    flat, info = hook_line(hero, section)
+    hook = _plane_points(c, across, flat)
+    first = len(buf.faces)
+    tube(buf, hook, [HOOK[0]] * len(hook), WIRE_SIDES, mat=1, end="flat", start="flat")
+    part("hook", first)
+    hero["parts"] = parts
+    rin = HOOK[1] - HOOK[0]
+    press = max(math.hypot(a, z - info["top_center"]) - rin for a, z in section if z > info["top_center"])
+    a_c, z_c = info["support"]
+    hero["hook"], hero["eyelet"] = hook, eye
+    hero["chain"] = {
+        "support_gap": -press,                                   # hook inner side to carrier bark
+        "hook_eyelet_gap": _polyline_gap(hook, eye) - HOOK[0] - EYELET[0],
+        "eyelet_hole_play": hole - 2.0 * EYELET[0],              # legs in the cap hole
+        "cap_glass_gap": math.dist((0.0, zb), (CAP_BEAD[0], c[2])) - r - CAP_BEAD[1],
+        "plumb_offset": abs(a_c),                                # support contact from the plumb line
+        "support_angle_deg": info["support_angle_deg"],
+        "shank_tilt_deg": info["shank_tilt_deg"], "hook_span": info["span"],
+        "support_point": _plane_points(c, across, [(a_c, z_c)])[0],
+        "hook_drop": info["top_center"] + HOOK[1] - (info["low"] - HOOK[2]),
+    }
+    hero["contact"] = hero["chain"]["support_point"]
     return buf.finish()
+
+
+def hero_mass(radius):
+    """Blown glass shell of the given radius plus its hardware, kg."""
+    density, wall = HERO_GLASS
+    return 4.0 * math.pi * radius * radius * wall * density + HARDWARE_KG
+
+
+def carrier_load(model, scale_z=1.0, gravity=9.81):
+    """Euler-Bernoulli check of the carrier under the ball; the ball stays put.
+
+    The modelled carrier is the loaded shape: clamped at the trunk, tapered
+    round section, the ball's weight at the hang point.  The unit-load
+    integral gives how far the load bends it down at the hang point (and so
+    how far it would spring up without the ball), the turn there, the
+    bending stress against the strength of fresh branch wood, and whether
+    the hook can stay on the bark (local low point or slope inside the
+    friction cone).  Lengths in metres.
+    """
+    hero = model["ornaments"]["polished"]
+    car = next(b for b in model["branches"] if b.get("carrier"))
+    pts = [(p[0], p[1], p[2] * scale_z) for p in car["line"].points]
+    radii = car["line"].radii
+    hang = (hero["hang"][0], hero["hang"][1], hero["hang"][2] * scale_z)
+    i_h = min(range(len(pts)), key=lambda i: math.dist(pts[i], hang))
+    force = hero_mass(hero["radius"]) * gravity
+    modulus, strength, friction = WOOD
+    sag = turn = stress = 0.0
+    for i in range(i_h):
+        a, b = pts[i], pts[i + 1]
+        ds = math.dist(a, b) / 16.0
+        for k in range(16):
+            f = (k + 0.5) / 16.0
+            p = _add(a, _mul(_sub(b, a), f))
+            r = radii[i] + (radii[i + 1] - radii[i]) * f
+            lever = math.hypot(hang[0] - p[0], hang[1] - p[1])
+            inertia = math.pi * r ** 4 / 4.0
+            curve = force * lever / (modulus * inertia)
+            sag += curve * lever * ds
+            turn += curve * ds
+            stress = max(stress, force * lever * r / inertia)
+
+    def slope(p, q):
+        return (q[2] - p[2]) / max(1e-12, math.hypot(q[0] - p[0], q[1] - p[1]))
+    inward = slope(pts[i_h], pts[i_h - 1])                    # rise toward the trunk
+    outward = slope(pts[i_h], pts[i_h + 1]) if i_h + 1 < len(pts) else -inward
+    tip = pts[-1]
+    beyond = math.hypot(tip[0] - hang[0], tip[1] - hang[1])
+    return {"mass_kg": hero_mass(hero["radius"]), "force_n": force,
+            "lever_m": math.hypot(hang[0] - pts[0][0], hang[1] - pts[0][1]),
+            "root_moment_nm": force * math.hypot(hang[0] - pts[0][0], hang[1] - pts[0][1]),
+            "sag_at_hang_m": sag, "sag_at_tip_m": sag + turn * beyond, "turn_deg": math.degrees(turn),
+            "stress_max_pa": stress, "safety": strength / stress,
+            "slopes_deg": (math.degrees(math.atan(inward)), math.degrees(math.atan(outward))),
+            "seated": inward >= 0.0 and outward >= 0.0,
+            "holds": (inward >= 0.0 and outward >= 0.0)
+            or max(abs(inward), abs(outward)) <= friction}
 
 
 def tree_buffers(model, seed, spec=None):
     """Mesh buffers in local tree space at the exact contract height.
 
     The tree (not the hero ball, fixed by spec) is scaled in z to end at the
-    height; the hero cord is then built to the scaled carrier twig.
+    height; the hero hook is then hung on the scaled carrier mesh.
     """
     H = model.get("height", TREE_HEIGHT)
     rmax = model.get("radius", TREE_RADIUS)
     wood = Buf(PREFIX + "spruce_wood")
     tube(wood, model["trunk"].points, model["trunk"].radii, 12)
+    carrier = (0, 0)
     for item in model["branches"] + model["twigs"]:
         sides = CARRIER_SIDES if item.get("carrier") else {1: 6, 2: 4, 3: 3}[item["order"]]
+        first = len(wood.faces)
         tube(wood, item["line"].points, item["line"].radii, sides)
+        if item.get("carrier"):
+            carrier = (first, len(wood.faces))
 
     needles = Buf(PREFIX + "spruce_needles")
     record = []
@@ -1861,8 +2243,11 @@ def tree_buffers(model, seed, spec=None):
     combing = comb_needles(needles, record, model["halo"]) if record and model.get("halo") else {}
     hero = model["ornaments"]["polished"]
     hang = (hero["hang"][0] * kr, hero["hang"][1] * kr, hero["hang"][2] * kz)
-    bufs.append(_hero_buffer(hero, hang))
-    return {b.name: b for b in bufs}, {"scale_z": kz, "scale_r": kr, "combing": combing}
+    along = (math.cos(hero["dir"]), math.sin(hero["dir"]), 0.0)
+    across = (-math.sin(hero["dir"]), math.cos(hero["dir"]), 0.0)
+    near = [f for f in wood.faces[carrier[0]:carrier[1]] if math.dist(wood.verts[f[0]], hang) < 0.03]
+    bufs.append(_hero_buffer(hero, hang, plane_section(wood.verts, near, hang, along, across)))
+    return {b.name: b for b in bufs}, {"scale_z": kz, "scale_r": kr, "combing": combing, "carrier_faces": carrier}
 
 
 def mesh_stats(buf):

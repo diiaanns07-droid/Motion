@@ -1098,20 +1098,22 @@ class SpruceTests(unittest.TestCase):
         carrier = next(b for b in self.model["branches"] if b.get("carrier"))
         hang = h["hang"]
         self.assertAlmostEqual(min(math.dist(hang, p) for p in carrier["line"].points), 0.0, places=9)
+        # the hang height of rounds 2-4 stays, so the carrier and the crown keep their place
         self.assertAlmostEqual(hang[2] - (c[2] + r), W.CAP[0] + 1.75 * W.RING[0] + W.RING[1]
                                + W.CORD[0] + W.TWIG_AT_HANG, places=9)
         buf = self.bufs["09_ornament_polished"]
         hardware = [buf.verts[i] for f, m in zip(buf.faces, buf.mats) if m == 1 for i in f]
         top = max(p[2] for p in hardware)
-        twig_top = hang[2] * self.scale["scale_z"] + W.TWIG_AT_HANG
-        self.assertAlmostEqual(top, twig_top + W.CORD[1], delta=0.0015)   # cord wraps the twig
+        support = h["chain"]["support_point"][2]          # round 5: the hook bend lies over the bark
+        self.assertAlmostEqual(top, support + 2 * W.HOOK[0] - W.PRESS, delta=0.0001)
+        self.assertGreater(support, hang[2] * self.scale["scale_z"] + 0.9 * W.TWIG_AT_HANG)
         for t in self.model["tufts"]:
             self.assertGreater(math.dist(t[0], c), r + t[4] + 0.004)
         for item in self.model["branches"] + self.model["twigs"] + self.model["small"]:
             pts, radii = item["line"].points, item["line"].radii
             for a, b, rr in zip(pts, pts[1:], radii):
                 self.assertGreater(W._seg_dist(c, a, b), r + rr, item["key"])
-        REPORT["hero_cord_length_m"] = W.CORD[0]
+        REPORT["hero_hook_drop_mm"] = round(h["chain"]["hook_drop"] * 1000, 2)
 
     def test_hero_close_up_detail(self):
         h = self.hero
@@ -1119,21 +1121,34 @@ class SpruceTests(unittest.TestCase):
         buf = self.bufs["09_ornament_polished"]
         ball = {i for f, m in zip(buf.faces, buf.mats) if m == 0 for i in f}
         self.assertEqual(len(ball), W.HERO_SEGMENTS[0] * (W.HERO_SEGMENTS[1] - 1) + 2)
-        # fluted skirt: radial distance varies around the cap at mid height
+        # Round 5 crimped cap: sharp ribs on the skirt that fade into a smooth shoulder
         zt = c[2] + r
-        skirt = [buf.verts[i] for f, m in zip(buf.faces, buf.mats) if m == 1 for i in f
-                 if abs(buf.verts[i][2] - (zt + 0.004)) < 1e-9]
-        radii = [math.hypot(p[0] - c[0], p[1] - c[1]) for p in skirt]
-        self.assertGreater((max(radii) - min(radii)) / (sum(radii) / len(radii)), 1.5 * W.CAP_FLUTES[1])
-        # rolled rim sits on the ball: its ring is outside the ball at the seat height
+        lo, hi = h["parts"]["cap"]
+        cap = {i for f in buf.faces[lo:hi] for i in f}
+
+        def ring(dz):
+            pts = [buf.verts[i] for i in cap if abs(buf.verts[i][2] - (zt + dz)) < 1e-12]
+            pts.sort(key=lambda p: math.atan2(p[1] - c[1], p[0] - c[0]))
+            return [math.hypot(p[0] - c[0], p[1] - c[1]) for p in pts]
+        waist = ring(0.0016)
+        self.assertEqual(len(waist), W.CAP_RIBS[0] * W.CAP_RIBS[1])
+        self.assertAlmostEqual(max(waist) - min(waist), 0.0007, delta=1e-6)      # rib depth peak to valley
+        peaks = sum(1 for k in range(len(waist)) if waist[k] > waist[k - 1] and waist[k] >= waist[(k + 1) % len(waist)])
+        self.assertEqual(peaks, W.CAP_RIBS[0])
+        shoulder = ring(0.0106)
+        self.assertLess(max(shoulder) - min(shoulder), 1e-9)                       # smooth top
+        # the flange bead rests on the glass, the hole fits the pinched eyelet legs
         seat = h["cap"][0]
-        self.assertAlmostEqual(math.hypot(W.CAP_RIM[0], seat - c[2]), r, places=9)
-        # the cord touches the carrier: its loop top lies CONTACT into the 12-sided bark
-        inner = W.TWIG_AT_HANG * math.cos(math.pi / W.CARRIER_SIDES)
-        gap = h["contact"][2] - h["hang"][2] * self.scale["scale_z"] - W.CORD[1] - inner
-        REPORT["cord_contact_mm"] = round(gap * 1000, 3)
-        REPORT["cord_contact_point_world"] = tuple(round(a + b, 4) for a, b in zip(h["contact"], self.center))
-        self.assertAlmostEqual(gap, -W.CONTACT, places=9)
+        self.assertAlmostEqual(math.hypot(W.CAP_BEAD[0], seat - c[2]), r + W.CAP_BEAD[1] - W.PRESS, places=12)
+        ch = h["chain"]
+        REPORT["hanger_chain_mm"] = {k: round(v * 1000, 4) for k, v in ch.items()
+                                     if k in ("support_gap", "hook_eyelet_gap", "eyelet_hole_play", "cap_glass_gap",
+                                              "plumb_offset")}
+        REPORT["hook_contact_point_world"] = tuple(round(a + b, 5) for a, b in zip(ch["support_point"], self.center))
+        self.assertAlmostEqual(ch["support_gap"], -W.PRESS, places=9)
+        self.assertAlmostEqual(ch["cap_glass_gap"], -W.PRESS, places=12)
+        self.assertAlmostEqual(ch["eyelet_hole_play"], W.WIRE_PLAY, places=12)
+        self.assertTrue(-2 * W.PRESS <= ch["hook_eyelet_gap"] <= 0.0, ch["hook_eyelet_gap"])
         # no needle reaches the gold shell
         needles = self.bufs["09_spruce_needles"]
         close = min(math.dist(v, c) for v in needles.verts if abs(v[2] - c[2]) < 0.2) - r
@@ -1302,13 +1317,25 @@ class SpruceTests(unittest.TestCase):
         self.assertGreaterEqual(len(matte), 14)
 
     def test_garland_laid_on_foliage(self):
+        """Round 5: the wire rests on real shoots and every bulb stands on a support."""
         line, bulbs = self.model["garland"], self.model["bulbs"]
         gaps = [math.dist(a["center"], b["center"]) for a, b in zip(bulbs, bulbs[1:])]
+        holds = line.holds
+        spans = [line.cum[b] - line.cum[a] for a, b in zip(holds, holds[1:])]
         REPORT.update(bulbs=len(bulbs), garland_length_m=round(line.length, 2),
-                      garland_laid_share=round(self.model["garland_laid"], 3))
-        self.assertGreater(len(bulbs), 60)
-        self.assertGreater(self.model["garland_laid"], 0.6)
+                      garland_laid_share=round(self.model["garland_laid"], 3), garland_supports=len(holds),
+                      garland_span_m={"mean": round(sum(spans) / len(spans), 3), "max": round(max(spans), 3)})
+        self.assertEqual(len(bulbs), W.BULB_COUNT)                       # the same light as before
+        self.assertGreater(len(holds), 200)
+        self.assertLess(sorted(spans)[int(0.9 * len(spans))], 0.12)
         self.assertLess(max(gaps), 0.6)
+        shoots = W.Capsules.of([it["line"] for it in self.model["branches"] + self.model["twigs"] + self.model["small"]])
+        for b in bulbs:                                          # each bulb's base touches a supported wire point
+            a = (b["center"][0] - b["axis"][0] * (W.WIRE_RADIUS + W.BULB_SIZE[1] * 0.92),
+                 b["center"][1] - b["axis"][1] * (W.WIRE_RADIUS + W.BULB_SIZE[1] * 0.92),
+                 b["center"][2] - b["axis"][2] * (W.WIRE_RADIUS + W.BULB_SIZE[1] * 0.92))
+            self.assertLess(min(math.dist(a, line.points[i]) for i in holds), 1e-9)
+            self.assertLess(shoots.clearance(a, 0.02)[0], W.WIRE_RADIUS + 0.0003)
 
     def test_no_common_pulse(self):
         bulbs = self.model["bulbs"]
@@ -1368,6 +1395,117 @@ class SpruceTests(unittest.TestCase):
                      - sum(W.bulb_level(x, W.frame_time(f, 60)) for x in a)) for f in range(200, 360)]
         self.assertLess(max(steps), 0.05 * sum(x["base"] for x in a))
         REPORT["lead_step_max_share"] = round(max(steps) / sum(x["base"] for x in a), 4)
+
+def _numpy():
+    try:
+        import numpy
+        return numpy
+    except ImportError:
+        return None
+
+
+MEASURE = _load("winter_measure_09", HERE / "measure.py")
+
+
+@unittest.skipUnless(_numpy(), "numpy is not available")
+class HangerTests(unittest.TestCase):
+    """Round 5: the ball hangs on a closed chain, the garland rests on shoots."""
+
+    def setUp(self):
+        d = shared()
+        self.np = _numpy()
+        self.model, self.bufs, self.scale = d["model"], d["bufs"], d["scale"]
+        self.hero = self.model["ornaments"]["polished"]
+
+    def test_chain_closed_on_meshes(self):
+        """carrier - hook - eyelet - cap - glass touch on the built meshes, no gap at any zoom."""
+        gaps = MEASURE.chain_mesh(self.np, W, self.model, self.bufs, self.scale)
+        REPORT["hanger_mesh_gaps_mm"] = {k: round(v * 1000, 4) for k, v in gaps.items()}
+        for key in ("carrier_hook", "hook_eyelet", "eyelet_cap"):
+            self.assertLess(gaps[key], 0.00005, key)              # under 0.05 mm: 0.13 px at 2.5 px/mm
+        self.assertTrue(-0.0001 < gaps["hook_into_bark"] < 0.0, gaps["hook_into_bark"])
+        self.assertTrue(-0.0001 < gaps["bead_glass"] <= 0.0, gaps["bead_glass"])
+
+    def test_hook_hangs_plumb(self):
+        """Both bends sit on the vertical through the ball centre; the bark contact is in the friction cone."""
+        h, ch = self.hero, self.hero["chain"]
+        c = h["center"]
+        low = min(h["hook"], key=lambda p: p[2] if abs(p[2] - c[2]) < 0.12 else 9.0)
+        self.assertLess(math.hypot(low[0] - c[0], low[1] - c[1]), 1e-12)    # the eyelet hangs on the plumb line
+        top = max(h["eyelet"], key=lambda p: p[2])
+        self.assertLess(math.hypot(top[0] - c[0], top[1] - c[1]), 1e-12)
+        self.assertLess(ch["plumb_offset"], W.TWIG_AT_HANG * math.sin(math.pi / W.CARRIER_SIDES) + 1e-9)
+        self.assertLess(math.radians(ch["support_angle_deg"]), math.atan(W.WOOD[2]))
+        self.assertTrue(3.0 < ch["shank_tilt_deg"] < 15.0)
+        REPORT.update(hook_shank_tilt_deg=round(ch["shank_tilt_deg"], 2),
+                      hook_support_angle_deg=round(ch["support_angle_deg"], 2))
+
+    def test_carrier_load_keeps_the_ball(self):
+        """The ball's weight bends the carrier a few millimetres; stress far below the wood's strength."""
+        load = W.carrier_load(self.model, self.scale["scale_z"])
+        REPORT["carrier_load"] = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in load.items()
+                                  if k not in ("slopes_deg",)}
+        REPORT["carrier_slopes_deg"] = tuple(round(v, 2) for v in load["slopes_deg"])
+        self.assertAlmostEqual(load["mass_kg"], W.hero_mass(W.HERO_RADIUS), places=12)
+        self.assertTrue(0.10 < load["mass_kg"] < 0.20)
+        self.assertTrue(0.001 < load["sag_at_hang_m"] < 0.015, load["sag_at_hang_m"])
+        self.assertGreater(load["sag_at_tip_m"], load["sag_at_hang_m"])
+        self.assertGreater(load["safety"], 4.0)
+        self.assertTrue(load["holds"])
+        # the load does not move the ball: its mesh is centred on spec.continuity.hero
+        buf = self.bufs["09_ornament_polished"]
+        lo, hi = self.hero["parts"]["ball"]
+        ball = [buf.verts[i] for f in buf.faces[lo:hi] for i in f]
+        mid = tuple((min(p[k] for p in ball) + max(p[k] for p in ball)) / 2 for k in range(3))
+        world = tuple(a + b for a, b in zip(mid, W.tree_center(SPEC)))
+        self.assertLess(math.dist(world, W.hero_ball(SPEC)[0]), 1e-12)
+
+    def test_wire_never_cuts_wood_negative(self):
+        """No garland segment passes through a branch; an injected cut is caught (defect of round 4)."""
+        np = self.np
+        caps = MEASURE.capsule_arrays(np, [self.model["trunk"]] + [it["line"] for it in self.model["branches"]
+                                                                    + self.model["twigs"]]
+                                      + [it["line"] for it in self.model.get("near_small", [])])
+        wire = self.model["garland"].points
+        hits = MEASURE.polyline_capsule_hits(np, wire, W.WIRE_RADIUS, caps)
+        REPORT["wire_wood_cuts"] = len(hits)
+        self.assertEqual(hits, [])
+        branch = next(b for b in self.model["branches"] if not b.get("carrier"))["line"]
+        a, b = branch.points[2], branch.points[3]
+        across = W._unit(W._cross(W._sub(b, a), (0.0, 0.0, 1.0)))
+        mid = W._mul(W._add(a, b), 0.5)
+        bad = [W._add(mid, W._mul(across, -0.01)), W._add(mid, W._mul(across, 0.01))]   # straight through it
+        found = MEASURE.polyline_capsule_hits(np, bad, W.WIRE_RADIUS, caps)
+        self.assertEqual(len(found), 1)
+        self.assertLess(found[0][1], -branch.radii[2] * 0.5)
+
+    def test_bulbs_rest_on_foliage(self):
+        """Every bulb sits within 6 mm of needles or bark and no bulb enters a branch."""
+        np = self.np
+        rest = MEASURE.bulb_rest(np, W, self.model, self.bufs, self.scale)
+        surf = rest["surface_m"]
+        REPORT["bulb_rest_mm"] = {"median": round(float(np.median(surf)) * 1000, 2), "max": round(float(surf.max()) * 1000, 2),
+                                  "body_clearance_min": round(float(rest["body_clearance_m"].min()) * 1000, 3)}
+        self.assertLess(float(surf.max()), 0.006)
+        self.assertGreater(float(rest["body_clearance_m"].min()), 0.0)
+
+    def test_needles_clear_of_ball_negative(self):
+        """No needle triangle touches the gold shell; a needle pushed through it is counted."""
+        np = self.np
+        c, r = self.hero["center"], self.hero["radius"]
+        needles = self.bufs["09_spruce_needles"]
+        count, clearance = MEASURE.needle_sphere_hits(np, needles, c, r)
+        REPORT["needle_ball_hits"] = count
+        REPORT["needle_ball_clearance_mm"] = round(clearance * 1000, 3)
+        self.assertEqual(count, 0)
+        self.assertGreater(clearance, 0.002)
+        bad = W.Buf("probe")
+        bad.verts = list(needles.verts[:30]) + [(c[0] - 0.12, c[1] - 0.001, c[2]), (c[0] - 0.12, c[1] + 0.001, c[2]),
+                                                (c[0] + 0.02, c[1], c[2] + 0.004)]
+        bad.faces = list(needles.faces[:10]) + [(30, 31, 32)]
+        bad.mats = [0] * len(bad.faces)
+        self.assertEqual(MEASURE.needle_sphere_hits(np, bad, c, r)[0], 1)
+
 
 class FakeBlenderTests(unittest.TestCase):
     def build(self, stage, spec=None, exposure=-1.05):
