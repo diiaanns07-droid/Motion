@@ -532,8 +532,9 @@ def _row(m):
 
 
 def _plans(spec):
+    """Plans compared in the reports; round 4 keeps the round-3 geometry, its candidate is not applied."""
     return {"round 1": L.plan(spec, variant=1), "round 2": L.plan(spec, setbacks=L.ROUND2_SETBACKS),
-            "round 3": L.plan(spec)}
+            "round 3": L.plan(spec), "round 4 candidate": L.plan(spec, lift=L.SECOND_ROW_CANDIDATE)}
 
 
 def report(spec):
@@ -579,8 +580,169 @@ def sphere_report(spec):
     print("\nnot modelled: " + "; ".join(NOT_MODELLED))
 
 
+# --- Round 4: the far plane in the ball -------------------------------------------------------
+
+SCREENING = (372, 384, 408, 420, 432)           # close-up frames of the round-4 screening
+SCREEN_BAND = ((0.41, 0.55), (0.39, 0.58))      # wider band traced through the ball
+NEAR_FACADE = 15002                             # near house east of the passage, on the build line
+QUIET = 12.0                                    # pixels around the accent kept free of slits
+
+
+def plane_of(cell):
+    """Depth plane of a traced pixel: 0 front row, 1 second row, 2 farther rows, sky, or None."""
+    kind, hit, _ = cell
+    if hit and hit[1]:
+        return min(hit[1] // 10000 - 1, 2)
+    return "sky" if kind == "sky" else None
+
+
+def planes_per_column(view, run=3):
+    """Mean number of depth planes per screen column that stay at least `run` pixels tall, and
+    the share of columns showing all four: front, second row, farther rows and sky."""
+    counts = []
+    for u in view["cols"]:
+        column = [plane_of(view["grid"][(u, v)]) for v in view["rows"]]
+        tallest, k = {}, 0
+        while k < len(column):
+            j = k
+            while j < len(column) and column[j] == column[k]:
+                j += 1
+            if column[k] is not None:
+                tallest[column[k]] = max(tallest.get(column[k], 0), j - k)
+            k = j
+        counts.append(sum(1 for n in tallest.values() if n >= run))
+    return statistics.mean(counts), sum(1 for c in counts if c >= 4) / len(counts)
+
+
+def second_row_clearance(view, near=NEAR_FACADE):
+    """Pixels of second-row houses standing directly above the roof of `near`, per column where
+    it is seen: (minimum, mean, columns of at least 3 px, columns)."""
+    runs = []
+    for u in view["cols"]:
+        ids = [cell[1][1] if cell[1] and cell[1][1] else None for cell in (view["grid"][(u, v)] for v in view["rows"])]
+        if near not in ids:
+            continue
+        top, run = ids.index(near), 0
+        for k in range(top - 1, -1, -1):
+            if ids[k] is None or ids[k] // 10000 != 2:
+                break
+            run += 1
+        runs.append(run)
+    if not runs:
+        return 0, 0.0, 0, 0
+    return min(runs), statistics.mean(runs), sum(1 for r in runs if r >= 3), len(runs)
+
+
+def street_openings(view, plan):
+    """Median width in pixels, per pixel row, of far content seen between front-row houses,
+    named by the opening it passes at the build line: passage, cross street or other."""
+    front = plan["rows"][0]["front"]
+    widths = {}
+    for v in view["rows"]:
+        line = [view["grid"][(u, v)] for u in view["cols"]]
+        k = 0
+        while k < len(line):
+            if line[k][0] not in ("row1", "deeper", "sky", "ground"):
+                k += 1
+                continue
+            j = k
+            while j < len(line) and line[j][0] in ("row1", "deeper", "sky", "ground"):
+                j += 1
+            if k and j < len(line) and line[k - 1][0] == "row0" and line[j][0] == "row0":
+                (ox, oy, _), (dx, dy, _) = line[(k + j) // 2][2]
+                x = ox + dx * (front - oy) / dy
+                name = next((f"cross street {c['cross']}" for c in plan["crossings"] if c["x0"] <= x <= c["x1"]),
+                            next(("passage" for q in plan["passages"] if q["x0"] <= x <= q["x1"]), "other"))
+                widths.setdefault(name, []).append(j - k)
+            k = j
+    return {name: statistics.median(w) for name, w in widths.items()}
+
+
+def narrow_slits(view, jump=15.0, pixels=PIXELS, accent=ACCENT):
+    """One- and two-pixel runs of farther content between two nearer surfaces (depth jump over
+    `jump` metres): {(left id, right id): smallest distance to the accent in pixels}."""
+    depth = lambda c: c[1][3] if c[1] and c[1][3] else (math.inf if c[0] in ("sky", "void") else None)
+    name = lambda c: c[1][1] if c[1] and c[1][1] else c[0]
+    found = {}
+    for v in view["rows"]:
+        line = [view["grid"][(u, v)] for u in view["cols"]]
+        for k in range(1, len(line) - 2):
+            for w in (1, 2):
+                left, right, mid = line[k - 1], line[k + w], line[k:k + w]
+                dl, dr = depth(left), depth(right)
+                if dl is None or dr is None or math.isinf(dl) or math.isinf(dr):
+                    continue
+                if all(depth(m) is not None and depth(m) > max(dl, dr) + jump for m in mid) \
+                        and name(left) != name(mid[0]) != name(right):
+                    gap = math.hypot((view["cols"][k] - accent[0]) * pixels[0], (v - accent[1]) * pixels[1])
+                    key = (name(left), name(right))
+                    found[key] = min(found.get(key, math.inf), gap)
+    return found
+
+
+def screening_summary(spec, plan, frame, path=None):
+    """Helper result of round 4 for one close-up frame of the wider band."""
+    view = sphere_view(spec, plan["lots"], frame, band=SCREEN_BAND, path=path)
+    front, far, sky = {}, {}, view["counts"].get("sky", 0)
+    for cell in view["grid"].values():
+        if cell[1] and cell[1][1]:
+            group = front if cell[1][1] // 10000 == 1 else far
+            group[cell[1][1]] = group.get(cell[1][1], 0) + 1
+    planes, four = planes_per_column(view)
+    slits = narrow_slits(view)
+    return {"frame": frame, "front": sorted(front.items(), key=lambda t: -t[1]),
+            "far": sorted(far.items(), key=lambda t: -t[1]), "sky": sky, "share": view["share"],
+            "planes": planes, "four": four, "clearance": second_row_clearance(view),
+            "openings": street_openings(view, plan), "slits": slits,
+            "quiet": sorted(k for k, d in slits.items() if d <= QUIET),
+            "accent": dict(accent_gap(view), free=accent_clearance(view)) if frame == SCREENING[-1] else None}
+
+
+def far_plane(spec, lots, frame, path=None, n=384):
+    """Share of the visible houses of the direct view (glass y=0) that stand in rows 2 and beyond."""
+    path = path or L.camera_path(spec)
+    view = View(spec, lots, path[frame - 1])
+    area = {}
+    for u in columns(n):
+        for a, b, _, ident, _ in view.column(u):
+            area[ident // 10000 - 1] = area.get(ident // 10000 - 1, 0.0) + b - a
+    return sum(v for k, v in area.items() if k >= 2) / sum(area.values())
+
+
+def screening_report(spec):
+    path = L.camera_path(spec)
+    plans = _plans(spec)
+    print(f"\nround 4 screening: band u {SCREEN_BAND[0]}, v {SCREEN_BAND[1]} at {PIXELS[0]}x{PIXELS[1]}, frames {SCREENING}")
+    for name in ("round 3", "round 4 candidate"):
+        rows = [screening_summary(spec, plans[name], f, path) for f in SCREENING]
+        print(f"\n{name}")
+        for m in rows:
+            c = m["clearance"]
+            print(f"{m['frame']}: planes/column {m['planes']:.2f}, all four {m['four']:.0%} | second row over {NEAR_FACADE}: "
+                  f"min {c[0]} mean {c[1]:.1f} px, {c[2]}/{c[3]} columns >= 3 px | openings {m['openings']} | "
+                  f"slits {len(m['slits'])}, near the accent {m['quiet']}")
+        last = rows[-1]
+        a = last["accent"]
+        print(f"     432 front {last['front'][:5]} | far {last['far'][:6]} | sky {last['sky']} px")
+        print(f"     432 accent: {a['kind']} {a['id']}, free radius {a['free']:.1f} px, clear run {a['pixels']} px")
+        stable = {k: min(m["openings"].get(k, 0) for m in rows) for k in rows[-1]["openings"]}
+        pairs = [set(m["slits"]) for m in rows]
+        flicker = set().union(*pairs) - set.intersection(*pairs)
+        print(f"     stable over the five frames: openings {stable}, second row over {NEAR_FACADE} at least "
+              f"{min(m['clearance'][0] for m in rows)} px, slit pairs {len(set().union(*pairs))}, flickering {len(flicker)}")
+        direct = {f: metrics(spec, plans[name]["lots"], f, path) for f in (1, 81, 115, 173)}
+        steps = [round(min(direct[f]["steps"]), 3) for f in (1, 81, 115, 173)]
+        far = ["%.1f%%" % (100 * far_plane(spec, plans[name]["lots"], f, path)) for f in (173, 250, 279)]
+        print(f"     direct view: smallest neighbour step at 1/81/115/173 {steps}, far plane (rows 2+) at 173/250/279 {far}")
+
+
 if __name__ == "__main__":
     shot = json.loads((ROOT / "spec" / "shot.json").read_text(encoding="utf8"))
-    if "--sphere" not in sys.argv:
+    if "--screening" in sys.argv:
+        screening_report(shot)
+    elif "--sphere" in sys.argv:
+        sphere_report(shot)
+    else:
         report(shot)
-    sphere_report(shot)
+        sphere_report(shot)
+        screening_report(shot)

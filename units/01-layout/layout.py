@@ -29,6 +29,10 @@ layers and the hero come from spec.continuity, with FALLBACK for a historical sp
 Round 3 checked the city reflected in the hero ball during the close-up (view.sphere_view)
 and deepened the corner setback from 14 to 16 m, which lowers that roof below the local
 accent of frame 432; ROUND2_SETBACKS rebuilds the round-2 plan exactly.
+
+Round 4 measured the far plane in the ball (view.screening_summary). Raising two second-row
+houses (SECOND_ROW_CANDIDATE) fixes a one- or two-pixel line of the second row at 372 and 384
+but costs the direct view, so the geometry stays that of round 3 and the check is kept.
 """
 import hashlib
 import importlib.util
@@ -61,6 +65,11 @@ PASSAGE = 10              # width of the one open passage through row 0
 PASSAGE_MARGIN = 2        # clear metres between that line of sight and the passage west wall
 SETBACKS = (16, 0, 6)     # lot west of the passage (the corner lot), first and second lot east
 ROUND2_SETBACKS = (14, 0, 6)        # round-2 plan, rebuilt exactly with plan(spec, setbacks=...)
+# Round 4 candidate, tested and not applied: the two second-row houses behind the near facade
+# east of the passage raised to these heights (metres, footprints unchanged). It keeps the second
+# row visible above that facade in the hero ball, but narrows the far plane of the direct view;
+# plan(spec, lift=SECOND_ROW_CANDIDATE) rebuilds it for the check in view.py and the tests.
+SECOND_ROW_CANDIDATE = {25002: 34.0, 25003: 32.0}
 
 assert all(hi >= 2 * lo + SLITS[1] for lo, hi in FRONTAGE)
 assert all(n % 2 == 0 for n in BLOCK_LENGTHS + CROSS_WIDTHS)
@@ -288,14 +297,16 @@ def _height(seed, k, j, i, corner):
     return float(max(HEIGHTS[0], min(HEIGHTS[1], round(height))))
 
 
-def plan(spec, variant=VARIANT, setbacks=SETBACKS, order=None):
+def plan(spec, variant=VARIANT, setbacks=SETBACKS, order=None, lift=None):
     """Rows, cross streets, blocks, the passage and lots. layout(spec) is plan(spec)["lots"].
 
     variant 1 rebuilds the round-1 plan exactly. Variant 2 opens one passage through row 0
     beside the line of sight to the hero ball and pushes three lots around it back by
-    `setbacks` (corner lot west of it, first and second lot east of it). `order` reorders the
-    rows and blocks before generation; the result never depends on it.
+    `setbacks` (corner lot west of it, first and second lot east of it). `lift` (id: minimum
+    height) raises single houses for checks such as SECOND_ROW_CANDIDATE; none by default.
+    `order` reorders the rows and blocks before generation; the result never depends on it.
     """
+    lift = lift or {}
     seed = spec["seed"]
     path = camera_path(spec)
     shot = continuity(spec)
@@ -334,10 +345,13 @@ def plan(spec, variant=VARIANT, setbacks=SETBACKS, order=None):
                      "back": row["back"], "lots": [], "setbacks": {}}
             for i, ((start, width), depth) in enumerate(zip(frontage, depths)):
                 corner = not row["closed"] and i in (0, len(frontage) - 1)
-                lot = {"id": 10000 * (k + 1) + 100 * (j + 50) + i + 1,
+                ident = 10000 * (k + 1) + 100 * (j + 50) + i + 1
+                height = _height(seed, k, j, i, corner)
+                if variant >= 2 and ident in lift:
+                    height = float(min(HEIGHTS[1], max(height, lift[ident])))
+                lot = {"id": ident,
                        "x": x0 + start + width / 2, "y": front - pushed.get(i, 0) - depth / 2,
-                       "width": width, "depth": float(depth),
-                       "height": _height(seed, k, j, i, corner)}
+                       "width": width, "depth": float(depth), "height": height}
                 block["lots"].append(lot["id"])
                 if i in pushed:
                     block["setbacks"][lot["id"]] = float(pushed[i])

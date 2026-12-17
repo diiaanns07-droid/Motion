@@ -34,6 +34,7 @@ PLAN = L.plan(SPEC)
 ROUND1 = L.plan(SPEC, variant=1)
 ROUND1_SHA256 = "fd545807d0b09d80abf130ccfd9bddba224d8affe4454389097e6b6586ec12e0"
 ROUND2_SHA256 = "f68e3bb0e79c9fdfe3110187165a7c0897b5c73a01012152379d4c0125f9dc59"
+ROUND3_SHA256 = "70889d6dbb2d026f195c6db0fcbeee69520aa1bb4fc0acd3e73b65e3e5c6bd6a"
 LOTS = PLAN["lots"]
 ROWS = PLAN["rows"]
 OPEN = [row for row in ROWS if not row["closed"]]
@@ -573,6 +574,90 @@ class Round3(unittest.TestCase):
         back = [V.metrics(SPEC, LOTS, f, PATH, n=96) for f in frames]
         fore = [V.metrics(SPEC, LOTS, f, PATH, n=96) for f in reversed(list(frames))]
         self.assertEqual(back, fore[::-1])
+
+
+class Round4(unittest.TestCase):
+    """Far plane in the ball, band u 0.41-0.55, v 0.39-0.58, frames 372, 384, 408, 420, 432.
+
+    The candidate correction raises two second-row houses; it is measured here and not applied,
+    because it narrows the far plane of the direct view. These tests keep that check.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.kept = [V.screening_summary(SPEC, PLAN, f, PATH) for f in V.SCREENING]
+        cls.candidate_plan = L.plan(SPEC, lift=L.SECOND_ROW_CANDIDATE)
+        cls.candidate = [V.screening_summary(SPEC, cls.candidate_plan, f, PATH) for f in V.SCREENING]
+
+    def test_geometry_kept_from_round_three(self):
+        import hashlib
+        self.assertEqual(hashlib.sha256(json.dumps(LOTS).encode()).hexdigest(), ROUND3_SHA256)
+        self.assertEqual(len(LOTS), 88)
+        corner, near = (next(l for l in LOTS if l["id"] == i) for i in (15001, 15002))
+        self.assertEqual((edges(corner)[3], corner["depth"], edges(near)[3], near["depth"]), (-74.0, 10.0, -58.0, 25.0))
+
+    def test_found_spot_second_row_line_over_the_near_facade(self):
+        for m in self.kept[:2]:                     # 372 and 384: a one- or two-pixel line
+            low, _, tall, seen = m["clearance"]
+            self.assertLessEqual(low, 2, m["frame"])
+            self.assertLess(tall, seen / 2, m["frame"])
+        for m in self.kept[2:]:
+            self.assertGreaterEqual(m["clearance"][0], 3, m["frame"])
+
+    def test_candidate_fixes_the_ball_but_costs_the_direct_view(self):
+        self.assertLessEqual(len(L.SECOND_ROW_CANDIDATE), 2)
+        changed = {(a["id"], key) for a, b in zip(LOTS, self.candidate_plan["lots"]) for key in L.KEYS if a[key] != b[key]}
+        self.assertEqual(changed, {(i, "height") for i in L.SECOND_ROW_CANDIDATE})
+        for m in self.candidate:
+            low, _, tall, seen = m["clearance"]
+            self.assertGreaterEqual(low, 4, m["frame"])
+            self.assertEqual(tall, seen, m["frame"])
+        kept_steps = {f: min(V.metrics(SPEC, LOTS, f, PATH)["steps"]) for f in (1, 81)}
+        cand_steps = {f: min(V.metrics(SPEC, self.candidate_plan["lots"], f, PATH)["steps"]) for f in (1, 81)}
+        for f in (1, 81):                            # second-row roofs merge in the opening of the film
+            self.assertLess(cand_steps[f], kept_steps[f] / 2, f)
+        for f in (173, 250, 279):                    # the far plane of the direct view narrows
+            before = V.far_plane(SPEC, LOTS, f, PATH)
+            after = V.far_plane(SPEC, self.candidate_plan["lots"], f, PATH)
+            self.assertLess(after, before * 0.9, f)
+
+    def test_stable_gap_and_planes_on_five_frames(self):
+        passage = [m["openings"]["passage"] for m in self.kept]
+        self.assertEqual(passage, [6, 8, 12, 13, 13])
+        self.assertEqual(min(passage), 6)
+        for m in self.kept:
+            rows = {}
+            for ident, n in m["front"] + m["far"]:
+                rows[ident // 10000 - 1] = rows.get(ident // 10000 - 1, 0) + n
+            self.assertEqual(sum(1 for n in rows.values() if n >= 20) + (m["sky"] >= 20), 6, m["frame"])
+        for m, want in zip(self.kept, (1.49, 2.14, 2.93, 3.04, 3.01)):
+            self.assertAlmostEqual(m["planes"], want, delta=0.01)
+
+    def test_quiet_place_around_the_accent_at_432(self):
+        last = self.kept[-1]
+        a = last["accent"]
+        self.assertEqual((a["kind"], a["id"], a["pixels"]), ("row1", 25001, 48))
+        self.assertAlmostEqual(a["free"], 5.7, delta=0.1)
+        self.assertEqual(last["quiet"], [(34903, 25001)])
+
+    def test_front_and_far_groups_at_432(self):
+        last = self.kept[-1]
+        self.assertEqual([i for i, _ in last["front"][:5]], [15002, 14904, 15003, 15001, 14903])
+        self.assertEqual([i for i, _ in last["far"][:3]], [34901, 25001, 24903])
+        self.assertTrue(all(i // 10000 >= 2 for i, _ in last["far"]))
+        self.assertGreater(last["sky"], 2000)
+
+    def test_direct_view_kept_at_115_and_173(self):
+        for f, row0, one in ((115, 0.683, 0.388), (173, 0.450, 0.369)):
+            m = V.metrics(SPEC, LOTS, f, PATH)
+            self.assertAlmostEqual(m["row0"], row0, delta=0.005, msg=f)
+            self.assertAlmostEqual(m["one_scale"], one, delta=0.005, msg=f)
+
+    def test_reverse_pass_on_five_frames(self):
+        backward = [V.screening_summary(SPEC, PLAN, f, PATH) for f in reversed(V.SCREENING)][::-1]
+        for a, b in zip(self.kept, backward):
+            for key in ("front", "far", "sky", "planes", "clearance", "openings", "slits"):
+                self.assertEqual(a[key], b[key], (a["frame"], key))
 
 
 def summary():

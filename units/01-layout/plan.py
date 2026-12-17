@@ -2,6 +2,7 @@
 
     python units/01-layout/plan.py [--variant 2] [--frames 115 250 279] [--street-z Z]
     python units/01-layout/plan.py --sphere      # city in the hero ball, rounds 2 and 3
+    python units/01-layout/plan.py --screening   # wider ball band of round 4, kept and candidate
 
 Top: plan with rows, cross streets, the street domain of 04, the row-0 passage and setback
 forecourts, the reflected view of the first and last panel frame and the line of sight to
@@ -40,15 +41,21 @@ SPHERE_COLOURS = {"row0": (120, 78, 50), "row1": (70, 80, 105), "deeper": (95, 1
                   "void": (230, 0, 200), "away": (255, 255, 255), "miss": (255, 255, 255)}
 
 
-def sphere(spec, view):
-    """Close-up frames of the sphere band for rounds 2 and 3, zoomed four times."""
+def sphere(spec, view, screening=False):
+    """Close-up frames of the sphere band, zoomed: rounds 2 and 3, or the wider band of round 4
+    with the kept plan and the candidate that was not applied."""
     layout, path = view.L, view.L.camera_path(spec)
-    plans = (("round 2", layout.plan(spec, setbacks=layout.ROUND2_SETBACKS)), ("round 3", layout.plan(spec)))
-    zoom, pad = 4, 18
+    if screening:
+        plans = (("round 3 kept", layout.plan(spec)), ("round 4 candidate", layout.plan(spec, lift=layout.SECOND_ROW_CANDIDATE)))
+        frames, band, zoom = view.SCREENING, view.SCREEN_BAND, 3
+    else:
+        plans = (("round 2", layout.plan(spec, setbacks=layout.ROUND2_SETBACKS)), ("round 3", layout.plan(spec)))
+        frames, band, zoom = view.CLOSEUP, view.SPHERE_BAND, 4
+    pad = 18
     out, cw, ch = [], 0, 0
     for r, (name, plan) in enumerate(plans):
-        for c, f in enumerate(view.CLOSEUP):
-            mirror = view.sphere_view(spec, plan["lots"], f, path=path)
+        for c, f in enumerate(frames):
+            mirror = view.sphere_view(spec, plan["lots"], f, band=band, path=path)
             cw, ch = len(mirror["cols"]) * zoom, len(mirror["rows"]) * zoom
             ox, oy = pad + c * (cw + pad), 30 + r * (ch + 40)
             for i, u in enumerate(mirror["cols"]):
@@ -57,7 +64,7 @@ def sphere(spec, view):
                     t = 0 if not hit or not hit[3] else max(0.0, min(1.0, (hit[3] - 55) / 280)) * 0.8
                     rgb = tuple(int(x + (235 - x) * t) for x in SPHERE_COLOURS[kind])
                     out.append(f'<rect x="{ox + i * zoom}" y="{oy + j * zoom}" width="{zoom}" height="{zoom}" fill="rgb{rgb}"/>')
-            if f == view.CLOSEUP[-1]:
+            if f == frames[-1]:
                 au = (view.ACCENT[0] - mirror["cols"][0]) * view.PIXELS[0] * zoom + ox
                 av = (view.ACCENT[1] - mirror["rows"][0]) * view.PIXELS[1] * zoom + oy
                 out.append(f'<circle cx="{au:.1f}" cy="{av:.1f}" r="{view.accent_clearance(mirror) * zoom:.1f}" '
@@ -66,9 +73,9 @@ def sphere(spec, view):
             out.append(f'<text x="{ox}" y="{oy + ch + 14}" font-size="12">{name} · {f}: row 0 {share.get("row0", 0):.0%}, '
                        f'row 1 {share.get("row1", 0):.0%}, deeper {share.get("deeper", 0):.0%}, sky {share.get("sky", 0):.0%}, '
                        f'void {share.get("void", 0):.1%}</text>')
-    width, height = pad + len(view.CLOSEUP) * (cw + pad), 30 + len(plans) * (ch + 40)
-    title = (f"hero ball, band u {view.SPHERE_BAND[0]}, v {view.SPHERE_BAND[1]} at {view.PIXELS[0]}x{view.PIXELS[1]}, x{zoom}; "
-             f"yellow: free radius around the accent {view.ACCENT} at {view.CLOSEUP[-1]}; diagram, not a render")
+    width, height = pad + len(frames) * (cw + pad), 30 + len(plans) * (ch + 40)
+    title = (f"hero ball, band u {band[0]}, v {band[1]} at {view.PIXELS[0]}x{view.PIXELS[1]}, x{zoom}; "
+             f"yellow: free radius around the accent {view.ACCENT} at {frames[-1]}; diagram, not a render")
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" font-family="sans-serif">'
             f'<rect width="{width}" height="{height}" fill="#fff"/><text x="{pad}" y="20" font-size="14">{title}</text>'
             + "".join(out) + "</svg>\n")
@@ -80,14 +87,16 @@ def main():
     parser.add_argument("--frames", type=int, nargs="+", default=[115, 250, 279])
     parser.add_argument("--street-z", type=float, default=None)
     parser.add_argument("--sphere", action="store_true")
+    parser.add_argument("--screening", action="store_true")
     args = parser.parse_args()
     spec = json.loads((ROOT / "spec" / "shot.json").read_text(encoding="utf8"))
     view = load(HERE / "view.py", "unit_01_view_plan")
-    if args.sphere:
+    if args.sphere or args.screening:
         target = ROOT / "build" / "01-layout"
         target.mkdir(parents=True, exist_ok=True)
-        (target / "sphere.svg").write_text(sphere(spec, view), encoding="utf8")
-        print(f"sphere band, rounds 2 and 3 -> {(target / 'sphere.svg').relative_to(ROOT)}")
+        name = target / ("screening.svg" if args.screening else "sphere.svg")
+        name.write_text(sphere(spec, view, screening=args.screening), encoding="utf8")
+        print(f"sphere band -> {name.relative_to(ROOT)}")
         return
     layout = view.L
     contract = load(ROOT / "core" / "contract.py", "unit_01_contract_plan")
