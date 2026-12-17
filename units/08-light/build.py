@@ -19,9 +19,14 @@ volume in finish and home with soft light instead of a higher exposure.
 * ``08_lamp_glow`` dim source inside the floor-lamp diffuser of 06 (home);
 * ``08_relief_side`` soft side light along the relief of 06 (home);
 * ``08_fabric_soft`` soft warm light on the sofa fabric (home);
-* ``08_tree_key`` light on the front of the crown; the only lamp the gold ball
-  reflects as a bright point (home);
-* ``08_tree_rim`` back light from the curtain side separating the branches (home).
+* ``08_tree_cold`` broad soft cold light on the crown from the window side (home);
+* ``08_tree_warm`` warmer narrow return toward the crown centre (home);
+* ``08_tree_floor`` warm return over the tree corner: a soft pool on the floor in
+  front of the tree, the surface that sets the median of the ball reflection (home);
+* ``08_tree_rim`` back light from the curtain side separating the branches (home);
+* ``08_ball_glint`` small disk aimed at the gold ball: the one point the ball
+  reflects; its power swells over frames 269-288 and settles before the glass
+  (keyed per frame, so pause and reverse show the same light) (home).
 
 ``build(ctx)`` creates only these lights and the pendant fixtures, links them to
 ``ctx["collection"]`` and never touches the camera, world, exposure, colour
@@ -70,13 +75,26 @@ EVENING = dict(rgb=(0.49, 0.69, 1.0), kelvin=11300.0, energy=228.0, location=(0.
 # far wall, the relief and the veneer scallop keep their own light.
 WARM_RETURN = dict(kelvin=2700.0, energy=63.0, location=(0.0, 1.30, 2.30), target=(0.0, 3.20, 0.0),
                    width=3.0, height=1.0, spread=70.0)
-FABRIC = dict(kelvin=2700.0, energy=18.0, location=(0.90, 1.55, 1.75), target=(0.90, 3.60, 0.37),
+FABRIC = dict(kelvin=2700.0, energy=17.0, location=(0.90, 1.55, 1.75), target=(0.90, 3.60, 0.37),
               width=1.6, height=0.9, spread=50.0)
-# The review probe used the harness lamp(), an area light: Cycles gives an area
-# 0.25 * P / A of radiance (on-axis intensity 0.25 * P) and a spot P / (4 * pi), so
-# its 83 W and 74 W equal spots of about 83 * pi and 74 * pi watts on the crown.
-TREE_KEY = dict(kelvin=3000.0, energy=260.0, location=(2.08, 1.54, 2.57), target=(3.65, 2.75, 1.35),
-                radius=0.08, cone=50.0, blend=0.8)
+# Round 4: the crown is filled by two soft disks instead of the round-3 key spot,
+# whose reflection competed with the ball glint. Broad soft light near the line of
+# sight reaches the gaps the camera sees. The gold ball mirrors the ceiling, the
+# floor in front of the tree, the window and the curtain; the floor sets the median
+# of its 14 px circle at frame 279, so a soft warm pool there lifts the ball without
+# a reflected panel. The review's 51 W and 44 W were starting values for its probe;
+# with the floor pool, the rim and the glint these powers give the crown level.
+TREE_COLD = dict(kelvin=8000.0, energy=14.0, location=(4.35, 1.40, 2.11), target=(3.70, 2.69, 1.16),
+                 diameter=1.22, spread=180.0)
+TREE_WARM = dict(kelvin=2700.0, energy=8.0, location=(2.72, 1.67, 2.05), target=(3.65, 2.75, 1.18),
+                 diameter=0.40, spread=180.0)
+TREE_FLOOR = dict(kelvin=2700.0, energy=36.0, location=(3.50, 1.30, 2.40), target=(3.40, 1.60, 0.0),
+                  width=1.6, height=1.0, spread=90.0)
+# One soft light movement on the ball: (frame, W) keys at 60 fps, smoothstep between
+# them, flat at every key (so 288, the pause and the reverse join without a kink),
+# constant before the first and after the last key (4 W before the glass at 342/343).
+BALL_GLINT = dict(kelvin=3000.0, location=(3.90, 1.55, 2.07), diameter=0.14,
+                  keys=((269, 3.0), (288, 14.0), (342, 4.0)))
 SITE = dict(kelvin=2700.0, energy=130.0, cone=60.0, blend=0.9, radius=0.012,
             bulb_radius=0.03, bulb_strength=5.5, socket=(0.018, 0.055),
             cord_radius=0.0035, mount=(0.035, 0.02))
@@ -221,11 +239,13 @@ def continuity(spec=None):
 def make_light(name, stages, kind, kelvin, energy, location, group, role, motivation,
                direction=None, target=None, x_hint=(1.0, 0.0, 0.0), size=None, spread=180.0,
                radius=None, cone=None, blend=None, glossy=True, shadow=True, transmission=False,
-               rgb=None):
+               rgb=None, shape="RECTANGLE", keys=None):
     """One light description. Angles in degrees; stored in radians like Blender.
 
     ``rgb`` overrides the Planckian colour (the evening sky is off the locus);
-    ``kelvin`` then records its correlated colour temperature.
+    ``kelvin`` then records its correlated colour temperature. An area light may be a
+    ``DISK`` (size = (diameter, diameter)). ``keys`` are (frame, watts) pairs of an
+    animated power; ``energy`` then holds the power at the hold frame.
     """
     if target is not None:
         direction = _norm(tuple(t - s for s, t in zip(location, target)))
@@ -235,13 +255,33 @@ def make_light(name, stages, kind, kelvin, energy, location, group, role, motiva
                 direction=direction, x_hint=tuple(x_hint), quaternion=quaternion(direction, x_hint),
                 group=group, role=role, motivation=motivation, visible_glossy=glossy, use_shadow=shadow,
                 visible_transmission=transmission)
+    if keys:
+        item["keys"] = tuple((int(f), float(w)) for f, w in sorted(keys))
     if kind == "AREA":
-        item.update(size=tuple(size), spread=math.radians(spread))
+        item.update(size=tuple(size), spread=math.radians(spread), shape=shape)
     else:
         item.update(radius=radius)
         if kind == "SPOT":
             item.update(spot_size=math.radians(cone), spot_blend=blend)
     return item
+
+
+def smoothstep(t):
+    t = min(max(t, 0.0), 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def energy_at(item, frame):
+    """Power of a light at a frame of the 60 fps timeline (1-432); static lights return energy."""
+    keys = item.get("keys")
+    if not keys:
+        return item["energy"]
+    if frame <= keys[0][0]:
+        return keys[0][1]
+    for (f0, w0), (f1, w1) in zip(keys, keys[1:]):
+        if frame <= f1:
+            return w0 + (w1 - w0) * smoothstep((frame - f0) / (f1 - f0))
+    return keys[-1][1]
 
 
 def light_configs(spec=None):
@@ -333,11 +373,30 @@ def light_configs(spec=None):
         target=FABRIC["target"], size=(FABRIC["width"], FABRIC["height"]), spread=FABRIC["spread"],
         glossy=False))
 
+    for key, name, role, motivation in (
+            (TREE_COLD, "08_tree_cold", "broad soft cold light on the crown",
+             "evening light from the right pane of the facade"),
+            (TREE_WARM, "08_tree_warm", "warmer narrow return toward the crown centre",
+             "the room's warm light coming back onto the branches")):
+        d = key["diameter"]
+        lights.append(make_light(
+            name, ("home",), "AREA", key["kelvin"], key["energy"], key["location"], "08_warm", role, motivation,
+            target=key["target"], size=(d, d), spread=key["spread"], glossy=False, shape="DISK"))
+
     lights.append(make_light(
-        "08_tree_key", ("home",), "SPOT", TREE_KEY["kelvin"], TREE_KEY["energy"], TREE_KEY["location"],
-        "08_warm", "light on the front of the crown", "ceiling spot toward the tree; its reflection is "
-        "the one bright point on the gold ball", target=TREE_KEY["target"], radius=TREE_KEY["radius"],
-        cone=TREE_KEY["cone"], blend=TREE_KEY["blend"]))
+        "08_tree_floor", ("home",), "AREA", TREE_FLOOR["kelvin"], TREE_FLOOR["energy"], TREE_FLOOR["location"],
+        "08_warm", "warm return over the tree corner", "the room's warm light pooling on the floor and the "
+        "presents in front of the tree", target=TREE_FLOOR["target"], size=(TREE_FLOOR["width"], TREE_FLOOR["height"]),
+        spread=TREE_FLOOR["spread"], glossy=False))
+
+    hero = tuple(c["hero"]["center"])
+    d = BALL_GLINT["diameter"]
+    hold = dict(BALL_GLINT["keys"]).get(288, BALL_GLINT["keys"][-1][1])
+    lights.append(make_light(
+        "08_ball_glint", ("home",), "AREA", BALL_GLINT["kelvin"], hold, BALL_GLINT["location"], "08_warm",
+        "point reflection on the gold ball", "small hidden disk aimed at the ball; its slow swell "
+        "around the hold draws the eye to the ball", target=hero, size=(d, d), shape="DISK",
+        keys=BALL_GLINT["keys"]))
 
     lights.append(make_light(
         "08_tree_rim", ("home",), "SPOT", TREE_RIM["kelvin"], TREE_RIM["energy"],
@@ -464,14 +523,14 @@ def build(ctx):
     stage = ctx["stage"]
     spec = ctx.get("spec")
     collection = ctx["collection"]
-    report = dict(stage=stage, objects=[], skipped=[], exposure=ctx.get("exposure"))
+    report = dict(stage=stage, objects=[], skipped=[], exposure=ctx.get("exposure"), animated=[])
     for item in plan(stage, spec):
         light = bpy.data.lights.new(item["name"], item["type"])
         light.energy = item["energy"]
         light.color = item["color"]
         light.use_shadow = item["use_shadow"]
         if item["type"] == "AREA":
-            light.shape = "RECTANGLE"
+            light.shape = item.get("shape", "RECTANGLE")
             light.size, light.size_y = item["size"]
             _optional(light, "spread", item["spread"], report["skipped"])
         else:
@@ -482,6 +541,18 @@ def build(ctx):
                 light.shadow_soft_size = item["radius"]
             else:
                 _optional(light, "radius", item["radius"], report["skipped"])
+        if item.get("keys"):
+            # One key per frame: exact power on every rendered frame, whatever the
+            # interpolation preferences; constant outside the keyed span.
+            if hasattr(light, "keyframe_insert"):
+                first, last = item["keys"][0][0], item["keys"][-1][0]
+                for frame in range(first, last + 1):
+                    light.energy = energy_at(item, frame)
+                    light.keyframe_insert(data_path="energy", frame=frame)
+                light.energy = item["energy"]
+                report["animated"].append(item["name"])
+            else:
+                report["skipped"].append("energy keys")
         obj = bpy.data.objects.new(item["name"], light)
         collection.objects.link(obj)
         obj.location = item["location"]

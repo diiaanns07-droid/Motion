@@ -152,9 +152,13 @@ def fake_bpy(modern=True):
         def get(self, name):
             return next((m for m in self.made if m.name == name), None)
 
+    def key(self, data_path, frame):
+        assert data_path == "energy", data_path          # only the light power is animated
+        self._values.setdefault("keys_", []).append((frame, getattr(self, data_path)))
+
     def make_light(name, kind):
         assert kind in kinds, kind
-        cls = type("Fake%sLight" % kind.title(), (Strict,), {"ALLOWED": kinds[kind]})
+        cls = type("Fake%sLight" % kind.title(), (Strict,), {"ALLOWED": kinds[kind], "keyframe_insert": key})
         return cls(name=name, type=kind)
 
     class Data:
@@ -259,9 +263,11 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(light.fixtures("shell", SPEC), light.fixtures("drawing", SPEC))
         self.assertEqual(sorted(by["finish"]), ["08_console_glow", "08_cove_niche", "08_fill_evening",
                                                 "08_fill_terrace", "08_spot_veneer", "08_warm_return"])
+        # Round 4: the crown key spot gives way to two soft crown disks, a warm pool in
+        # front of the tree and the ball glint (its reflection competed with the glint).
         self.assertEqual(sorted(set(by["home"]) - set(by["finish"])),
-                         ["08_fabric_soft", "08_lamp_glow", "08_relief_side", "08_spot_table", "08_tree_key",
-                          "08_tree_rim"])
+                         ["08_ball_glint", "08_fabric_soft", "08_lamp_glow", "08_relief_side", "08_spot_table",
+                          "08_tree_cold", "08_tree_floor", "08_tree_rim", "08_tree_warm"])
         for name in ("08_cove_niche", "08_spot_veneer", "08_console_glow", "08_fill_evening", "08_warm_return"):
             self.assertEqual(by["finish"][name], by["home"][name])
         evening = by["home"]["08_fill_evening"]
@@ -270,8 +276,9 @@ class PlanTests(unittest.TestCase):
         lo, hi = light.WARM_KELVIN
         for stage in STATES:
             for item in by[stage].values():
-                if item["name"] not in ("08_fill_terrace", "08_fill_evening"):
+                if item["name"] not in ("08_fill_terrace", "08_fill_evening", "08_tree_cold"):
                     self.assertTrue(lo <= item["kelvin"] <= hi, item["name"])
+        self.assertGreater(by["home"]["08_tree_cold"]["kelvin"], 6500, "the window side stays cold")
 
     def test_review_start_probe(self):
         by = {i["name"]: i for i in light.plan("home", SPEC)}
@@ -299,8 +306,8 @@ class PlanTests(unittest.TestCase):
                 self.assertTrue(row["under_soffit"], row)
                 self.assertEqual(row["inside"], 0.0, row)
                 self.assertEqual(row["blocked"], 0.0, row)
-                if row["name"] in ("08_tree_key", "08_tree_rim", "08_fill_evening", "08_warm_return",
-                                   "08_fabric_soft"):
+                if row["name"] in ("08_tree_cold", "08_tree_warm", "08_tree_floor", "08_ball_glint", "08_tree_rim",
+                                   "08_fill_evening", "08_warm_return", "08_fabric_soft"):
                     self.assertGreater(row["pairs"], 0, row["name"])
         for stage in light.BARE_STAGES:
             for part in light.fixtures(stage, SPEC):
@@ -473,7 +480,17 @@ class ExposureTests(unittest.TestCase):
         (tx, ty), top = CONT["table"]["center_xy"], CONT["table"]["top_z"]
         pool = check.probe("home", (tx, ty, top), (0, 0, 1), card=check.GREY_CARD)
         beside = check.probe("home", (tx + 1.0, ty + 0.2, top), (0, 0, 1), card=check.GREY_CARD)
-        self.assertGreater(pool, 2 * beside, "local pool on the coffee table")
+        # Round 4 lights the floor in front of the tree so the ball mirrors it; the round-2
+        # sample 1 m toward the tree now lies in that pool (2x there until round 3). The table
+        # keeps its own light and its contrast on the other sides, and reads 1.5x toward the tree.
+        self.assertGreater(pool, 1.5 * beside, "local pool on the coffee table")
+        before = check.probe("home", (tx, ty, top), (0, 0, 1), "r3", card=check.GREY_CARD)
+        self.assertLess(abs(pool / before - 1), 0.1, "the table keeps its round-3 light")
+        for dx, dy in ((-1.0, -0.2), (0.0, -1.0), (0.2, 0.85)):
+            side = (tx + dx, ty + dy, top)
+            now = pool / check.probe("home", side, (0, 0, 1), card=check.GREY_CARD)
+            was = before / check.probe("home", side, (0, 0, 1), "r3", card=check.GREY_CARD)
+            self.assertGreaterEqual(now, 0.95 * was, side)
         for x, _, z in light.SITE_PENDANTS:
             under = lum("shell", (x, light.SITE_PENDANTS[0][1], 0.0), (0, 0, 1), "floor")
             aside = lum("shell", (x + 1.2, light.SITE_PENDANTS[0][1], 0.0), (0, 0, 1), "floor")
@@ -506,12 +523,13 @@ class ExposureTests(unittest.TestCase):
 
 class HighlightTests(unittest.TestCase):
     def test_single_bright_point_on_the_ball(self):
-        # Round 3: the crown key makes the one point (also the response at 352); the lamp bulb
-        # drops to 12 W so the 06 diffuser does not clip, and the ball reflects that diffuser.
+        # Round 4: the small ball glint makes the one point (also the response at 352); the
+        # round-3 crown key is gone so two highlights never compete. The lamp bulb stays at
+        # 12 W so the 06 diffuser does not clip, and the ball reflects that diffuser.
         points = [h["name"] for h in check.ball_highlights() if h["point"]]
-        self.assertEqual(points, ["08_tree_key"])
+        self.assertEqual(points, ["08_ball_glint"])
         for h in check.ball_highlights():
-            if h["name"] == "08_tree_key":
+            if h["name"] == "08_ball_glint":
                 self.assertTrue(h["frames"], "the highlight must face the camera in home frames")
             if h["name"] == "08_lamp_glow":
                 self.assertFalse(h["glossy"])
@@ -595,6 +613,10 @@ class Round3Tests(unittest.TestCase):
 
     def test_probe_lamps_are_built_in_without_more_exposure(self):
         by = {i["name"]: i for i in light.plan("home", SPEC)}
+        # Round 4 replaced the round-3 key by the crown disks; its conversion is kept on the
+        # round-3 reconstruction that lightcheck compares against.
+        self.assertNotIn("08_tree_key", by)
+        by.update((i["name"], i) for i in check.round3_plan("home") if i["name"] == "08_tree_key")
         self.assertEqual(by["08_tree_key"]["location"], (2.08, 1.54, 2.57))
         self.assertEqual(by["08_tree_rim"]["location"], (4.61, 3.61, 2.53))
         evening = by["08_fill_evening"]
@@ -619,7 +641,9 @@ class Round3Tests(unittest.TestCase):
         self.assertGreater(r2["tree_deep"], 0.6, "the model reproduces the dark round-2 crown")
 
     def test_two_soft_light_combinations(self):
-        v = check.soft_light_variants(tree_step=8)
+        # The round-3 choice is checked on the round-3 plan: round 4 adds light around the
+        # ball, so there the evening fill is no longer the only lamp that opens it.
+        v = check.soft_light_variants(tree_step=8, base="r3")
         s1, s2, both = (v[k] for k in ("S1 evening front + raking 69 W", "S2 raking 69 W + warm return",
                                        "S1+S2 (chosen)"))
         self.assertGreater(s1["ball_median"], 3 * s2["ball_median"], "only the evening light opens the ball")
@@ -642,17 +666,17 @@ class Round3Tests(unittest.TestCase):
     def test_continuation_reflection_shows_the_city_and_one_point(self):
         audit = {r["frame"]: r for r in check.closeup_audit(frames=(342, 352, 432))}
         for f, row in audit.items():
-            self.assertEqual(row["lamps"], {}, f"no lamp panel in the ball at {f}")
+            self.assertLessEqual(set(row["lamps"]), {"08_ball_glint"}, f"no lamp panel in the ball at {f}")
             self.assertGreater(row["window"], 0.05, "the window (city) stays in the reflection")
             self.assertLess(row["brightest"], check.AGX_WHITE_LOW)
         hero = tuple(CONT["hero"]["center"])
         for f in (342, 352, 432):
             (name, u, v), = check.key_highlight(f)
-            self.assertEqual(name, "08_tree_key")
+            self.assertEqual(name, "08_ball_glint")      # round 4: the glint replaces the key's point
             cx, cy = check.project_px(f, hero)
             self.assertLess(math.hypot(u * check.WIDTH - cx, v * check.HEIGHT - cy), audit[f]["disc_px"])
         size = check.highlight_size(432)
-        self.assertLess(size["08_tree_key"], 6.0, "one local highlight, not a panel")
+        self.assertLess(size["08_ball_glint"], 7.0, "one local highlight, not a panel")
         (_, u, v), = check.key_highlight(432)
         self.assertGreater(math.hypot((u - check.LOCAL_ACCENT[0]) * check.WIDTH,
                                       (v - check.LOCAL_ACCENT[1]) * check.HEIGHT), 60.0)
@@ -737,6 +761,68 @@ class Round3Tests(unittest.TestCase):
         self.assertEqual(SPEC.get("seed"), 1729)
 
 
+class Round4Tests(unittest.TestCase):
+    """Calculated checks of round 4: the ball out of the shadow at 269-288 without exposure."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cal = check.crown_dark_threshold(step=6)
+        cls.variants = check.needle_fill_variants(threshold=cls.cal["T"], step=6)
+
+    def test_glint_movement_is_frame_based_and_smooth(self):
+        glint = {i["name"]: i for i in light.plan("home", SPEC)}["08_ball_glint"]
+        e = lambda f: light.energy_at(glint, f)
+        self.assertEqual([e(f) for f in (1, 268, 269)], [3.0, 3.0, 3.0])
+        self.assertEqual(e(288), 14.0)
+        self.assertTrue(all(e(f) == 4.0 for f in range(342, check.CLOSEUP["last"] + 1)), "settled before the glass")
+        self.assertGreater(e(288), max(e(287), e(289)), "the peak is the hold")
+        self.assertLess(abs(e(289) - e(288)), 0.02)
+        self.assertLess(abs(e(288) - e(287)), 0.1)
+        steps = [abs(e(f + 1) - e(f)) for f in range(1, check.CLOSEUP["last"])]
+        self.assertLess(max(steps), 1.0, "one soft movement, no flash")
+        self.assertEqual(check.glint_curve()["08_ball_glint"][287], (288, 14.0))
+        self.assertTrue(glint["visible_glossy"])
+        self.assertEqual(glint["shape"], "DISK")
+        self.assertAlmostEqual(glint["size"][0], 0.14)
+
+    def test_variant_b_lifts_the_ball_at_an_equal_crown(self):
+        r3, a, b = (self.variants[k] for k in ("round 3", "A key 320 W cone 70, rim 380 W", "B chosen"))
+        self.assertLess(abs(b["dark_share"] - a["dark_share"]), 0.08)
+        self.assertTrue(0.33 <= b["dark_share"] <= 0.50, b["dark_share"])        # estimate, review aims 37-45 %
+        self.assertGreater(r3["dark_share"], b["dark_share"] + 0.10)
+        self.assertGreater(b["ball_room"], 1.25 * a["ball_room"], "B lights what the ball reflects")
+        self.assertGreater(math.log2(b["ball_room"] / r3["ball_room"]), 0.5)
+        self.assertLess(abs(math.log2(b["sofa"] / r3["sofa"])), 0.1, "the sofa keeps its light")
+        self.assertLess(b["wall"], 1.06 * r3["wall"], "the wall keeps its light")
+        self.assertGreater(b["warm"], 0.6)
+
+    def test_ball_shows_one_point_and_no_panels(self):
+        for row in check.closeup_audit(frames=(279, 288, 342, 352, 432)):
+            self.assertLessEqual(set(row["lamps"]), {"08_ball_glint"}, row["frame"])
+            for info in row["lamps"].values():
+                self.assertLess(info["px"], 0.02 * math.pi * row["disc_px"] ** 2)
+            self.assertEqual([n for n, _, _ in check.key_highlight(row["frame"])], ["08_ball_glint"])
+        for f in (279, 288):
+            self.assertLess(check.highlight_size(f)["08_ball_glint"], 1.5, "a point on the ball at the hold")
+        for item in light.plan("home", SPEC):
+            if item["type"] == "AREA" and item["name"] not in ("08_ball_glint", "08_cove_niche", "08_console_glow"):
+                self.assertFalse(item["visible_glossy"], item["name"])
+
+    def test_ball_room_part_rises_at_the_hold(self):
+        for f in (279, 288):
+            before, after = check.ball_split(f, "r3", radius_px=13), check.ball_split(f, check.CURRENT, radius_px=13)
+            self.assertGreater(math.log2(after["room_median"] / before["room_median"]), 0.4, f)
+            self.assertGreaterEqual(after["median"], before["median"])
+
+    def test_round3_reconstruction_matches_the_previous_plan(self):
+        by = {i["name"]: i for i in check.round3_plan("home")}
+        self.assertEqual(by["08_tree_key"]["energy"], 260.0)
+        self.assertEqual(by["08_fabric_soft"]["energy"], 18.0)
+        self.assertFalse(set(by) & set(check.ROUND4_LAMPS))
+        for stage in ("shell", "drawing", "finish"):
+            self.assertEqual(check.round3_plan(stage), light.plan(stage, SPEC))
+
+
 # ---------------------------------------------------------------- Blender interface
 
 class BuildTests(unittest.TestCase):
@@ -748,6 +834,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(report["objects"], [i["name"] for i in planned] + [p["name"] for p in parts])
             self.assertEqual(report["skipped"], [])
             self.assertEqual(report["exposure"], -1.05)
+            self.assertEqual(report["animated"], ["08_ball_glint"] if stage == "home" else [])
             self.assertEqual(collection.linked, bpy.data.objects.made)
             for obj, item in zip(collection.linked, planned):
                 data = obj.data
@@ -763,11 +850,19 @@ class BuildTests(unittest.TestCase):
                 self.assertEqual(obj["08_kelvin"], item["kelvin"])
                 if item["type"] == "AREA":
                     self.assertEqual((data.shape, data.size, data.size_y, data.spread),
-                                     ("RECTANGLE", *item["size"], item["spread"]))
+                                     (item.get("shape", "RECTANGLE"), *item["size"], item["spread"]))
                 else:
                     self.assertEqual(data.shadow_soft_size, item["radius"])
                     if item["type"] == "SPOT":
                         self.assertEqual((data.spot_size, data.spot_blend), (item["spot_size"], item["spot_blend"]))
+                keys = data._values.get("keys_", [])
+                if item.get("keys"):
+                    first, last = item["keys"][0][0], item["keys"][-1][0]
+                    self.assertEqual([f for f, _ in keys], list(range(first, last + 1)))
+                    for f, w in keys:
+                        self.assertAlmostEqual(w, light.energy_at(item, f), places=9)
+                else:
+                    self.assertEqual(keys, [], item["name"])
             meshes = collection.linked[len(planned):]
             self.assertEqual([m.data.name for m in meshes], [p["name"] for p in parts])
             for obj, part in zip(meshes, parts):
