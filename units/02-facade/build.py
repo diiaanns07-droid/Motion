@@ -24,7 +24,13 @@ CORE_WIDTH = 0.065   # task 02: opaque core on every axis
 CLEAR = 0.0002       # gap between separate parts: no shared or coincident faces
 LIP_SEGMENTS = 6     # half circle of a gasket lip, see NOTES.md
 EDGE_DESIGNS = {
-    # radius of the cap edge, flat rib between groove and edge, strip angles of the quarter round (deg).
+    # Corner of the cap between the street face and its side: size along both (m), flat rib between
+    # groove and corner (m), vertex angles of the quarter turn (deg). Two angles make one flat facet.
+    # Round 4: one flat 45 degree facet across the 6 x 6 mm corner of round 3, 8.5 mm wide. It
+    # mirrors light that rakes along the facade as a steady band of 2.2-3.6 px at 960 in the
+    # crossings, where R6 drew a line of 0.25 px, and stays dark under frontal light and the car;
+    # one strip per side instead of 20 (NOTES.md, Round 4).
+    "facet": (0.006, 0.001, (0, 90)),
     # Round 3: R6 with even 5 degree strips and 2 degree support strips at both ends. The shading
     # normal turns at one rate across the round, without the weak spots of the wide 12-15 degree
     # strips, and the weakest car highlight is twice as wide, so 8 samples per pixel flicker less
@@ -34,7 +40,8 @@ EDGE_DESIGNS = {
     "chamfer": (0.005, 0.002, (0, 90)),                                 # flat 45 degree facet of round 1
 }
 EDGE_MODES = tuple(EDGE_DESIGNS)
-CAP_EDGE, CAP_RIB, EDGE_ANGLES = EDGE_DESIGNS["satin"]   # what build(ctx) renders
+EDGE_DEFAULT = "facet"                                   # what build(ctx) renders
+CAP_EDGE, CAP_RIB, EDGE_ANGLES = EDGE_DESIGNS[EDGE_DEFAULT]
 CAP_GROOVE = 0.005   # 90 degree V groove: two facets, darkened by a double reflection
 GASKET_REVEAL = 0.006  # outer gasket beyond the 85 mm cap: >= 2 px at 960 on the near side, and on
                        # both sides in a frontal view; an oblique view hides the far one behind the cap
@@ -127,15 +134,15 @@ def mullion_profile(s):
     return _chamfer(loop, {0: .001, 2: .001, 3: .001, 5: .003, 6: .003, 8: .001, 9: .001, 11: .001})
 
 
-def _cap(s, edge="satin"):
+def _cap(s, edge=EDGE_DEFAULT):
     """Pressure cap in (u, y): loop and one label per edge, edge k runs from point k to k + 1.
 
-    Across the 85 mm street face: a V groove, a 1 mm rib and a 6 mm satin
-    quarter round on each side. The round is smooth shaded, so the reflected
-    direction sweeps continuously over 90 degrees and a highlight slides
-    instead of switching on and off. The 2 degree strips at both ends act as
-    support segments; EDGE_DESIGNS keeps the round 2 edge and the flat chamfer
-    for the comparisons in NOTES.md.
+    Across the 85 mm street face: a V groove, a 1 mm rib and a 6 x 6 mm corner
+    on each side, then the side face toward the bay. Round 4 corner: one flat
+    45 degree facet ("facet"), so the whole strip keeps one normal and mirrors
+    one direction along the facade. A corner of several strips is a round
+    ("edge", smooth shaded); EDGE_DESIGNS keeps the R6 round of round 3, the
+    round 2 edge and the chamfer of round 1 for the comparisons in NOTES.md.
     """
     if edge not in EDGE_DESIGNS:
         raise ValueError("edge must be one of %s" % (EDGE_MODES,))
@@ -148,7 +155,7 @@ def _cap(s, edge="satin"):
     for a in angles[1:]:
         t = math.radians(a)
         half.append((p - r + r * math.sin(t), f + r - r * math.cos(t)))
-    tags += ["edge"] * (len(angles) - 1)
+    tags += ["facet" if len(angles) == 2 else "edge"] * (len(angles) - 1)
     half += [(p, i - 0.001), (p - 0.001, i)]
     tags += ["side", "corner"]
     loop = half + [(-u, y) for u, y in reversed(half)]
@@ -156,7 +163,7 @@ def _cap(s, edge="satin"):
     return loop, labels
 
 
-def cap_profile(s, edge="satin"):
+def cap_profile(s, edge=EDGE_DEFAULT):
     return _cap(s, edge)[0]
 
 
@@ -278,7 +285,7 @@ def _part(name, obj, pivot, role, material, orient, mesh, smooth=None, labels=No
             "labels": labels, "closed": closed}
 
 
-def _post(s, i, e, edge="satin"):
+def _post(s, i, e, edge=EDGE_DEFAULT):
     obj, pivot, m = "%spost%d" % (PREFIX, i), (e, 0.0, 0.0), s["mirror"]
 
     def place(u, y, z):
@@ -292,7 +299,7 @@ def _post(s, i, e, edge="satin"):
                    _prism(mullion_profile(s), zb, m - zb, place)),
              _part(obj + "_cap", obj + "_cap", pivot, "cap", "aluminum", "v",
                    _prism(loop, cb, m - cb, place),
-                   smooth=[len(EDGE_DESIGNS[edge][2]) > 2 and t == "edge" for t in side], labels=side)]
+                   smooth=[t == "edge" for t in side], labels=side)]
     for side, tag in ((1, "r"), (-1, "l")):
         for band, face in ((s["gasket_out"], "out"), (s["gasket_in"], "in")):
             loop = _ccw([(side * a, b) for a, b in gasket_profile(s, band)])
@@ -355,12 +362,13 @@ def _bay(s, i, a, b, glass="optical"):
     return parts
 
 
-def facade_parts(spec, glass="optical", edge="satin"):
+def facade_parts(spec, glass="optical", edge=EDGE_DEFAULT):
     """Every part of the facade in world coordinates.
 
     glass="optical": two open planes per bay, the rendering mode.
     glass="section": closed 8 | 16 | 8 mm panes, every part a closed solid.
-    edge="satin_r2" and "chamfer" only reproduce the variants compared in NOTES.md.
+    edge: the cap corner that build(ctx) renders is EDGE_DEFAULT; "satin" (round 3),
+    "satin_r2" and "chamfer" only reproduce the variants compared in NOTES.md.
     """
     if glass not in GLASS_MODES:
         raise ValueError("glass must be one of %s" % (GLASS_MODES,))

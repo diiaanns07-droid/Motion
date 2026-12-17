@@ -2,7 +2,8 @@
 
 Mesh checks, contact distances, the contract camera, a small ray tracer with
 refraction through closed panes and straight passage through optical planes,
-an exact plan-section visibility analysis, Blender-style split normals, a
+an exact plan-section visibility analysis with mirror rays in plan,
+Blender-style split normals, a
 thin-plate model of the material 07 glass response, the round 3 close-up
 camera with its near clip and the mirror ball, and a minimal bpy stand-in
 for build(ctx). Standard library only. None of this is a substitute for a
@@ -496,6 +497,24 @@ class Plan:
             hits.sort(key=lambda h: h[0])
             out.append((x0, x1, hits))
         return out
+
+    def ray(self, o, d, skip=None):
+        """First segment of the slice that the ray o + t d (t > 0) meets in plan: (t, segment) or
+        None. `skip` is the (part, face index) the ray leaves, for example a mirror direction."""
+        best = None
+        for seg in self.segs:
+            if skip is not None and seg[2] is skip[0] and seg[3] == skip[1]:
+                continue
+            (px, py), (qx, qy) = seg[0], seg[1]
+            ex, ey = qx - px, qy - py
+            den = d[0] * ey - d[1] * ex
+            if den == 0:
+                continue
+            t = ((px - o[0]) * ey - (py - o[1]) * ex) / den
+            s = ((px - o[0]) * d[1] - (py - o[1]) * d[0]) / den
+            if t > 1e-9 and 0 <= s <= 1 and (best is None or t < best[0]):
+                best = (t, seg)
+        return best
 
 
 def classify(hits):

@@ -7,8 +7,12 @@ through every open bay, measure the cap edge, groove and gasket in pixels and
 compare the satin edge with the flat chamfer it replaced. Round 3 adds the
 car highlight on the cap edge against the round 2 edge, the close-up camera
 through both optical planes with clip_start 0.012 in both directions, and the
-facade seen from the room in the mirror ball. These are measurements of the
-geometry and the contract camera, not a render.
+facade seen from the room in the mirror ball. Round 4 replaces the R6 round of
+the cap corner by one flat 45 degree facet and compares both in the same frames,
+camera, roughness and sampling: what every visible strip mirrors in 76-86,
+139-150 and 202-213, the facet width, raking and frontal light, the outline
+and mask boundaries, the close-up 340-345 and the ball at 432. These are
+measurements of the geometry and the contract camera, not a render.
 """
 import ast
 import bisect
@@ -46,6 +50,19 @@ PLAN = qa.Plan(PARTS, Z_SLICE)
 STREET = (SPEC.get("continuity") or {}).get("street") or {   # values of main 2d59ba5 for an older spec
     "car_x_frame1": -15.5, "speed_kmh": 20.0, "direction": 1, "lane_y": -24.25, "road_z": -0.45}
 METRICS = {}
+CORNER = ("edge", "facet")   # cap corner labels: strips of a round ("edge") or one flat facet
+BEFORE = "satin"            # round 3 corner, the reference of round 4
+_DESIGNS = {}
+
+
+def design(edge):
+    """Parts and plan of an edge design at Z_SLICE; the default design is the build itself."""
+    if edge == BUILD.EDGE_DEFAULT:
+        return PARTS, PLAN
+    if edge not in _DESIGNS:
+        parts = BUILD.facade_parts(SPEC, edge=edge)
+        _DESIGNS[edge] = (parts, qa.Plan(parts, Z_SLICE))
+    return _DESIGNS[edge]
 
 
 def by_role(parts, *roles):
@@ -171,9 +188,8 @@ def mirror_point(frame, cap, normals, fi, cam, target, iv):
 
 
 def edge_study(edge):
-    """Car glints on the street face of every cap, and the directions its visible edge reflects."""
-    parts = PARTS if edge == "satin" else BUILD.facade_parts(SPEC, edge=edge)
-    plan = PLAN if edge == "satin" else qa.Plan(parts, Z_SLICE)
+    """Car glints on the street face of every cap, and the directions its visible corner reflects."""
+    parts, plan = design(edge)
     glints, fans, cosines = {}, [], []
     for cap in by_role(parts, "cap"):
         e, normals = cap["pivot"][0], qa.corner_normals(cap)
@@ -186,7 +202,7 @@ def edge_study(edge):
             for x0, x1, hits in iv:
                 if hits and 0 <= qa.screen(f, (x0 + x1) / 2, 1) <= 1:
                     _, P, seg = hits[0]
-                    if seg[2] is cap and cap["labels"][seg[3]] == "edge":
+                    if seg[2] is cap and cap["labels"][seg[3]] in CORNER:
                         n = shading_normal(cap, normals, seg[3], P)
                         d = qa.unit((P[0] - cam[0], P[1] - cam[1], 0.0))
                         dn = qa.dot(d, n)
@@ -196,7 +212,7 @@ def edge_study(edge):
                 fans.append(max(v[0] for v in vals) - min(v[0] for v in vals))
                 cosines.append(min(v[1] for v in vals))
             for fi, tag in enumerate(cap["labels"]):
-                if tag in ("edge", "rib", "face"):
+                if tag in CORNER + ("rib", "face"):
                     hit = mirror_point(f, cap, normals, fi, cam, car(f), iv)
                     if hit:
                         glints.setdefault((e, f), set()).add(hit)
@@ -216,18 +232,22 @@ def ggx(cos_h):
 SEEDS = tuple(range(1729, 1735))   # seed 1729 of the brief and five more for a stable statistic
 
 
-def highlight(parts, plan, frame, e, width, sub=48, spp=8, seeds=SEEDS):
-    """The car highlight on the visible cap edge around post e along the image row at camera
-    height, in pixels at peak intensity: (reference from `sub` stratified samples per pixel,
-    [estimate from `spp` jittered samples per pixel for each seed]); the pattern of a pixel is
-    the same in every frame, as Cycles samples with use_animated_seed off. Visibility is exact
+def corner_sampler(parts, plan, frame, e, width, toward=None, shadow=False):
+    """(value, first column, last column): value(col) is the highlight, relative to its GGX peak,
+    on the corner of the cap around post e at the sub-pixel column col of the image row at camera
+    height. toward(p) is the unit vector from p to the light, the passing car's headlights when
+    None; with shadow the light must reach p in plan past every other part. Visibility is exact
     (plan analysis), every sample takes the hit of its own ray, shading normals are Blender's
     split normals interpolated across each strip."""
     cap = next(p for p in by_role(parts, "cap") if p["pivot"][0] == e)
     normals = qa.corner_normals(cap)
     x, y, z, shift = qa.contract.pose(frame)
-    cx, cy = car(frame)
-    light = (cx, cy, STREET["road_z"] + HEADLIGHT)
+    if toward is None:
+        cx, cy = car(frame)
+        light = (cx, cy, STREET["road_z"] + HEADLIGHT)
+
+        def toward(p):
+            return qa.unit(qa.sub(light, p))
     iv = plan.intervals((x, y), e - 0.1, e + 0.1)
     starts = [a for a, _, _ in iv]
 
@@ -237,7 +257,7 @@ def highlight(parts, plan, frame, e, width, sub=48, spp=8, seeds=SEEDS):
         if k < 0 or xi > iv[k][1] or not iv[k][2]:
             return 0.0
         seg = iv[k][2][0][2]
-        if seg[2] is not cap or cap["labels"][seg[3]] != "edge":
+        if seg[2] is not cap or cap["labels"][seg[3]] not in CORNER:
             return 0.0
         (ax, ay), (bx, by) = seg[0], seg[1]          # the hit of this sample's own ray, not of the
         dx, dy, ex, ey = xi - x, -y, bx - ax, by - ay   # interval's middle ray
@@ -245,11 +265,23 @@ def highlight(parts, plan, frame, e, width, sub=48, spp=8, seeds=SEEDS):
         px, py = x + t * dx, y + t * dy
         n = shading_normal(cap, normals, seg[3], (px, py))
         p = (px, py, z)
-        v, l = qa.unit(qa.sub((x, y, z), p)), qa.unit(qa.sub(light, p))
+        v, l = qa.unit(qa.sub((x, y, z), p)), toward(p)
         if qa.dot(n, v) <= 0:
+            return 0.0
+        if shadow and (qa.dot(n, l) <= 0 or plan.ray((px, py), qa.unit((l[0], l[1], 0.0)), (cap, seg[3]))):
             return 0.0
         return ggx(max(-1.0, min(1.0, qa.dot(n, qa.unit((v[0] + l[0], v[1] + l[1], v[2] + l[2]))))))
     lo, hi = int(qa.screen(frame, e - 0.06, width)), int(qa.screen(frame, e + 0.06, width)) + 1
+    return value, lo, hi
+
+
+def highlight(parts, plan, frame, e, width, sub=48, spp=8, seeds=SEEDS, toward=None, shadow=False):
+    """The highlight on the visible cap corner around post e along the image row at camera
+    height, in pixels at peak intensity: (reference from `sub` stratified samples per pixel,
+    [estimate from `spp` jittered samples per pixel for each seed]); the pattern of a pixel is
+    the same in every frame, as Cycles samples with use_animated_seed off. The light is the
+    passing car unless `toward` is given (corner_sampler)."""
+    value, lo, hi = corner_sampler(parts, plan, frame, e, width, toward, shadow)
     ref, est = 0.0, [0.0] * len(seeds)
     for c in range(lo, hi + 1):
         ref += sum(value(c + (k + 0.5) / sub) for k in range(sub)) / sub
@@ -271,8 +303,7 @@ def flicker(edge, width):
     the reference highlight relative to its value (a jump the geometry itself makes), the rms of
     the frame-to-frame change of the 8-sample error (flicker of the estimate) with its 95th
     percentile, the weakest highlight, and the reference at the crossing frames."""
-    parts = PARTS if edge == "satin" else BUILD.facade_parts(SPEC, edge=edge)
-    plan = PLAN if edge == "satin" else qa.Plan(parts, Z_SLICE)
+    parts, plan = design(edge)
     floor = 0.1 * width / 960
     jump, steps, low, rows = (0.0, 0), [], math.inf, {}
     for e, frames in crossing_windows():
@@ -395,6 +426,169 @@ def through_planes(eye, target, eta, ys):
         det = j11 * j22 - j12 * j21
         a, b = a - (fx * j22 - fz * j12) / det, b - (j11 * fz - j21 * fx) / det
     return qa.unit((a, 1.0, b))
+
+
+# Round 4: the cap corner. The R6 round of round 3 (BEFORE) against the flat 45 degree facet that
+# replaces it, in the same frames, camera, roughness and sampling.
+
+RAKE = 85.0           # deg from -Y: a light that rakes along the facade, 5 deg in front of its plane
+PROBE = (81, 144, 208)
+
+
+def windows():
+    """(post, frames) of the task: 76-86, 139-150 and 202-213 with the post each one crosses."""
+    for frames in (range(76, 87), range(139, 151), range(202, 214)):
+        mid = frames[len(frames) // 2]
+        yield min(EDGES[1:-1], key=lambda x: abs(screen_x(mid, x) - 0.5)), frames
+
+
+def near_side(frame, e):
+    return "L" if qa.contract.pose(frame)[0] < e else "R"
+
+
+def from_azimuth(deg):
+    """toward(p) of a distant horizontal light at deg from -Y (the street), positive toward +X."""
+    a = math.radians(deg)
+    d = (math.sin(a), -math.cos(a), 0.0)
+    return lambda p: d
+
+
+def mirror_class(plan, P, r, own):
+    """What the mirror direction r of a metal strip at P meets first in plan: 'room' through a pane
+    at a plate reflectance below 0.3 (the view beside the post), 'pane' at grazing incidence (the
+    street mirrored by the next pane), 'facade' (an opaque part of 02) or 'street'."""
+    hit = plan.ray(P, r, own)
+    if hit is None:
+        return "street" if r[1] < 0 else "room"
+    if hit[1][2]["role"] == "glass":
+        return "room" if qa.plate(abs(r[1]) / math.hypot(r[0], r[1])) < 0.3 else "pane"
+    return "facade"
+
+
+def outline(edge, frame, e, width=960):
+    """What every visible element around post e shows at the camera row: {(side, label, class): px}.
+    Metal strips by mirror_class of their mirror direction (smooth strips in pieces of 1/20 px),
+    gaskets and seals 'black', glass 'through', the mullion core 'core'."""
+    parts, plan = design(edge)
+    x, y, _, _ = qa.contract.pose(frame)
+    axis, normals, out = qa.screen(frame, e, width), {}, {}
+    for x0, x1, hits in plan.intervals((x, y), e - 0.1, e + 0.1, extra=(e,)):
+        c0, c1 = qa.screen(frame, x0, width), qa.screen(frame, x1, width)
+        if not hits or c1 <= 0 or c0 >= width:
+            continue
+        seg = hits[0][2]
+        part, fi = seg[2], seg[3]
+        side = "L" if c0 + c1 < 2 * axis else "R"
+        if part["role"] != "cap":
+            cls = {"glass": "through", "gasket": "black", "seal": "black"}.get(part["role"], part["role"])
+            key = (side, label(hits), cls)
+            out[key] = out.get(key, 0.0) + c1 - c0
+            continue
+        if id(part) not in normals:
+            normals[id(part)] = qa.corner_normals(part)
+        pieces = max(1, math.ceil((c1 - c0) * 20)) if part["smooth"][fi] else 1
+        (ax, ay), (bx, by) = seg[0], seg[1]
+        for k in range(pieces):
+            xi = x0 + (x1 - x0) * (k + 0.5) / pieces
+            dx, dy, ex, ey = xi - x, -y, bx - ax, by - ay
+            t = ((ax - x) * ey - (ay - y) * ex) / (dx * ey - dy * ex)
+            P = (x + t * dx, y + t * dy)
+            n = shading_normal(part, normals[id(part)], fi, P)
+            d = qa.unit((dx, dy, 0.0))
+            dn = qa.dot(d, n)
+            r = (d[0] - 2 * dn * n[0], d[1] - 2 * dn * n[1])
+            key = (side, "cap " + part["labels"][fi], mirror_class(plan, P, r, (part, fi)))
+            out[key] = out.get(key, 0.0) + (c1 - c0) / pieces
+    return out
+
+
+def facet_mirror(frame, e):
+    """Per side of the default cap at post e: (mirror direction of the facet middle in deg from -Y,
+    what it meets, width across the line of sight in mm) or None when the facet faces away."""
+    cap = next(p for p in by_role(PARTS, "cap") if p["pivot"][0] == e)
+    x, y, _, _ = qa.contract.pose(frame)
+    out = {}
+    for fi, tag in enumerate(cap["labels"]):
+        if tag != "facet":
+            continue
+        A, B = (cap["verts"][k] for k in cap["faces"][fi][:2])
+        M = ((A[0] + B[0]) / 2, (A[1] + B[1]) / 2)
+        n = qa.unit(qa.newell([cap["verts"][k] for k in cap["faces"][fi]]))
+        d = qa.unit((M[0] - x, M[1] - y, 0.0))
+        dn = qa.dot(d, n)
+        side = "L" if M[0] < e else "R"
+        if dn >= 0:
+            out[side] = None
+            continue
+        r = (d[0] - 2 * dn * n[0], d[1] - 2 * dn * n[1])
+        out[side] = (math.degrees(math.atan2(r[0], -r[1])), mirror_class(PLAN, M, r, (cap, fi)),
+                     abs((B[0] - A[0]) * d[1] - (B[1] - A[1]) * d[0]) * 1000)
+    return out
+
+
+def corner_light(edge, frame, e, toward, width=960, sub=48):
+    """Reference profile of a light on the cap corner: (energy in px at peak intensity, width in px
+    over half of its own maximum, maximum relative to the GGX peak)."""
+    parts, plan = design(edge)
+    value, lo, hi = corner_sampler(parts, plan, frame, e, width, toward, shadow=True)
+    vals = [value(c + (k + 0.5) / sub) for c in range(lo, hi + 1) for k in range(sub)]
+    top = max(vals)
+    return sum(vals) / sub, (sum(1 for v in vals if v >= top / 2) / sub if top > 0 else 0.0), top
+
+
+def rake_flicker(edge, width=960):
+    """Raking light from the side the window starts on, fixed per window; 8 jittered samples per
+    pixel, seeds 1729-1734, fixed pattern: rms and 95th percentile of the frame-to-frame change of
+    the error relative to the reference, frames with less than 0.1 px of highlight left out."""
+    parts, plan = design(edge)
+    steps = []
+    for e, frames in windows():
+        toward = from_azimuth(math.copysign(RAKE, qa.contract.pose(frames[0])[0] - e))
+        energy = {f: highlight(parts, plan, f, e, width, toward=toward, shadow=True) for f in frames}
+        kept = [f for f in frames if energy[f][0] >= 0.1 * width / 960]
+        for k in range(len(SEEDS)):
+            errors = [energy[f][1][k] / energy[f][0] - 1 for f in kept]
+            steps += [abs(b - a) for a, b in zip(errors, errors[1:])]
+    steps.sort()
+    return math.sqrt(sum(x * x for x in steps) / len(steps)), steps[int(0.95 * len(steps))]
+
+
+def point_gap(p, S, best=math.inf):
+    """Distance from point p to a solid, or `best` if that is smaller."""
+    box = math.sqrt(sum(max(S.lo[i] - p[i], p[i] - S.hi[i], 0.0) ** 2 for i in range(3)))
+    if box >= best:
+        return best
+    for a, e1, e2, _ in S.tris:
+        b, c = (a[0] + e1[0], a[1] + e1[1], a[2] + e1[2]), (a[0] + e2[0], a[1] + e2[1], a[2] + e2[2])
+        best = min(best, qa._point_tri(p, a, b, c))
+    return best
+
+
+def ball_view(f, scene, step=3):
+    """Every `step`-th pixel at 960 of the mirror ball whose mirror ray comes back to the glazed
+    area of the facade: (ball samples, [(pixel, end)]), end 'street' through both planes of a bay
+    or the role of the part of 02 it meets (the method of test_ball_reflection_from_the_room)."""
+    x0, x1 = EDGES[0], EDGES[-1]
+    z0, z1 = SECTION["glass_bottom"], SECTION["mirror"] - SECTION["glass_bottom"]
+    cu, cv, depth = qa.closeup_project(f, qa.HERO)
+    lens = qa.closeup_camera(f)[3]
+    r_px = 960 * lens / SENSOR * qa.HERO_R / math.sqrt(depth * depth - qa.HERO_R ** 2) + 2
+    total, out = 0, []
+    for i in range(int(cu * 960 - r_px), int(cu * 960 + r_px) + 1, step):
+        for j in range(int(cv * 540 - r_px), int(cv * 540 + r_px) + 1, step):
+            ray = qa.mirror_ray(f, (i + 0.5) / 960, (j + 0.5) / 540)
+            if ray is None:
+                continue
+            total += 1
+            p, r = ray
+            if r[1] >= 0:
+                continue
+            t = -p[1] / r[1]
+            x, z = p[0] + t * r[0], p[2] + t * r[2]
+            if x0 <= x <= x1 and z0 <= z <= z1:
+                end = scene.trace(p, r)[0]
+                out.append(((i + 0.5, j + 0.5), "street" if end == "miss" else end))
+    return total, out
 
 
 class ClosedParts(unittest.TestCase):
@@ -779,7 +973,8 @@ class Camera(unittest.TestCase):
 
 
 class CapEdge(unittest.TestCase):
-    """The street face of the cap: satin edge, V groove, gasket; 85 mm cap, 65 mm core."""
+    """The street face of the cap: corner (round 4: one flat facet; the R6 round of round 3 stays
+    as the design "satin"), V groove, gasket; 85 mm cap, 65 mm core."""
 
     def test_widths_kept(self):
         loop, labels = BUILD._cap(SECTION)
@@ -790,19 +985,23 @@ class CapEdge(unittest.TestCase):
         self.assertEqual(core, [(-0.0325, 0.0325)])
         groove = [loop[k] for k, t in enumerate(labels) if t == "groove"]
         self.assertTrue(all(abs(u) > SECTION["core"] - 0.003 for u, _ in groove))
-        METRICS["cap street face"] = ("85 mm: face %.0f, V groove %.0f x %.1f deep, rib %.0f, satin R%.0f, "
-                                      "gasket %.0f beyond the cap (mm)") % (
+        facet = [math.dist(loop[k], loop[(k + 1) % len(loop)]) for k, t in enumerate(labels) if t == "facet"]
+        self.assertEqual(len(facet), 2)
+        METRICS["cap street face"] = ("85 mm: face %.0f, V groove %.0f x %.1f deep, rib %.0f, corner %.0f x %.0f "
+                                      "as one 45 deg facet %.2f wide, gasket %.0f beyond the cap (mm)") % (
             2 * min(abs(u) for u, _ in groove) * 1000, BUILD.CAP_GROOVE * 1000, BUILD.CAP_GROOVE * 500,
-            BUILD.CAP_RIB * 1000, BUILD.CAP_EDGE * 1000, BUILD.GASKET_REVEAL * 1000)
+            BUILD.CAP_RIB * 1000, BUILD.CAP_EDGE * 1000, BUILD.CAP_EDGE * 1000, facet[0] * 1000,
+            BUILD.GASKET_REVEAL * 1000)
 
     def test_satin_edge_split_normals(self):
-        """Blender corner normals: flat street face and rib split from the smooth round."""
-        cap = next(p for p in PARTS if p["role"] == "cap")
+        """Blender corner normals of the round 3 corner (R6, the design "satin"): flat street face
+        and rib split from the smooth round."""
+        cap = next(p for p in design("satin")[0] if p["role"] == "cap")
         e = cap["pivot"][0]
         normals = qa.corner_normals(cap)
         edge = [k for k, t in enumerate(cap["labels"]) if t == "edge"]
         self.assertEqual([k for k, s in enumerate(cap["smooth"]) if s], edge)
-        angles = BUILD.EDGE_ANGLES
+        radius, _, angles = BUILD.EDGE_DESIGNS["satin"]
         self.assertEqual(len(edge), 2 * (len(angles) - 1))
         mids = [(a + b) / 2 for a, b in zip(angles, angles[1:])]
         expect = [mids[0]] + [(a + b) / 2 for a, b in zip(mids, mids[1:])] + [mids[-1]]
@@ -814,8 +1013,8 @@ class CapEdge(unittest.TestCase):
                     self.assertEqual(n, fn)
                     continue
                 u, y = cap["verts"][vk][0] - e, cap["verts"][vk][1]
-                cu = math.copysign(SECTION["post"] - BUILD.CAP_EDGE, u)
-                a = math.degrees(math.atan2(abs(u - cu), SECTION["cap_face"] + BUILD.CAP_EDGE - y))
+                cu = math.copysign(SECTION["post"] - radius, u)
+                a = math.degrees(math.atan2(abs(u - cu), SECTION["cap_face"] + radius - y))
                 j = min(range(len(angles)), key=lambda i: abs(angles[i] - a))
                 self.assertAlmostEqual(a, angles[j], delta=1e-9)
                 shade = math.degrees(math.atan2(abs(n[0]), -n[1]))
@@ -836,7 +1035,7 @@ class CapEdge(unittest.TestCase):
             rates[edge] = (min(inner), max(inner))
         self.assertGreaterEqual(rates["satin"][0], 0.9)       # one turn rate within 10 % from 5 to 85 deg
         self.assertLessEqual(rates["satin"][1], 1.0 + 1e-12)
-        METRICS["cap split normals"] = ("face and rib corners (0, -1, 0); round of %d smooth strips per side, "
+        METRICS["cap split normals, round 3 R6"] = ("face and rib corners (0, -1, 0); round of %d smooth strips per side, "
                                         "shading %s deg, step to the flat neighbours %.1f deg; shading turn per "
                                         "degree of arc between the support strips %.3f..%.3f (round 2: %.3f..%.3f)") % (
             len(angles) - 1, "/".join("%g" % round(x, 2) for x in expect), max(steps),
@@ -850,22 +1049,23 @@ class CapEdge(unittest.TestCase):
                 near = "L" if qa.contract.pose(f)[0] < e else "R"
                 seen = visible(f, e)
                 for side in ("L", "R"):
-                    w = {k: seen.get((side, k), 0.0) * 960 for k in ("cap edge", "cap groove", "cap rib", "gasket")}
+                    w = {k: seen.get((side, k), 0.0) * 960 for k in ("cap groove", "cap rib", "gasket")}
+                    w["corner"] = sum(seen.get((side, "cap " + t), 0.0) for t in CORNER) * 960
                     role = "near" if side == near else "far"
                     for k, v in w.items():
                         least[(role, k)] = min(least.get((role, k), math.inf), v)
                     if f in (81, 144):
-                        rows.append("%d %s: edge %.1f, groove %.1f, gasket %.1f" % (
-                            f, role, w["cap edge"], w["cap groove"], w["gasket"]))
+                        rows.append("%d %s: corner %.1f, groove %.1f, gasket %.1f" % (
+                            f, role, w["corner"], w["cap groove"], w["gasket"]))
         for role in ("near", "far"):
-            self.assertGreaterEqual(least[(role, "cap edge")], 2.0)
+            self.assertGreaterEqual(least[(role, "corner")], 2.0)
             self.assertGreaterEqual(least[(role, "cap groove")], 2.0)
         self.assertGreaterEqual(least[("near", "gasket")], 2.0)
         far_frontal = min(visible(f, 0)[(side, "gasket")] for f in (144, 145) for side in "LR") * 960
         self.assertGreaterEqual(far_frontal, 2.0)
         METRICS["px at 960, crossing frames"] = "; ".join(rows) + (
-            "; minimum near/far: edge %.1f/%.1f, groove %.1f/%.1f, gasket %.1f/%.1f, rib %.1f" % (
-                least[("near", "cap edge")], least[("far", "cap edge")], least[("near", "cap groove")],
+            "; minimum near/far: corner %.1f/%.1f, groove %.1f/%.1f, gasket %.1f/%.1f, rib %.1f" % (
+                least[("near", "corner")], least[("far", "corner")], least[("near", "cap groove")],
                 least[("far", "cap groove")], least[("near", "gasket")], least[("far", "gasket")],
                 least[("near", "cap rib")]))
 
@@ -875,7 +1075,7 @@ class CapEdge(unittest.TestCase):
         counts = {}
         for edge in BUILD.EDGE_MODES:
             glints, fans, cosines = edge_study(edge)
-            counts[edge] = sum(1 for hits in glints.values() if any(h[0] == "edge" for h in hits))
+            counts[edge] = sum(1 for hits in glints.values() if any(h[0] in CORNER for h in hits))
             runs, slide = [], 0.0
             for e in EDGES:
                 frames = sorted(f for ee, f in glints if ee == e)
@@ -885,8 +1085,9 @@ class CapEdge(unittest.TestCase):
                     self.assertLessEqual(max(b - a for a, b in zip(frames, frames[1:] + frames[-1:])), 2)
                 tags = []
                 for f in frames:
-                    on_edge = sorted(h for h in glints[(e, f)] if h[0] == "edge")
-                    tags.append((f, ("round " if edge != "chamfer" else "chamfer ") + on_edge[0][1] if on_edge else "face"))
+                    on_edge = sorted(h for h in glints[(e, f)] if h[0] in CORNER)
+                    kind = "facet " if len(BUILD.EDGE_DESIGNS[edge][2]) == 2 else "round "
+                    tags.append((f, kind + on_edge[0][1] if on_edge else "face"))
                     for h in on_edge:
                         for g in glints.get((e, f - 1), ()):
                             if g[:2] == h[:2]:
@@ -904,6 +1105,7 @@ class CapEdge(unittest.TestCase):
             METRICS["edge variant %s" % edge] = text + "; " + "; ".join(runs)
         self.assertGreater(counts["satin"], 150)
         self.assertGreater(counts["satin"], counts["chamfer"])
+        self.assertEqual(counts[BUILD.EDGE_DEFAULT], 0)     # round 4: the facet never mirrors the car
 
     def test_highlight_without_flicker(self):
         """Round 3, task 2. Same frames, camera, car, roughness and sampling for both edges: the car
@@ -932,12 +1134,17 @@ class CapEdge(unittest.TestCase):
         alone (no history, fixed sampling pattern), and the section is mirror symmetric, so a camera
         on the other side of a post meets the same faces in mirrored order."""
         e, frames = next(crossing_windows())
-        forward = [highlight(PARTS, PLAN, f, e, 960) for f in frames]
-        backward = [highlight(PARTS, qa.Plan(PARTS, Z_SLICE), f, e, 960) for f in reversed(frames)]
-        self.assertEqual(backward, forward[::-1])
-        odd = [f for f in frames if f % 2]
-        self.assertEqual([highlight(PARTS, PLAN, f, e, 960) for f in reversed(odd)],
-                         [forward[frames.index(f)] for f in reversed(odd)])
+        rake = from_azimuth(math.copysign(RAKE, qa.contract.pose(frames[0])[0] - e))
+        for edge, toward in ((BEFORE, None), (BUILD.EDGE_DEFAULT, rake)):   # round 3: the car on R6;
+            parts, plan = design(edge)                                       # round 4: raking light on the facet
+            kw = {"toward": toward, "shadow": toward is not None}
+            forward = [highlight(parts, plan, f, e, 960, **kw) for f in frames]
+            backward = [highlight(parts, qa.Plan(parts, Z_SLICE), f, e, 960, **kw) for f in reversed(frames)]
+            self.assertEqual(backward, forward[::-1])
+            self.assertGreater(min(ref for ref, _ in forward), 0.1)
+            odd = [f for f in frames if f % 2]
+            self.assertEqual([highlight(parts, plan, f, e, 960, **kw) for f in reversed(odd)],
+                             [forward[frames.index(f)] for f in reversed(odd)])
         loop, labels = BUILD._cap(SECTION)
         self.assertEqual(sorted((round(u, 12), round(y, 12)) for u, y in loop),
                          sorted((round(-u, 12), round(y, 12)) for u, y in loop))
@@ -957,9 +1164,9 @@ class CapEdge(unittest.TestCase):
                     self.assertEqual([r[2:] for r in a], [r[2:] for r in mirrored], (f, post))
                     self.assertLess(max(abs(p - q) for r, m in zip(a, mirrored) for p, q in zip(r[:2], m[:2])), 1e-9)
                     checked += 1
-        METRICS["reverse pass"] = ("highlight %d-%d at post %+.1f recomputed backwards and at 30 fps: identical; "
-                                   "mirrored camera at %d post-frames: same faces in mirrored order") % (
-            frames[0], frames[-1], e, checked)
+        METRICS["reverse pass"] = ("car highlight on R6 and raking light on the facet, %d-%d at post %+.1f, "
+                                   "recomputed backwards and at 30 fps: identical; mirrored camera at %d "
+                                   "post-frames: same faces in mirrored order") % (frames[0], frames[-1], e, checked)
 
     def test_no_painted_stripe(self):
         for p in by_role(PARTS, "cap", "core"):
@@ -1258,6 +1465,279 @@ class Closeup(unittest.TestCase):
         METRICS["record for 07, ball image shift by a refractive pane (px at 1920, planes)"] = (
             "%s; thin record 0 px, ball path second difference in 336-349 <= %.2f px" % (
                 ", ".join("%d %.1f (%d)" % ((f,) + rows[f]) for f in (279, 288, 336, 340, 341, 342, 343)), bend))
+
+
+class Facet(unittest.TestCase):
+    """Round 4: one flat 45 degree facet in the 6 x 6 mm corner of the cap against the R6 round of
+    round 3, same frames, camera, roughness 0.29 and sampling. Geometry and optics at the camera
+    row, 960 px wide (1920 in brackets); a calculation, not a render."""
+
+    def test_facet_in_the_existing_corner(self):
+        """The facet is the chord of the R6 quarter round: same points outside the corner, same
+        envelope, centre and core, material only taken off; one flat strip per side, metric UV."""
+        new, labels = BUILD._cap(SECTION)
+        old, old_labels = BUILD._cap(SECTION, BEFORE)
+        self.assertTrue(set(new) <= set(old))
+        removed = [q for q in old if q not in set(new)]
+        self.assertEqual(len(removed), 2 * (len(BUILD.EDGE_DESIGNS[BEFORE][2]) - 2))
+        for k in (0, 1):
+            self.assertEqual((min(q[k] for q in new), max(q[k] for q in new)),
+                             (min(q[k] for q in old), max(q[k] for q in old)))
+        facets = [(new[k], new[(k + 1) % len(new)]) for k, t in enumerate(labels) if t == "facet"]
+        self.assertEqual(len(facets), 2)
+        size = BUILD.CAP_EDGE
+        for a, b in facets:
+            self.assertAlmostEqual(abs(b[0] - a[0]), size, delta=1e-12)
+            self.assertAlmostEqual(abs(b[1] - a[1]), size, delta=1e-12)
+            self.assertIn(a, old)
+            self.assertIn(b, old)
+            out = (math.copysign(math.sqrt(0.5), a[0] + b[0]), -math.sqrt(0.5))     # outward normal
+            for q in removed:
+                if (q[0] > 0) == (a[0] > 0):
+                    self.assertGreater((q[0] - a[0]) * out[0] + (q[1] - a[1]) * out[1], 0.0)
+
+        def area(loop):
+            return abs(sum(p[0] * q[1] - q[0] * p[1] for p, q in zip(loop, loop[1:] + loop[:1]))) / 2
+        taken = (area(old) - area(new)) * 1e6                   # mm2, both corners
+        segment = 2 * (math.pi / 4 - 0.5) * (size * 1000) ** 2     # two circular segments of R6
+        self.assertTrue(0.99 * segment < taken < segment)
+        core = slice_loop(BUILD.mullion_profile(SECTION), 0.0)
+        self.assertEqual(core, [(-BUILD.CORE_WIDTH / 2, BUILD.CORE_WIDTH / 2)])
+        strips = {}
+        for cap in by_role(PARTS, "cap"):
+            self.assertFalse(any(cap["smooth"]))
+            normals = qa.corner_normals(cap)
+            faces = [fi for fi, t in enumerate(cap["labels"]) if t == "facet"]
+            self.assertEqual(len(faces), 2)
+            for fi in faces:
+                for n in normals[fi]:
+                    self.assertAlmostEqual(abs(n[0]), math.sqrt(0.5), delta=1e-12)
+                    self.assertAlmostEqual(n[1], -math.sqrt(0.5), delta=1e-12)
+                    self.assertEqual(n[2], 0.0)
+                pts = [cap["verts"][k] for k in cap["faces"][fi]]
+                for (u, v), q in zip(BUILD._box_uv(pts), pts):
+                    self.assertTrue(u in q and v in q and q.index(u) != q.index(v))   # metres, no scale
+            strips[cap["name"]] = len(cap["faces"])
+        before = {p["name"]: len(p["faces"]) for p in design(BEFORE)[0] if p["role"] == "cap"}
+        METRICS["round 4 facet"] = ("one flat 45 deg facet per side from (+-%.1f, %.1f) to (+-%.1f, %.1f) mm, "
+                                    "%.3f mm wide, the chord of R6: %.1f mm2 taken off per cap, envelope, centre, "
+                                    "85/65 mm and every point outside the corner unchanged; cap %d faces (round 3: "
+                                    "%d), no smooth face, facet normals (+-0.7071, -0.7071, 0) on every corner; "
+                                    "box UV in metres") % (
+            abs(facets[0][0][0]) * 1000, facets[0][0][1] * 1000, abs(facets[0][1][0]) * 1000, facets[0][1][1] * 1000,
+            math.dist(*facets[0]) * 1000, taken, max(strips.values()), max(before.values()))
+
+    def test_facet_width_at_81_144_208(self):
+        """Width of the facet on screen in 76-86, 139-150, 202-213: the visible share of the image width
+        equals its projection across the line of sight (nothing covers it) and stays at least 2 px at 960
+        on both sides."""
+        rows, least = [], {}
+        for e, frames in windows():
+            for f in frames:
+                seen, mirror = visible(f, e), facet_mirror(f, e)
+                for side in "LR":
+                    role = "near" if side == near_side(f, e) else "far"
+                    px = seen.get((side, "cap facet"), 0.0) * 960
+                    least[role] = min(least.get(role, math.inf), px)
+                    angle, what, mm = mirror[side]
+                    xs = [qa.screen(f, xi, 960) for xi in self.facet_xi(f, e, side)]
+                    self.assertAlmostEqual(px, abs(xs[1] - xs[0]), delta=1e-9)
+                    if f in PROBE:
+                        rows.append("%d %s: %.2f mm across the view, %.2f px (%.2f)" % (f, role, mm, px, 2 * px))
+        self.assertGreaterEqual(least["near"], 2.0)
+        self.assertGreaterEqual(least["far"], 2.0)
+        METRICS["round 4 facet width (8.485 mm on the profile)"] = "; ".join(rows) + (
+            "; 76-86, 139-150, 202-213: at least %.2f px near, %.2f px far at 960" % (least["near"], least["far"]))
+
+    @staticmethod
+    def facet_xi(frame, e, side):
+        """The glass-line coordinates of both ends of the facet on one side of post e."""
+        cap = next(p for p in by_role(PARTS, "cap") if p["pivot"][0] == e)
+        x, y, _, _ = qa.contract.pose(frame)
+        for fi, tag in enumerate(cap["labels"]):
+            A, B = (cap["verts"][k] for k in cap["faces"][fi][:2])
+            if tag == "facet" and (A[0] < e) == (side == "L"):
+                return [x + (q[0] - x) * -y / (q[1] - y) for q in (A, B)]
+        raise AssertionError(side)
+
+    def test_outline_against_the_wall(self):
+        """Where the black silhouette meets the wall. Beside the post the camera sees the room through
+        the pane. The outline is black on both designs: gaskets and the side face, which mirrors its own
+        gasket. R6 adds strips that mirror the room through the pane, the very view beside the post, so
+        the edge of the silhouette dissolves into the wall. The facet mirrors one direction along the
+        facade, the street or the next pane at grazing incidence, and nothing of the room."""
+        rows, room, black, angles = [], {}, {}, []
+        for e, frames in windows():
+            for f in frames:
+                mirror = facet_mirror(f, e)
+                for edge in (BEFORE, BUILD.EDGE_DEFAULT):
+                    seen = outline(edge, f, e)
+                    for side in "LR":
+                        role = "near" if side == near_side(f, e) else "far"
+                        corner = {}
+                        for (sd, lab, cls), v in seen.items():
+                            if sd == side and lab[4:] in CORNER:
+                                corner[cls] = corner.get(cls, 0.0) + v
+                        dark = sum(v for (sd, lab, cls), v in seen.items() if sd == side and
+                                   (cls == "black" or (lab == "cap side" and cls == "facade")))
+                        key = (edge, role)
+                        room[key] = room.get(key, []) + [corner.get("room", 0.0)]
+                        black.setdefault((f, role), []).append(dark)
+                        if edge == BUILD.EDGE_DEFAULT:
+                            self.assertEqual(set(corner), {mirror[side][1]})
+                            angles.append(abs(mirror[side][0]))
+                        if f in PROBE:
+                            rows.append("%d %s %s: black %.2f px, corner %s" % (
+                                f, role, "R6" if edge == BEFORE else "facet", dark,
+                                ", ".join("%s %.2f" % kv for kv in sorted(corner.items()))))
+        for (f, role), (a, b) in black.items():        # far side: the facet uncovers a sliver more gasket
+            self.assertAlmostEqual(a, b, delta=1e-9 if role == "near" else 0.12)
+        for role in ("near", "far"):
+            self.assertGreater(min(room[(BEFORE, role)]), 0.2)
+            self.assertEqual(max(room[(BUILD.EDGE_DEFAULT, role)]), 0.0)
+        self.assertLess(max(abs(a - 90) for a in angles), 15.0)
+        METRICS["round 4 where the silhouette meets the wall (px at 960)"] = "; ".join(rows) + (
+            "; R6 corner mirroring the room: near %.2f-%.2f, far %.2f-%.2f px; facet: 0 px, its mirror "
+            "direction %.1f-%.1f deg from the street normal (along the facade)") % (
+            min(room[(BEFORE, "near")]), max(room[(BEFORE, "near")]), min(room[(BEFORE, "far")]),
+            max(room[(BEFORE, "far")]), min(angles), max(angles))
+
+    def test_raking_light_and_calm_front(self):
+        """A light raking along the facade, 5 deg in front of its plane, from the near side: R6 mirrors
+        it in a line far under a pixel, the facet in a band as wide as the facet. Frontal light, lights
+        30 deg off to either side, a lamp at the camera and the passing car: the facet stays dark, R6
+        always shows its line. Then the 8-sample estimate of the raking highlight frame to frame."""
+        rake, calm = {}, {}
+        for e, frames in windows():
+            for f in frames:
+                sign = -1.0 if near_side(f, e) == "L" else 1.0
+                cam = qa.contract.pose(f)[:3]
+                lights = {"rake": from_azimuth(sign * RAKE), "front": from_azimuth(0.0),
+                          "30 near": from_azimuth(sign * 30.0), "30 far": from_azimuth(-sign * 30.0),
+                          "camera": lambda p, c=cam: qa.unit(qa.sub(c, p)), "car": None}
+                for edge in (BEFORE, BUILD.EDGE_DEFAULT):
+                    for name, toward in lights.items():
+                        got = corner_light(edge, f, e, toward)
+                        if name == "rake":
+                            rake.setdefault(edge, []).append((f,) + got)
+                        else:
+                            calm.setdefault((edge, name), []).append(got[0])
+        new, old = rake[BUILD.EDGE_DEFAULT], rake[BEFORE]
+        self.assertGreaterEqual(min(r[2] for r in new), 2.0)            # band over half its maximum
+        self.assertGreaterEqual(min(r[1] for r in new), 1.0)            # energy, px at peak intensity
+        self.assertLess(max(r[2] for r in old), 0.5)
+        for name in ("front", "30 near", "30 far", "camera", "car"):
+            self.assertLess(max(calm[(BUILD.EDGE_DEFAULT, name)]), 0.02, name)   # GGX tail only
+            self.assertGreater(min(calm[(BEFORE, name)]), 0.15, name)
+        jitter = {edge: rake_flicker(edge) for edge in (BEFORE, BUILD.EDGE_DEFAULT)}
+        self.assertLess(jitter[BUILD.EDGE_DEFAULT][0], 0.5 * jitter[BEFORE][0])
+        probe = {edge: {r[0]: r for r in rows} for edge, rows in rake.items()}
+        METRICS["round 4 raking light %+.0f deg from the near side (px at 960)" % RAKE] = "; ".join(
+            "%d: R6 line %.2f px wide, energy %.2f; facet band %.2f px, energy %.2f, %.2f of the peak" % (
+                f, probe[BEFORE][f][2], probe[BEFORE][f][1], probe[BUILD.EDGE_DEFAULT][f][2],
+                probe[BUILD.EDGE_DEFAULT][f][1], probe[BUILD.EDGE_DEFAULT][f][3]) for f in PROBE) + (
+            "; all window frames: facet band >= %.2f px, energy >= %.2f; R6 line <= %.2f px" % (
+                min(r[2] for r in new), min(r[1] for r in new), max(r[2] for r in old)))
+        METRICS["round 4 calm in front (corner energy, px at peak intensity, max over the windows)"] = "; ".join(
+            "%s: facet %.4f, R6 %.2f-%.2f" % (name, max(calm[(BUILD.EDGE_DEFAULT, name)]),
+                                             min(calm[(BEFORE, name)]), max(calm[(BEFORE, name)]))
+            for name in ("front", "30 near", "30 far", "camera", "car"))
+        METRICS["round 4 raking highlight at 8 samples, seeds %d-%d" % (SEEDS[0], SEEDS[-1])] = (
+            "frame-to-frame change of the error rms %.3f, 95th percentile %.3f (R6: %.3f, %.3f)" % (
+                jitter[BUILD.EDGE_DEFAULT] + jitter[BEFORE]))
+
+    def test_boundaries_against_round_3(self):
+        """Outline (first hit opaque) and the end of a pixel's path on the profile against round 3 in
+        76-86, 139-150, 202-213 and the crossing frames: the near side keeps its gasket and side face,
+        the far side loses at most the sagitta of the round seen edge-on; the boundary of the street
+        face and the mask edge on the axis do not move."""
+        worst, frames_seen = {}, 0
+        frames = [(e, f) for e, fs in windows() for f in fs] + [
+            (min(EDGES[1:-1], key=lambda x: abs(screen_x(f, x) - 0.5)), f) for pair in CROSSINGS for f in pair]
+        for e, f in frames:
+            frames_seen += 1
+            a, b = opaque_runs(f, e, design(BEFORE)[1]), opaque_runs(f, e, PLAN)
+            near = near_side(f, e)
+            for k, what in enumerate(("outline", "path end")):
+                for j, side in enumerate("LR"):
+                    d = abs(qa.screen(f, b[k][j], 960) - qa.screen(f, a[k][j], 960))
+                    key = (what, "near" if side == near else "far")
+                    worst[key] = max(worst.get(key, (0.0, 0)), (d, f))
+            cam = qa.contract.pose(f)[:2]
+            ribs = []
+            for plan in (design(BEFORE)[1], PLAN):
+                runs = first_hits(plan, cam, e)
+                ribs.append(sorted(r[0] if r[4] == "L" else r[1] for r in runs if r[3] == "rib"))
+            self.assertEqual(len(ribs[0]), len(ribs[1]))
+            for p, q in zip(*ribs):
+                self.assertAlmostEqual(p, q, delta=1e-12)
+            for W in WIDTHS:
+                edge = round(W * screen_x(f, e))
+                for lo, hi in (a[0], b[0]):
+                    self.assertTrue(qa.screen(f, lo, W) < edge < qa.screen(f, hi, W), (f, W))
+        for what in ("outline", "path end"):
+            self.assertLess(worst[(what, "near")][0], 1e-9)
+            self.assertLess(worst[(what, "far")][0], 0.12)
+        METRICS["round 4 boundaries against round 3 (px at 960, %d post-frames)" % frames_seen] = ", ".join(
+            "%s %s %.3f (frame %d)" % (what, side, *worst[(what, side)])
+            for what in ("outline", "path end") for side in ("near", "far")) + (
+            "; street face to corner boundary 0 px; mask edges round(W * screen_x) unchanged, inside the outline")
+
+    def test_closeup_340_345_and_ball_432(self):
+        """The facet only takes metal off the cap. 340-345: the eye keeps its clearance to every post and
+        the posts stay out of the frame; 342 -> 343 -> 342 at 1/8 frame steps meets the same two planes
+        of bay 3 and no other face; at 432 the ball shows the facade as before and keeps (0.47, 0.47)
+        clear."""
+        before = [qa.Solid(p) for p in design(BEFORE)[0]]
+        rows = []
+        for f in range(340, 346):
+            eye = qa.closeup_camera(f)[0]
+            got = []
+            for solids in (before, SOLIDS):
+                posts = [S for S in solids if S.role in ("core", "cap", "gasket", "seal")]
+                best = math.inf
+                for S in posts:
+                    best = point_gap(eye, S, best)
+                frame = min(qa.frame_gap(f, S, 960) for S in posts)
+                got.append((best, frame))
+            self.assertGreaterEqual(got[1][0], got[0][0] - 1e-12)
+            self.assertGreaterEqual(got[1][1], got[0][1])
+            self.assertGreater(got[1][0], 0.5)
+            self.assertGreater(got[1][1], 1.0)
+            rows.append("%d: eye to the nearest post %.3f m (round 3 %.3f), post %s" % (
+                f, got[1][0], got[0][0], "behind the near clip" if got[1][1] == math.inf else
+                "%.0f px outside the frame" % got[1][1]))
+        path = [342 + k / 8 for k in range(9)]
+        walk = path + path[-2::-1]
+        states = []
+        for f in walk:
+            eye, rays = closeup_rays(f)
+            seen = {tuple(q for _, _, st, q in plane_states(eye, d) if st == "seen") for d in rays.values()}
+            self.assertEqual(len(seen), 1, f)
+            states.append(seen.pop())
+        self.assertEqual(states, states[::-1])
+        counts = [len(q) for q in states[:len(path)]]
+        self.assertEqual(counts, sorted(counts, reverse=True))
+        self.assertEqual((counts[0], counts[-1]), (1, 0))
+        self.assertTrue({q for st in states for q in st} <= {"02_bay3_glass_out", "02_bay3_glass_in"})
+        self.assertEqual(sum(len(p["faces"]) for p in PLANES), 8)
+        ball = {}
+        for name, solids in (("round 3", before), ("facet", SOLIDS)):
+            total, ends = ball_view(qa.LAST, qa.Scene(solids))
+            solid = [px for px, end in ends if end != "street"]
+            accent = min(math.hypot(u - 0.47 * 960, v - 0.47 * 540) for u, v in solid) if solid else math.inf
+            ball[name] = (total, Counter(end for _, end in ends), accent)
+            self.assertGreater(accent, 12.0)
+        self.assertEqual(ball["facet"][0], ball["round 3"][0])
+        self.assertLessEqual(ball["facet"][1]["cap"], ball["round 3"][1]["cap"])
+        METRICS["round 4 close-up 340-345"] = "; ".join(rows)
+        METRICS["round 4 crossing 342 -> 343 -> 342 (1/8 frame)"] = (
+            "planes seen %s, then back the same way; only 02_bay3_glass_out/in, 8 optical faces in all" % (
+                " -> ".join(str(c) for c in counts)))
+        METRICS["round 4 ball at 432 (every 3rd px at 960)"] = "; ".join(
+            "%s: %d samples, %s, nearest 02 part %.0f px from (0.47, 0.47)" % (
+                name, total, " ".join("%s %d" % kv for kv in sorted(ends.items())), accent)
+            for name, (total, ends, accent) in ball.items())
 
 
 class Interfaces(unittest.TestCase):
