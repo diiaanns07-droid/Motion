@@ -34,6 +34,7 @@ MITER_LIMIT = 2.0           # an outer corner reaches at most this many half-wid
 CELL = 6.0                  # m: spatial hash cell
 ANG_EPS = 1e-7              # rad: two ends leaving a node closer than this run together
 GAP_EPS = 1e-6              # rad: a gap must exceed pi by this to need a corner piece
+THROUGH_DEG = 45.0          # two ends within this of a straight line continue through their node
 FOOT_TYPES = frozenset({"footway", "pedestrian", "path", "steps", "corridor", "bridleway", "cycleway"})
 BANDS = ("carriageway", "curb", "snow", "path")
 LAYERS = ("carriageway", "curb", "path", "snow")      # overlap priority, highest first
@@ -312,11 +313,141 @@ class Network:
         for r in self.roads:
             r["pts"] = _dedupe([(x - ox, y - oy, z) for x, y, z in r["raw"]])
             r["zero_segments"] = len(r["raw"]) - len(r["pts"])
+            r["splits"] = 0
+        self.crossings = self._insert_junction_points()
         self._merge_nodes()
         # wider first, then by id: owns the shared ground where two roads of a layer overlap
         self.rank = sorted(range(len(self.roads)), key=lambda i: (
             -max(self.roads[i]["half"].values(), default=0.0), self.roads[i]["id"]))
         self.order = {i: k for k, i in enumerate(self.rank)}
+        self._topology()
+
+    def _centre_half(self, i):
+        r = self.roads[i]
+        return r["half"].get(OUTWARD[r["kind"]][0], 0.0)
+
+    def _insert_junction_points(self):
+        """Give both roads a vertex where they meet away from their vertices: the end of one
+        road on another road's segment (T) and two segments crossing (X). Only roads with
+        geometry take part. Returns the number of crossings."""
+        segs, grid = [], Grid()
+        for i, r in enumerate(self.roads):
+            if not r["half"]:
+                continue
+            for k, (a, b) in enumerate(zip(r["pts"], r["pts"][1:])):
+                box = (min(a[0], b[0]) - SNAP, min(a[1], b[1]) - SNAP, max(a[0], b[0]) + SNAP, max(a[1], b[1]) + SNAP)
+                for other in grid.query(box):
+                    j, m = segs[other]
+                    if j != i:
+                        self._meet(j, m, i, k)
+                grid.add(len(segs), box)
+                segs.append((i, k))
+        crossings = 0
+        for r in self.roads:
+            inserts = r.pop("inserts", {})
+            if not inserts:
+                continue
+            pts = []
+            for k, a in enumerate(r["pts"]):
+                pts.append(a)
+                if k + 1 < len(r["pts"]):
+                    b = r["pts"][k + 1]
+                    for t, x, y in sorted(set(inserts.get(k, ()))):
+                        pts.append((x, y, a[2] + (b[2] - a[2]) * t))
+            crossings += sum(len(v) for v in inserts.values())
+            r["splits"] = len(pts) - len(r["pts"])
+            r["pts"] = _dedupe(pts)
+        return crossings
+
+    def _meet(self, i, k, j, m):
+        """Record where segment k of road i and segment m of road j touch or cross."""
+        a, b = self.roads[i]["pts"][k], self.roads[i]["pts"][k + 1]
+        c, d = self.roads[j]["pts"][m], self.roads[j]["pts"][m + 1]
+
+        def on(p, s0, s1):
+            """Parameter of p's projection when p lies on the open segment s0-s1, else None."""
+            dx, dy = s1[0] - s0[0], s1[1] - s0[1]
+            l2 = dx * dx + dy * dy
+            t = ((p[0] - s0[0]) * dx + (p[1] - s0[1]) * dy) / l2
+            if t * t * l2 <= SNAP * SNAP or (1 - t) * (1 - t) * l2 <= SNAP * SNAP or not 0 < t < 1:
+                return None
+            if abs((p[0] - s0[0]) * dy - (p[1] - s0[1]) * dx) > SNAP * math.sqrt(l2):
+                return None
+            return t
+
+        def add(road, seg, t, p):
+            self.roads[road].setdefault("inserts", {}).setdefault(seg, []).append((t, p[0], p[1]))
+
+        touched = False
+        for p, (road, seg, s0, s1) in ((a, (j, m, c, d)), (b, (j, m, c, d)), (c, (i, k, a, b)), (d, (i, k, a, b))):
+            t = on(p, s0, s1)
+            if t is not None:
+                add(road, seg, t, p)
+                touched = True
+        if touched:
+            return
+        rx, ry, sx, sy = b[0] - a[0], b[1] - a[1], d[0] - c[0], d[1] - c[1]
+        den = rx * sy - ry * sx
+        if abs(den) < 1e-12:
+            return
+        t = ((c[0] - a[0]) * sy - (c[1] - a[1]) * sx) / den
+        u = ((c[0] - a[0]) * ry - (c[1] - a[1]) * rx) / den
+        if 0 < t < 1 and 0 < u < 1:
+            p = (a[0] + t * rx, a[1] + t * ry)
+            if min(math.dist(p, q[:2]) for q in (a, b, c, d)) > SNAP:
+                add(i, k, t, p)
+                add(j, m, u, p)
+
+    def _topology(self):
+        """Ends leaving every node, the pairs of ends that continue straight through it, and the
+        stems: ends without a partner at a node where another road runs through. A stem is cut
+        along the through road's centerline instead of ending in a square cap that would cross it."""
+        self.ends, self.stems, self.stem_ends = {}, {}, {}
+        for i, k, na, nb, pa, pb in self.segments():
+            length = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
+            u = ((pb[0] - pa[0]) / length, (pb[1] - pa[1]) / length)
+            self.ends.setdefault(na, []).append((math.atan2(u[1], u[0]), u, i, k, pa[2]))
+            self.ends.setdefault(nb, []).append((math.atan2(-u[1], -u[0]), (-u[0], -u[1]), i, k, pb[2]))
+        limit = math.radians(THROUGH_DEG)
+        self.through_nodes, self.width_steps, self.z_steps = 0, [], []
+        for node, found in self.ends.items():
+            zs = [e[4] for e in found]
+            if max(zs) - min(zs) > 1e-6:
+                self.z_steps.append((node, max(zs) - min(zs)))
+            groups = _groups(sorted(found, key=lambda e: e[0]))
+            if len(groups) == 2:
+                a, b = groups[0][0], groups[1][0]
+                off = abs(abs((b[0] - a[0] + math.pi) % (2 * math.pi) - math.pi) - math.pi)
+                wa, wb = (self._centre_half(e[2]) for e in (a, b))
+                if a[2] != b[2] and off <= limit and abs(wa - wb) > 1e-9:
+                    self.width_steps.append((node, self.roads[a[2]]["id"], self.roads[b[2]]["id"], 2 * wa, 2 * wb))
+            if len(groups) < 3:
+                continue
+            pairs, taken = [], set()
+            for a in range(len(groups)):
+                for b in range(a + 1, len(groups)):
+                    off = abs(abs((groups[b][0][0] - groups[a][0][0] + math.pi) % (2 * math.pi) - math.pi) - math.pi)
+                    if off <= limit:
+                        pairs.append((off, a, b))
+            for off, a, b in sorted(pairs):
+                if a not in taken and b not in taken:
+                    taken.update((a, b))
+            if not taken:
+                continue
+            self.through_nodes += 1
+            v = self.node_xy[node]
+            n = len(groups)
+            reach = (MITER_LIMIT + 1) * max(max(self.roads[e[2]]["half"].values()) for e in found)
+            for g in range(n):
+                if g in taken:
+                    continue
+                cw = next(groups[(g - s) % n][0] for s in range(1, n) if (g - s) % n in taken)
+                ccw = next(groups[(g + s) % n][0] for s in range(1, n) if (g + s) % n in taken)
+                sweep = (ccw[0] - cw[0]) % (2 * math.pi)
+                wedge = (v, cw[1], ccw[1], sweep, reach)
+                for e in groups[g]:
+                    self.stems.setdefault(e[2], []).append(wedge)
+                    self.stem_ends[(e[2], e[3], node)] = wedge
 
     def _merge_nodes(self):
         """One node per position: vertices within SNAP of each other, across all roads."""
@@ -420,31 +551,75 @@ def _corner(v, ui, hi, uj, hj, gap, limit):
     return poly
 
 
+def _groups(ends):
+    """Ends sorted by angle, gathered where they leave a node in the same direction."""
+    groups = []
+    for e in ends:
+        if groups and e[0] - groups[-1][0][0] < ANG_EPS:
+            groups[-1].append(e)
+        else:
+            groups.append([e])
+    if len(groups) > 1 and groups[0][0][0] + 2 * math.pi - groups[-1][0][0] < ANG_EPS:
+        groups[0] = groups.pop() + groups[0]
+    return groups
+
+
+def _wedge(poly, wedge):
+    """Parts of poly inside the wedge swept counter-clockwise from ray cw to ray ccw at v."""
+    v, cw, ccw, sweep = wedge[:4]
+    h1 = (-cw[1], cw[0], -cw[1] * v[0] + cw[0] * v[1])        # counter-clockwise of cw
+    h2 = (ccw[1], -ccw[0], ccw[1] * v[0] - ccw[0] * v[1])     # clockwise of ccw
+    if sweep <= math.pi:
+        part = _intersect(poly, (h1, h2))
+        return [part] if part else []
+    parts = (_intersect(poly, (h1,)), _intersect(poly, ((-h1[0], -h1[1], -h1[2]), h2)))
+    return [p for p in parts if p]
+
+
+def _near(box, v, radius):
+    dx = max(box[0] - v[0], 0.0, v[0] - box[2])
+    dy = max(box[1] - v[1], 0.0, v[1] - box[3])
+    return dx * dx + dy * dy <= radius * radius
+
+
+def _stem_reach(wedge, w, h):
+    """How far a stem leaving its node along w runs on behind the node, so that both of its edges
+    reach the centerline it ends in before the wedge cuts it there: on an oblique junction the
+    obtuse corner is then filled instead of ending in a square cap short of the through road."""
+    if wedge is None:
+        return 0.0
+    _, cw, ccw, _ = wedge[:4]
+    reach = 0.0
+    for ray, side in ((ccw, 1.0), (cw, -1.0)):
+        cos = w[0] * ray[0] + w[1] * ray[1]
+        sin = side * (w[0] * ray[1] - w[1] * ray[0])
+        if cos < 0.0:                      # obtuse on this side: the edge meets the ray behind the node
+            reach = max(reach, h * -cos / sin if sin > 1e-9 else 4.0 * h)
+    return min(reach, 4.0 * h)
+
+
 def stroke_pieces(net, band, limit=MITER_LIMIT):
     """Raw convex pieces of one band for every road that has it: a rectangle per segment and an
-    outer corner wherever the ends leaving a node leave a gap wider than pi. Overlaps are left
-    for resolve(). Items are (road index, polygon, plane)."""
+    outer corner wherever the ends leaving a node leave a gap wider than pi. A stem is cut along
+    the centerline of the road it ends in. Overlaps are left for resolve(). Items are
+    (road index, polygon, plane)."""
     items, ends = [], {}
     for i, k, na, nb, pa, pb in net.segments():
         h = net.roads[i]["half"].get(band)
         if h is None:
             continue
-        items.append((i, (min(pa[:2], pb[:2]), max(pa[:2], pb[:2])), _rect(pa, pb, h), _plane(pa, pb)))
         length = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
         u = ((pb[0] - pa[0]) / length, (pb[1] - pa[1]) / length)
+        back = _stem_reach(net.stem_ends.get((i, k, na)), u, h)
+        ahead = _stem_reach(net.stem_ends.get((i, k, nb)), (-u[0], -u[1]), h)
+        qa = (pa[0] - back * u[0], pa[1] - back * u[1])
+        qb = (pb[0] + ahead * u[0], pb[1] + ahead * u[1])
+        items.append((i, (min(pa[:2], pb[:2]), max(pa[:2], pb[:2])), _rect(qa, qb, h), _plane(pa, pb)))
         ends.setdefault(na, []).append((math.atan2(u[1], u[0]), u, i, h, pa[2]))
         ends.setdefault(nb, []).append((math.atan2(-u[1], -u[0]), (-u[0], -u[1]), i, h, pb[2]))
     for node, found in ends.items():
         v = net.node_xy[node]
-        found.sort(key=lambda e: (e[0], net.order[e[2]]))
-        groups = []
-        for e in found:
-            if groups and e[0] - groups[-1][0][0] < ANG_EPS:
-                groups[-1].append(e)
-            else:
-                groups.append([e])
-        if len(groups) > 1 and groups[0][0][0] + 2 * math.pi - groups[-1][0][0] < ANG_EPS:
-            groups[0] = groups.pop() + groups[0]
+        groups = _groups(sorted(found, key=lambda e: (e[0], net.order[e[2]])))
         if len(groups) < 2:
             continue
         for g, h in zip(groups, groups[1:] + groups[:1]):
@@ -458,7 +633,14 @@ def stroke_pieces(net, band, limit=MITER_LIMIT):
                 z = ei[4] if owner == ei[2] else ej[4]
                 items.append((owner, (v, v), poly, (0.0, 0.0, z)))
     items.sort(key=lambda it: (net.order[it[0]], it[1]))
-    return [(i, poly, plane) for i, _, poly, plane in items]
+    out = []
+    for i, _, poly, plane in items:
+        parts = [poly]
+        for wedge in net.stems.get(i, ()):
+            if _near(_bbox(poly), wedge[0], wedge[4]):
+                parts = [q for p in parts for q in _wedge(p, wedge)]
+        out += [(i, p, plane) for p in parts]
+    return out
 
 
 def resolve(net, limit=MITER_LIMIT):
@@ -469,7 +651,7 @@ def resolve(net, limit=MITER_LIMIT):
     grid, kept = Grid(), []
     for layer in LAYERS:
         for i, poly, plane in stroke_pieces(net, layer, limit):
-            parts = [poly]
+            parts = [_canonical(poly)]   # same start vertex whatever the input order: same cuts
             for other in grid.query(_bbox(poly)):
                 planes = None
                 next_parts = []
@@ -483,6 +665,7 @@ def resolve(net, limit=MITER_LIMIT):
                 if not parts:
                     break
             for part in parts:
+                part = _canonical(part)
                 box = _bbox(part)
                 grid.add(len(kept), box)
                 kept.append((layer, i, part, plane, box))
@@ -514,40 +697,230 @@ def overlap_area(pieces):
     return total
 
 
+def boundary(polys):
+    """Unshared edges of non-overlapping convex counter-clockwise polygons, as (p, q, index) with
+    the covered side on the left of p->q. Collinear edges are matched along their common line,
+    so a long edge against two short ones cancels exactly where they lie along it."""
+    edges = []
+    for n, poly in enumerate(polys):
+        for a, b in zip(poly, poly[1:] + poly[:1]):
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            if dx * dx + dy * dy < 1e-18:
+                continue
+            angle, sign = math.atan2(dy, dx), 1
+            if angle < -1e-12:
+                angle, sign = angle + math.pi, -1
+            elif angle >= math.pi - 1e-12:
+                angle, sign = angle - math.pi, -1
+            edges.append((angle, a, b, sign, n))
+    edges.sort(key=lambda e: e[0])
+    out, start = [], 0
+    while start < len(edges):
+        stop = start + 1
+        while stop < len(edges) and edges[stop][0] - edges[stop - 1][0] <= 1e-9:
+            stop += 1
+        ex, ey = math.cos(edges[start][0]), math.sin(edges[start][0])
+        family = sorted(((-ey * e[1][0] + ex * e[1][1]), e) for e in edges[start:stop])
+        first = 0
+        while first < len(family):
+            last = first + 1
+            while last < len(family) and family[last][0] - family[last - 1][0] <= 1e-7:
+                last += 1
+            out += _line_boundary([e for _, e in family[first:last]], ex, ey)
+            first = last
+        start = stop
+    return out
+
+
+def _line_boundary(edges, ex, ey):
+    """Uncovered stretches of collinear edges: where the edges running each way do not cancel."""
+    spans = []
+    for _, a, b, sign, n in edges:
+        sa, sb = ex * a[0] + ey * a[1], ex * b[0] + ey * b[1]
+        spans.append((min(sa, sb), max(sa, sb), sign, a, b, sa, sb, n))
+    cuts = sorted({s for span in spans for s in span[:2]})
+    out = []
+    for lo, hi in zip(cuts, cuts[1:]):
+        if hi - lo <= 1e-9:
+            continue
+        mid = (lo + hi) / 2
+        over = [s for s in spans if s[0] <= mid <= s[1]]
+        net = sum(s[2] for s in over)
+        if net == 0:
+            continue
+        edge = next(s for s in over if s[2] == (1 if net > 0 else -1))
+        _, _, sign, a, b, sa, sb, n = edge
+        pa = _along(a, b, sa, sb, lo if sign > 0 else hi)
+        pb = _along(a, b, sa, sb, hi if sign > 0 else lo)
+        if out and out[-1][2] == n and out[-1][1] == pa:
+            out[-1] = (out[-1][0], pb, n)
+        else:
+            out.append((pa, pb, n))
+    return out
+
+
+def _along(a, b, sa, sb, s):
+    if s == sa:
+        return a
+    if s == sb:
+        return b
+    t = (s - sa) / (sb - sa)
+    return a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+
+
+def _bounds_planes(bounds, origin):
+    x0, y0, x1, y1 = (float(v) for v in bounds)
+    if not (x0 < x1 and y0 < y1):
+        raise ValueError(f"bounds {bounds!r} must be (x_min, y_min, x_max, y_max)")
+    ox, oy = origin
+    return ((1.0, 0.0, x0 - ox), (-1.0, 0.0, -(x1 - ox)), (0.0, 1.0, y0 - oy), (0.0, -1.0, -(y1 - oy)))
+
+
+def _seg_range(a, b, planes):
+    """Parameters (t0, t1) of segment a-b inside the half-planes, or None (Cyrus-Beck)."""
+    t0, t1 = 0.0, 1.0
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    for nx, ny, c in planes:
+        den = nx * dx + ny * dy
+        num = c - (nx * a[0] + ny * a[1])
+        if abs(den) < 1e-15:
+            if num > EPS:
+                return None
+            continue
+        t = num / den
+        if den > 0:
+            t0 = max(t0, t)
+        else:
+            t1 = min(t1, t)
+        if t1 - t0 <= 1e-12:
+            return None
+    return t0, t1
+
+
+def _segment_in_box(a, b, planes):
+    span = _seg_range(a, b, planes)
+    return (span[1] - span[0]) * math.hypot(b[0] - a[0], b[1] - a[1]) if span else 0.0
+
+
+def _union_length(spans):
+    total, end = 0.0, -math.inf
+    for t0, t1 in sorted(spans):
+        if t1 > end:
+            total += t1 - max(t0, end)
+            end = t1
+    return total
+
+
+def axis_cover(net, pieces, planes=None):
+    """Centerline metres of every road with geometry that lie under its own centre band, under
+    another piece (the junction it runs into) and under nothing at all (a gap), inside bounds."""
+    grid = Grid()
+    for n, piece in enumerate(pieces):
+        grid.add(n, _bbox(piece[2]))
+    out = {}
+    for i, r in enumerate(net.roads):
+        if not r["half"] or len(r["pts"]) < 2:
+            continue
+        centre = OUTWARD[r["kind"]][0]
+        own = other = gap = 0.0
+        for a, b in zip(r["pts"], r["pts"][1:]):
+            length = math.hypot(b[0] - a[0], b[1] - a[1])
+            limits = _seg_range(a, b, planes) if planes else (0.0, 1.0)
+            if not limits:
+                continue
+            mine, theirs = [], []
+            box = (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
+            for n in grid.query(box):
+                layer, j, poly, _ = pieces[n]
+                span = _seg_range(a, b, _halfplanes(poly))
+                if span:
+                    (mine if j == i and layer == centre else theirs).append(span)
+            covered_own = _union_length(mine)
+            covered = _union_length(mine + theirs)
+            own += covered_own * length
+            other += (covered - covered_own) * length
+            gap += max(0.0, (limits[1] - limits[0]) - covered) * length
+        out[r["id"]] = {"own_m": own, "other_m": other, "gap_m": gap}
+    return out
+
+
+def dangling_ends(net):
+    """Free ends that stop near another road without meeting it: (road, other road, metres from
+    the other centerline, metres from the other road's centre-band edge; negative is inside)."""
+    grid, segs = Grid(), []
+    for i, k, na, nb, pa, pb in net.segments():
+        grid.add(len(segs), (min(pa[0], pb[0]), min(pa[1], pb[1]), max(pa[0], pb[0]), max(pa[1], pb[1])))
+        segs.append((i, pa, pb))
+    out = []
+    for node, found in sorted(net.ends.items()):
+        if len(found) != 1:
+            continue
+        v, i = net.node_xy[node], found[0][2]
+        reach = max(net.roads[i]["half"].values()) + max(max(r["half"].values(), default=0.0) for r in net.roads)
+        best = {}
+        for n in grid.query((v[0] - reach, v[1] - reach, v[0] + reach, v[1] + reach)):
+            j, pa, pb = segs[n]
+            if j == i:
+                continue
+            dx, dy = pb[0] - pa[0], pb[1] - pa[1]
+            t = max(0.0, min(1.0, ((v[0] - pa[0]) * dx + (v[1] - pa[1]) * dy) / (dx * dx + dy * dy)))
+            d = math.hypot(pa[0] + t * dx - v[0], pa[1] + t * dy - v[1])
+            if d <= max(net.roads[i]["half"].values()) + max(net.roads[j]["half"].values()):
+                best[j] = min(best.get(j, math.inf), d)
+        for j, d in sorted(best.items()):
+            out.append((net.roads[i]["id"], net.roads[j]["id"], d, d - net._centre_half(j)))
+    return out
+
+
 def road_mesh(data, widths, bounds=None, curb_height=None, miter_limit=MITER_LIMIT):
     """Separate carriageway, curb, path and snow meshes from district centerlines.
 
     data: ctx["district"] or None. widths: {road id: {band: [metres, source]}}. bounds: optional
-    (x_min, y_min, x_max, y_max) in the district system. Returns {"layers": {layer: {"verts",
-    "faces", "face_road"}}, "pieces": [(layer, road id, polygon, plane)], "report": {...}} with
-    vertices in district metres; raised layers stand curb_height above the road surface."""
+    (x_min, y_min, x_max, y_max) in the district system; pieces are cut exactly at it. Returns
+    {"layers": {layer: {"verts", "faces", "face_road"}}, "pieces": [(layer, road id, polygon,
+    plane)], "report": {...}} with vertices in district metres. Curb and snow stand curb_height
+    above the road surface, flush with each other, with walls wherever they end."""
     height = CURB_HEIGHT if curb_height is None else float(curb_height)
     net = Network(data, widths)
     pieces = resolve(net, miter_limit)
+    planes = _bounds_planes(bounds, net.origin) if bounds is not None else None
+    if planes:
+        pieces = [(layer, i, part, plane) for layer, i, poly, plane in pieces
+                  for part in [_intersect(poly, planes)] if part]
     ox, oy = net.origin
-    layers = {layer: {"verts": [], "faces": [], "face_road": []} for layer in LAYERS}
+    layers = {layer: {"verts": [], "faces": [], "face_road": [], "walls": 0} for layer in LAYERS}
     index = {layer: {} for layer in LAYERS}
+
+    def vertex(layer, x, y, z):
+        target, seen = layers[layer], index[layer]
+        wx, wy = x + ox, y + oy
+        key = (round(wx, 6), round(wy, 6), round(z, 6))
+        if key not in seen:
+            seen[key] = len(target["verts"])
+            target["verts"].append((wx, wy, z))
+        return seen[key]
+
     out_pieces = []
     for layer, i, poly, plane in pieces:
         lift = height if layer in RAISED else 0.0
         poly = _canonical(poly)
-        world = tuple((x + ox, y + oy) for x, y in poly)
-        out_pieces.append((layer, net.roads[i]["id"], world, plane))
-        target, seen = layers[layer], index[layer]
-        face = []
-        for (x, y), (wx, wy) in zip(poly, world):
-            key = (round(wx, 6), round(wy, 6), round(_z(plane, x, y) + lift, 6))
-            if key not in seen:
-                seen[key] = len(target["verts"])
-                target["verts"].append((wx, wy, _z(plane, x, y) + lift))
-            face.append(seen[key])
-        target["faces"].append(tuple(face))
-        target["face_road"].append(net.roads[i]["id"])
-    report = _report(net, pieces, height)
+        out_pieces.append((layer, net.roads[i]["id"], tuple((x + ox, y + oy) for x, y in poly), plane))
+        layers[layer]["faces"].append(tuple(vertex(layer, x, y, _z(plane, x, y) + lift) for x, y in poly))
+        layers[layer]["face_road"].append(net.roads[i]["id"])
+    raised = [p for p in pieces if p[0] in RAISED]
+    for a, b, n in boundary([p[2] for p in raised]) if height > 0 else ():
+        layer, i, _, plane = raised[n]
+        za, zb = _z(plane, *a), _z(plane, *b)
+        face = (vertex(layer, a[0], a[1], za), vertex(layer, b[0], b[1], zb),
+                vertex(layer, b[0], b[1], zb + height), vertex(layer, a[0], a[1], za + height))
+        layers[layer]["faces"].append(face)
+        layers[layer]["face_road"].append(net.roads[i]["id"])
+        layers[layer]["walls"] += 1
+    report = _report(net, pieces, height, planes)
     return {"layers": layers, "pieces": out_pieces, "report": report}
 
 
-def _report(net, pieces, height):
+def _report(net, pieces, height, planes=None):
     owned = {}
     for layer, i, poly, _ in pieces:
         if layer in ("carriageway", "path"):
@@ -565,9 +938,21 @@ def _report(net, pieces, height):
         width = r["status"][centre]["m"] if r["status"][centre]["state"] == "used" else None
         lengths[r["id"]] = {"input_m": r["input_m"], "input_3d_m": r["input_3d_m"],
                             "owned_m": owned.get(i, 0.0) / width if width else None,
-                            "zero_segments": r["zero_segments"]}
+                            "zero_segments": r["zero_segments"], "junction_vertices": r["splits"]}
+        if planes:
+            lengths[r["id"]]["bounds_m"] = sum(_segment_in_box(a, b, planes) for a, b in zip(r["pts"], r["pts"][1:]))
+    for rid, cover in axis_cover(net, pieces, planes).items():
+        lengths[rid].update({"axis_own_m": cover["own_m"], "axis_other_m": cover["other_m"],
+                             "axis_gap_m": cover["gap_m"]})
+    ox, oy = net.origin
     return {"curb_height_m": height, "widths": widths, "unknown": unknown, "refused": refused,
             "unused_width_ids": net.unused_widths, "lengths": lengths,
+            "junctions": {"inserted_vertices": net.crossings, "through_nodes": net.through_nodes,
+                          "stems": sum(len(w) for w in net.stems.values()),
+                          "width_steps": [((net.node_xy[n][0] + ox, net.node_xy[n][1] + oy), a, b, wa, wb)
+                                          for n, a, b, wa, wb in net.width_steps],
+                          "z_steps_m": [((net.node_xy[n][0] + ox, net.node_xy[n][1] + oy), dz) for n, dz in net.z_steps],
+                          "dangling": dangling_ends(net)},
             "pieces": {layer: sum(1 for p in pieces if p[0] == layer) for layer in LAYERS}}
 
 

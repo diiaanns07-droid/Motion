@@ -229,24 +229,23 @@ class Strokes(unittest.TestCase):
         # the side road owns 30 m of axis minus the half-width of the main road it ends in
         self.assertAlmostEqual(result["report"]["lengths"]["side"]["owned_m"], 30.0 - 3.5, places=6)
         # the main road's north curb opens over exactly the side road's carriageway
-        opening = [x / 20 for x in range(-80, 81) if not cover(result, X0 + x / 20, Y0 + 3.65, {"curb"})]
+        opening = [x / 20 for x in range(-80, 81) if not cover(result, X0 + x / 20 + 1e-4, Y0 + 3.65, {"curb"})]
         self.assertAlmostEqual(min(opening), -2.75, delta=0.05)
         self.assertAlmostEqual(max(opening), 2.75, delta=0.05)
         for x in (-3.0, 3.0):
             self.assertEqual(cover(result, X0 + x, Y0 + 3.65), [("curb", "main")])
-        self.assertEqual(cover(result, X0, Y0 + 3.65), [("carriageway", "side")])
+        self.assertEqual(cover(result, X0 + 0.013, Y0 + 3.65), [("carriageway", "side")])
 
     def test_crossing_footway_cuts_snow_not_curb(self):
         result = R.road_mesh(TOWN, TOWN_W)
-        on_snow = cover(result, X0 - 15 + 0.0, Y0 + 4.5)
+        on_snow = cover(result, X0 - 15 + 0.013, Y0 + 4.5)
         self.assertEqual(on_snow, [("path", "walk")])
-        self.assertEqual(cover(result, X0 - 15, Y0 + 3.65), [("curb", "main")])
+        self.assertEqual(cover(result, X0 - 15 + 0.013, Y0 + 3.65), [("curb", "main")])
 
-    @unittest.expectedFailure
     def test_oblique_stem_stays_on_its_side(self):
-        """Reproducible defect of the first version: a wide stem meeting the main road at 30
-        degrees ends in a square cap, so its carriageway crosses the main road's centerline and
-        shows through the far curb and snow."""
+        """Defect of step 1 (expected failure there): a wide stem meeting the main road at 30
+        degrees ended in a square cap, crossed the main centerline by 25.37 m2 and showed 0.796 m2
+        of carriageway through the far curb and snow. Now it is cut at the centerline."""
         stem = ("side", "service", [at(0, 0), at(40 * math.cos(math.radians(30)), 20)])
         result = R.road_mesh(district(MAIN, stem), {"main": street(7.0), "side": street(10.0)})
         far = clipped_area(pieces_of(result, road="side"), 0, -1, -Y0)
@@ -254,6 +253,21 @@ class Strokes(unittest.TestCase):
         self.assertEqual((round(far, 6), round(through_curb, 6)), (0.0, 0.0),
                          f"side road reaches {far:.3f} m2 past the main centerline, "
                          f"{through_curb:.3f} m2 of carriageway past the main road's far edge")
+
+    def test_oblique_corners_keep_the_curb_continuous(self):
+        """Both corners of the oblique junction turn the main road's curb into the stem's curb:
+        three curb outlines (two corners and the far side), no snow gap at the obtuse corner."""
+        stem = ("side", "service", [at(0, 0), at(40 * math.cos(math.radians(30)), 20)])
+        result = R.road_mesh(district(MAIN, stem), {"main": street(7.0), "side": street(10.0)})
+        self.assertEqual(len(loops(result, {"curb"})), 3)
+        self.assertEqual(len(loops(result)), 1)
+        # the stem's left carriageway edge, -0.5 x + 0.866 y = 5, meets the main road's north
+        # edge y = 3.5 at x = -3.94: carriageway right of it, the curb turning the corner left of it
+        edge_x = lambda y: (y * math.cos(math.radians(30)) - 5.0) / math.sin(math.radians(30))
+        self.assertAlmostEqual(edge_x(3.5), -3.938, places=3)
+        for y in (3.55, 3.75, 4.5):
+            self.assertEqual([c[0] for c in cover(result, X0 + edge_x(y) + 0.05, Y0 + y)], ["carriageway"], y)
+            self.assertEqual([c[0] for c in cover(result, X0 + edge_x(y) - 0.10, Y0 + y)], ["curb"], y)
 
     def test_translation_moves_everything_together(self):
         shifted = district(*[(rid, kind, [[x + 12345.6, y - 6543.2] for x, y in pts]) for rid, kind, pts in TOWN["roads"]])
@@ -266,6 +280,184 @@ class Strokes(unittest.TestCase):
             for (ra, pa), (rb, pb) in zip(sorted(fa), fb):
                 self.assertEqual(ra, rb)
                 self.assertLess(max(math.dist(p, q) for p, q in zip(pa, pb)), 1e-6)
+
+
+def loops(result, layers=None):
+    """Signed areas of the closed outlines of the union of the pieces (outer loops positive,
+    holes negative), chained from roads.boundary()."""
+    polys = [p[2] for p in result["pieces"] if layers is None or p[0] in layers]
+    segs = R.boundary(polys)
+    key = lambda p: (round(p[0], 5), round(p[1], 5))
+    outgoing = {}
+    for n, (p, q, _) in enumerate(segs):
+        outgoing.setdefault(key(p), []).append(n)
+    used, areas = set(), []
+    for start in range(len(segs)):
+        if start in used:
+            continue
+        pts, n = [], start
+        while n not in used:
+            used.add(n)
+            p, q, _ = segs[n]
+            pts.append(p)
+            n = next((m for m in outgoing.get(key(q), ()) if m not in used), start)
+        areas.append(R._area(pts) if len(pts) > 2 else 0.0)
+    return sorted(areas, reverse=True)
+
+
+def walls(result, layer):
+    part = result["layers"][layer]
+    out = []
+    for face in part["faces"]:
+        pts = [part["verts"][k] for k in face]
+        if len({(round(x, 9), round(y, 9)) for x, y, _ in pts}) == 2:
+            out.append(pts)
+    return out
+
+
+class Junctions(unittest.TestCase):
+    def assert_clean(self, result, outlines=1):
+        self.assertEqual(R.overlap_area(result["pieces"]), 0.0)
+        areas = loops(result)
+        self.assertEqual(len(areas), outlines, areas)
+        self.assertTrue(all(a > 0 for a in areas), areas)
+        for rid, entry in result["report"]["lengths"].items():
+            if entry["owned_m"] is not None:
+                self.assertAlmostEqual(entry["axis_gap_m"], 0.0, places=9, msg=rid)
+
+    def test_town_has_one_outline_and_axis_lengths_add_up(self):
+        result = R.road_mesh(TOWN, TOWN_W)
+        self.assert_clean(result)
+        lengths = result["report"]["lengths"]
+        for rid in ("main", "side", "lane", "walk"):
+            e = lengths[rid]
+            self.assertAlmostEqual(e["axis_own_m"] + e["axis_other_m"] + e["axis_gap_m"], e["input_m"], places=9)
+        self.assertAlmostEqual(lengths["side"]["axis_other_m"], 3.5, places=9)
+        self.assertAlmostEqual(lengths["main"]["axis_own_m"], 80.0, places=9)
+
+    def test_crossing_roads_open_each_other(self):
+        for angle in (90.0, 55.0):
+            a = math.radians(angle)
+            cross = ("cross", "residential", [at(-25 * math.cos(a), -25 * math.sin(a)), at(25 * math.cos(a), 25 * math.sin(a))])
+            result = R.road_mesh(district(MAIN, cross), {"main": street(7.0), "cross": street(6.0)})
+            self.assert_clean(result)
+            self.assertEqual(result["report"]["junctions"]["inserted_vertices"], 2)
+            self.assertEqual(result["report"]["junctions"]["stems"], 0)
+            # where the crossing road's axis meets the main road's curb line, there is carriageway
+            for side in (1, -1):
+                t = side * 3.65 / math.sin(a)
+                self.assertEqual([c[0] for c in cover(result, X0 + t * math.cos(a) + 1e-3, Y0 + t * math.sin(a))],
+                                 ["carriageway"], (angle, side))
+            lengths = result["report"]["lengths"]
+            self.assertAlmostEqual(lengths["main"]["axis_own_m"], 80.0, places=9)
+            self.assertAlmostEqual(lengths["cross"]["axis_other_m"], 7.0 / math.sin(a), places=6)
+
+    def test_y_junction_needs_no_cut(self):
+        arms = [("y%d" % k, "residential", [at(0, 0), at(30 * math.cos(math.radians(90 + 120 * k)),
+                                                          30 * math.sin(math.radians(90 + 120 * k)))])
+                for k in range(3)]
+        result = R.road_mesh(district(*arms), {rid: street(6.0) for rid, _, _ in arms})
+        self.assert_clean(result)
+        self.assertEqual(result["report"]["junctions"]["stems"], 0)
+
+    def test_joint_of_different_widths(self):
+        """A 7 m street continues as a 10 m one: a step, no gap, no overlap. The step is reported;
+        at the step the narrow street's curb and snow face the wide carriageway (y 3.5..5.0) and
+        the wide street's curb and snow end facing back (y 5.0..6.5), on both sides."""
+        data = district(("narrow", "residential", [at(-30, 0), at(0, 0)]),
+                        ("wide", "residential", [at(0, 0), at(30, 0)]))
+        result = R.road_mesh(data, {"narrow": street(7.0), "wide": street(10.0)})
+        self.assert_clean(result)
+        steps = result["report"]["junctions"]["width_steps"]
+        self.assertEqual([(s[1], s[2], s[3], s[4]) for s in steps], [("narrow", "wide", 7.0, 10.0)])
+        risers = {}
+        for w in walls(result, "curb") + walls(result, "snow"):
+            if all(abs(x - X0) < 1e-9 for x, _, _ in w):
+                facing = "east" if w[1][1] > w[0][1] else "west"     # outward is right of the base edge
+                ys = sorted(abs(p[1] - Y0) for p in w)
+                risers.setdefault(facing, []).append((round(ys[0], 9), round(ys[-1], 9)))
+        self.assertEqual(sorted(set(risers["east"])), [(3.5, 3.8), (3.8, 5.0)])
+        self.assertEqual(sorted(set(risers["west"])), [(5.0, 5.3), (5.3, 6.5)])
+
+    def test_sharp_joint_of_different_widths(self):
+        data = district(("a", "residential", [at(-30, 0), at(0, 0)]),
+                        ("b", "residential", [at(0, 0), at(-28, -12)]))
+        result = R.road_mesh(data, {"a": street(7.0), "b": street(5.0)})
+        self.assert_clean(result)
+        ua, ub = math.pi, math.atan2(-12, -28)                     # ends leaving the joint
+        bisector = ub + ((ua - ub) % (2 * math.pi)) / 2            # middle of the outer gap
+        mx, my = math.cos(bisector), math.sin(bisector)
+        for layer, outer in (("carriageway", 3.5), ("curb", 3.8), ("snow", 5.0)):
+            reach = max(mx * (p[0] - X0) + my * (p[1] - Y0) for _, _, poly, _ in pieces_of(result, layer) for p in poly)
+            self.assertAlmostEqual(reach, R.MITER_LIMIT * outer, places=9, msg=layer)
+
+    def test_dangling_end_is_reported_not_bridged(self):
+        short = ("short", "service", [at(10, 30), at(10, 3.5 + 1.5)])
+        result = R.road_mesh(district(MAIN, short), {"main": street(7.0), "short": street(5.0)})
+        self.assertEqual(R.overlap_area(result["pieces"]), 0.0)
+        gaps = result["report"]["junctions"]["dangling"]
+        self.assertEqual([(g[0], g[1]) for g in gaps], [("short", "main")])
+        self.assertAlmostEqual(gaps[0][3], 1.5, places=9)
+        self.assertEqual(result["report"]["junctions"]["stems"], 0)
+        self.assertEqual(cover(result, X0 + 10, Y0 + 4.5), [("snow", "main")])
+
+    def test_walls_close_the_raised_bands(self):
+        result = R.road_mesh(district(MAIN), {"main": street(7.0)})
+        height = result["report"]["curb_height_m"]
+        total = 0.0
+        for layer in ("curb", "snow"):
+            for w in walls(result, layer):
+                zs = sorted(p[2] for p in w)
+                self.assertAlmostEqual(zs[-1] - zs[0], height, places=9)
+                (x0, y0, _), (x1, y1, _) = w[0], w[1]
+                total += math.hypot(x1 - x0, y1 - y0)
+                nx, ny = y1 - y0, -(x1 - x0)              # outward: right of the base edge
+                length = math.hypot(nx, ny)
+                mx, my = (x0 + x1) / 2, (y0 + y1) / 2
+                out = (mx + 0.01 * nx / length, my + 0.01 * ny / length)
+                inn = (mx - 0.01 * nx / length, my - 0.01 * ny / length)
+                self.assertFalse(cover(result, *out, {"curb", "snow"}), layer)
+                self.assertTrue(cover(result, *inn, {"curb", "snow"}), layer)
+        # each side: the curb face, the snow's outer edge and two ends, nothing between curb and snow
+        self.assertAlmostEqual(total, 2 * (2 * 80.0 + 2 * 1.5), places=9)
+
+    def test_bounds_cut_exactly(self):
+        box = (X0 - 12.0, Y0 - 6.0, X0 + 9.0, Y0 + 20.0)
+        full, cut = R.road_mesh(TOWN, TOWN_W), R.road_mesh(TOWN, TOWN_W, bounds=box)
+        planes = ((1, 0, box[0]), (-1, 0, -box[2]), (0, 1, box[1]), (0, -1, -box[3]))
+        expected = sum(R._area(part) for _, _, poly, _ in full["pieces"]
+                       for part in [R._intersect(poly, planes)] if part)
+        self.assertAlmostEqual(area(cut["pieces"]), expected, places=6)
+        for _, _, poly, _ in cut["pieces"]:
+            for x, y in poly:
+                self.assertTrue(box[0] - 1e-9 <= x <= box[2] + 1e-9 and box[1] - 1e-9 <= y <= box[3] + 1e-9)
+        lengths = cut["report"]["lengths"]
+        self.assertAlmostEqual(lengths["main"]["bounds_m"], 21.0, places=9)
+        self.assertAlmostEqual(lengths["side"]["bounds_m"], 20.0, places=9)
+        self.assertAlmostEqual(lengths["side"]["axis_gap_m"], 0.0, places=9)
+        self.assertEqual(R.overlap_area(cut["pieces"]), 0.0)
+
+    def test_random_network_never_overlaps(self):
+        import random
+        rng = random.Random(1729)
+        roads, widths = [], {}
+        for n in range(40):
+            pts = [at(rng.uniform(-60, 60), rng.uniform(-60, 60))]
+            for _ in range(rng.randint(1, 4)):
+                a = rng.uniform(0, 2 * math.pi)
+                pts.append([pts[-1][0] + 18 * math.cos(a), pts[-1][1] + 18 * math.sin(a)])
+            kind = rng.choice(["residential", "service", "footway"])
+            roads.append((f"r{n}", kind, pts))
+            widths[f"r{n}"] = ({"path": [rng.uniform(1, 2.5), "estimate"], "snow": [0.5, "estimate"]}
+                               if kind == "footway" else street(rng.uniform(4, 9)))
+        result = R.road_mesh(district(*roads), widths)
+        self.assertLess(R.overlap_area(result["pieces"]), 1e-7)
+        for rid, entry in result["report"]["lengths"].items():
+            self.assertAlmostEqual(entry["axis_gap_m"], 0.0, places=6, msg=rid)
+            self.assertAlmostEqual(entry["axis_own_m"] + entry["axis_other_m"], entry["input_m"], places=6)
+        for layer in R.LAYERS:
+            for x, y, z in result["layers"][layer]["verts"]:
+                self.assertTrue(math.isfinite(x) and math.isfinite(y) and math.isfinite(z))
 
 
 class Build(unittest.TestCase):
