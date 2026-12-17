@@ -35,6 +35,9 @@ import measure as M  # noqa: E402
 
 WIDTH, HEIGHT = FR.WIDTH, FR.HEIGHT
 ISLAND = FR.CONT["island"]
+_lib = M.load_module(HERE / "materials.py")
+# where the island vein crosses the top/end edge, m behind the island front (one place: the library)
+BEHIND = _lib.ISLAND_VEIN["behind_front"] if isinstance(getattr(_lib, "ISLAND_VEIN", None), dict) else 0.45
 X1, TOP = float(ISLAND["x"][1]), float(ISLAND["top_z"])
 Y0, Y1 = float(ISLAND["y"][0]), float(ISLAND["y"][1])
 EDGE_R = 0.004                          # unit 06: ISLAND stone_r, round on every slab edge
@@ -86,7 +89,7 @@ def edge_table(mats, label):
     mat = mats["stone"]
     labels = {node.label for node in mat.node_tree.nodes}
     use = "island vein" if "island vein" in labels else "vein"
-    ya = Y0 + 0.45
+    ya = Y0 + BEHIND
     ys = np.arange(ya - 0.35, ya + 0.75, 0.0002)
     print("\n### Island vein over the edge, %s (x1 %.3f, top %.3f, edge radius %g mm, label '%s')"
           % (label, X1, TOP, EDGE_R * 1000, use))
@@ -209,7 +212,7 @@ def gloss_table(mats, label, frame=173):
           "luminance change from colour alone | from roughness alone | roughness weaker |")
     print("|---|---|---|---|---|---|---|")
     out = {}
-    ya = Y0 + 0.45
+    ya = Y0 + BEHIND
     for side, normal in (("top", (0.0, 0.0, 1.0)), ("end", (1.0, 0.0, 0.0))):
         core, body = [], []
         for s in np.linspace(0.03, 0.4, 12):
@@ -416,7 +419,7 @@ def resolution_table():
     for f in SHOW:
         vx, _ = footprint(f)
         e = footprint(f, (X1, Y0 + 0.65, TOP / 2), (1.0, 0.0, 0.0))
-        t = footprint(f, (X1 - 0.3, Y0 + 0.45, TOP), (0.0, 0.0, 1.0))
+        t = footprint(f, (X1 - 0.3, Y0 + BEHIND, TOP), (0.0, 0.0, 1.0))
         print("| %d | %.2f | %.0f / %.0f | %.1f / %.1f | %.1f / %.1f |" % (f, vx, 2 * vx, 3 * vx, e[0], e[1], t[0], t[1]))
 
 

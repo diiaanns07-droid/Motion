@@ -354,8 +354,8 @@ def planes_table(mats, label, step=0.005, size=1.0):
                         "sharp vein") if f in labels]
     print("\n### Vertices of three perpendicular planes through the island corner, %s (%g mm grid, %g x %g m)"
           % (label, step * 1000, size, size))
-    print("| plane | luminance mean / std / p1 / p99 | roughness p1 / p50 / p99 | vein area share | "
-          "bedding direction on the plane, deg | coherence |")
+    print("| plane | luminance mean / std / p1 / p99 | roughness p1 / p50 / p99 | vein area (mean line value) | "
+          "streak direction on the plane, deg | coherence |")
     print("|---|---|---|---|---|---|")
     res = int(size / step)
     out = {}
@@ -364,7 +364,7 @@ def planes_table(mats, label, step=0.005, size=1.0):
         vals = E.bsdf_values(mat, smp)
         lum = E.luminance(vals["Base Color"])
         rough = vals["Roughness"]
-        shares = {f: float((E.labelled(mat, smp, f) > 0.5).mean()) for f in fams}
+        shares = {f: float(E.labelled(mat, smp, f).mean()) for f in fams}
         img = lum.reshape(res, res)
         gy, gx = np.gradient(img)
         jxx, jyy, jxy = (gx * gx).mean(), (gy * gy).mean(), (gx * gy).mean()
@@ -464,7 +464,7 @@ VIEW_PROBES = [  # label, material, point, normal, attribute maker, window (px)
     ("stone island top, far end (grazing)", "stone", (-3.1, 3.65, 0.92), (0, 0, 1), None, (48, 16)),
     ("stone island end face", "stone", (-0.9, 3.65, 0.46), (1, 0, 0), None, (32, 32)),
     ("veneer back wall (frontal)", "oak", (1.5, 5.6, 1.0), (0, -1, 0), leaf_attrs, (48, 48)),
-    ("veneer right wall (grazing)", "oak", (6.0, 3.6, 1.2), (-1, 0, 0), None, (32, 32)),
+    ("oak table top (grazing)", "oak", (1.2, 2.0, 0.40), (0, 0, 1), None, (48, 16)),
 ]
 
 

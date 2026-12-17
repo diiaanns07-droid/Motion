@@ -91,7 +91,8 @@ VEIN_FAMILIES = (
 # The island keeps one calm vein over its top/end edge (round 4 direction): a sheet of
 # the same volume through the edge point, normal (cos a, sin a, cos a) in world space
 # so its trace meets the edge at the same angle a on the top and on the end face.
-ISLAND_VEIN = {"angle_deg": 50.0, "core": 0.020, "halo": 5.0, "warp": (0.04, 1.0), "reach": (1.3, 2.0)}
+ISLAND_VEIN = {"angle_deg": 50.0, "core": 0.020, "halo": 5.0, "warp": (0.04, 1.0), "reach": (1.3, 2.0),
+               "behind_front": 0.45}       # m along the edge from the island front to the crossing point
 # Book-matched veneer from one flitch: visible fibre lean of a leaf (degrees, its sign
 # flips with every leaf), slice thickness (the next leaf is the next slice), the loose
 # side of every second leaf takes the finish a touch darker, and the specular lobe is
@@ -165,6 +166,7 @@ ROUGHNESS = {
     "glass": (0.0, 0.02),
 }
 FALLBACK_ROUGHNESS = (0.5, 0.5)
+FLAT_FACE = 0.7071                      # |normal z| above it: a horizontal face (fibres and streaks along X)
 ISLAND = {"x": [-3.5, -0.9], "y": [3.0, 4.3], "top_z": 0.92}     # used when spec has no continuity
 
 PALETTE = {
@@ -441,11 +443,13 @@ class _Tree:
             self._attributes["log filter"] = self.math("LOGARITHM", self.footprint(), 2.0, label="log2 footprint")
         return self._attributes["log filter"]
 
-    def figure_noise(self, vector, size, detail, roughness, label=""):
-        """fBm around 0.5 without the octaves below the filter: Detail = clamp(log2(size /
-        3) - log2(filter), 0, detail), so an octave fades in between 1.5 and 3 filter pixels
-        (round 4: between 1.2 and 3). Unnormalised octaves keep their amplitude when finer
-        ones drop out (Blender 3.6 has no switch and renormalises)."""
+    def figure_noise(self, vector, size, detail, roughness, label="", out_label=None):
+        """fBm around 0.5 without the detail below the pixel footprint. Octaves: Detail =
+        clamp(log2(size / 3) - log2(footprint), 0, detail), so an octave fades in between
+        1.5 and 3 footprints (round 4: between 1.2 and 3). The base octave, which Detail
+        never removes, fades with kept(size) between 2.5 and 1 footprint. Unnormalised
+        octaves keep their amplitude when finer ones drop out (Blender 3.6 has no switch
+        and renormalises the octaves it keeps)."""
         kept = self.math("MAXIMUM", self.math("MINIMUM", self.math(
             "SUBTRACT", math.log2(size / 3.0), self.log_filter()), float(detail)), 0.0, label=label + " octaves")
         node = self.node("ShaderNodeTexNoise", label, noise_dimensions="3D")
@@ -459,9 +463,11 @@ class _Tree:
             if sock is not None:
                 self.feed(sock, value)
         out = _out(node, "Fac")
-        if not raw:
-            return out
-        return self.math("MULTIPLY_ADD", out, 0.5 / _fbm_norm(detail, roughness), 0.5, label=label + " 0..1")
+        base = self.kept(size, label=label + " kept")
+        if raw:                                     # signed sum of octaves: scale it, centre on 0.5
+            return self.math("MULTIPLY_ADD", out, self.math("MULTIPLY", base, 0.5 / _fbm_norm(detail, roughness)),
+                             0.5, label=out_label or label + " 0..1")
+        return self.math("MULTIPLY_ADD", self.math("SUBTRACT", out, 0.5), base, 0.5, label=out_label or label + " 0..1")
 
     def cut_frame(self, origin, rotation):
         """Block coordinates of the stone, c = R^T (P - origin): one TEXTURE Mapping node
@@ -697,7 +703,7 @@ def _concrete(t):
     """
     s, p = SIZES_M["concrete"], t.position()
     axes = t.separate(p)
-    flat = t.math("GREATER_THAN", t.math("ABSOLUTE", t.separate(t.true_normal()).Z), 0.7071)
+    flat = t.math("GREATER_THAN", t.math("ABSOLUTE", t.separate(t.true_normal()).Z), FLAT_FACE)
     q = t.mix_vector(flat, p, t.combine(axes.Z, axes.Y, axes.X))
     element, rand, present = t.parts()
     level = t.math("MULTIPLY", present, t.math("MULTIPLY_ADD", rand, 2.0, -1.0), label="panel absorption")
@@ -827,7 +833,7 @@ def _oak(t):
     p = t.position()
     normal = t.true_normal()
     nz, axes = t.separate(normal).Z, t.separate(p)
-    flat = t.math("GREATER_THAN", t.math("ABSOLUTE", nz), 0.7071, label="flat face")
+    flat = t.math("GREATER_THAN", t.math("ABSOLUTE", nz), FLAT_FACE, label="flat face")
     element = t.attribute(PART_ID)
     present = t.math("GREATER_THAN", element, 0.5, label="05 parts present")
     parity = t.math("MULTIPLY_ADD", t.math("FLOOR", t.math("MULTIPLY", element, 0.5)), -2.0, element,
@@ -865,8 +871,7 @@ def _oak(t):
     # Directional roughness: its own fibre-aligned streaks (pores and finish), not the colour figure.
     fibre = t.figure_noise(t.mapping(q, (s["gloss_across"], s["gloss_across"], s["gloss_along"])),
                            s["gloss_across"], 1.0, 0.5, label="fibre roughness")
-    gloss = t.math("MULTIPLY", t.math("SUBTRACT", fibre, 0.5), t.kept(s["gloss_across"], label="fibre gloss kept"))
-    rough = t.map_range(t.math("MULTIPLY_ADD", gloss, 0.5, 0.4), 0.0, 1.0, *ROUGHNESS["oak"], label="roughness")
+    rough = t.map_range(t.math("MULTIPLY_ADD", fibre, 0.5, 0.15), 0.0, 1.0, *ROUGHNESS["oak"], label="roughness")
     tangent = t.mix_vector(flat, t.vmath("ADD", across_dir, t.combine(0.0, 0.0, t.math(
         "MULTIPLY", t.math("MULTIPLY", turn, lean_on), -1.0))), (0.0, 1.0, 0.0))
     tangent.node.label = "across the fibres (anisotropy tangent)"
@@ -1072,10 +1077,8 @@ def _stone(t):
     body = t.scale_color(body, t.math("MULTIPLY_ADD", fine, 0.24, 1.0))
     # Bedding: a darker bed, the body, a lighter bed, as one tint over the body.
     bed = t.figure_noise(t.mapping(c, (s["bed_along"], s["bed_along"], s["bed_across"])), s["bed_across"], 2.0,
-                         0.5, label="bedding")
+                         0.5, label="bedding", out_label="bedding, kept")
     light = tuple(1.0 + 0.35 * (b / a - 1.0) for a, b in zip(PALETTE["stone_base"][:3], PALETTE["stone_bed"][:3]))
-    bed = t.math("MULTIPLY_ADD", t.math("SUBTRACT", bed, 0.5), t.kept(s["bed_across"], label="bedding kept"),
-                 0.5, label="bedding, kept")
     tint = t.ramp(bed, [(0.33, (0.88, 0.88, 0.88, 1.0)), (0.44, (1.0, 1.0, 1.0, 1.0)), (0.56, (1.0, 1.0, 1.0, 1.0)),
                         (0.68, light + (1.0,))], label="bedding tint")
     color = t.rgb_mix(1.0, body, tint, "MULTIPLY", label="bedded body")
@@ -1305,7 +1308,7 @@ def _vein_anchor(spec):
     the top and steeply down the end face. Values come from spec.continuity.island;
     older specs without that block fall back to the task 06 layout."""
     island = dict(ISLAND, **spec.get("continuity", {}).get("island", {}))
-    return (float(island["x"][1]), float(island["y"][0]) + 0.45, float(island["top_z"]))
+    return (float(island["x"][1]), float(island["y"][0]) + ISLAND_VEIN["behind_front"], float(island["top_z"]))
 
 
 def _keys(spec):

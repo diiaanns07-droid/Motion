@@ -955,6 +955,35 @@ class Round5(unittest.TestCase):
             LIB.STONE_CUT.clear()
             LIB.STONE_CUT.update(saved)
 
+    def test_bedding_is_anisotropic_along_the_cut_frame(self):
+        # The layers lie in the block XY plane of STONE_CUT: on any face they run along the
+        # line where that plane cuts the face, and they are thin across it.
+        mat = self.mats["stone"]
+        old = self.R.set_filter(mat, 0.0005)
+        try:
+            bed_normal = np.array(LIB.block_vector((0.0, 0.0, 1.0)))
+            # block_vector maps world -> block; the bedding normal in world is R e_z
+            rx, ry, rz = LIB._cut_rotation()
+            bed_world = E._euler((rx, ry, rz)) @ np.array([0.0, 0.0, 1.0])
+            self.assertAlmostEqual(float(np.dot(bed_normal, bed_normal)), 1.0, places=9)
+            for origin, u, v, n in (((-5.0, 5.6, 0.4), (1, 0, 0), (0, 0, 1), (0, -1, 0)),
+                                    ((-3.2, 3.05, 0.92), (1, 0, 0), (0, 1, 0), (0, 0, 1)),
+                                    ((-0.9, 3.0, 0.0), (0, 1, 0), (0, 0, 1), (1, 0, 0))):
+                smp, _ = E.plane(origin, u, v, (1.2, 0.9), (240, 180), n)
+                bed = E.labelled(mat, smp, "bedding, kept").reshape(180, 240)
+                gy, gx = np.gradient(bed)
+                jxx, jyy, jxy = (gx * gx).mean(), (gy * gy).mean(), (gx * gy).mean()
+                lam = np.linalg.eigvalsh([[jxx, jxy], [jxy, jyy]])
+                coherence = (lam[1] - lam[0]) / (lam[1] + lam[0])
+                self.assertGreater(coherence, 0.6, (n, coherence))
+                trace = np.cross(bed_world, n)              # the bedding plane cut by the face
+                expected = math.degrees(math.atan2(trace @ np.array(v), trace @ np.array(u))) % 180.0
+                along = (math.degrees(0.5 * math.atan2(2 * jxy, jxx - jyy)) + 90.0) % 180.0
+                diff = min(abs(along - expected), 180.0 - abs(along - expected))
+                self.assertLess(diff, 12.0, (n, along, expected))
+        finally:
+            self.R.set_filter(mat, old)
+
     def thickness(self, label, filt=0.0001):
         """Widths (m) of the veins of one family across lines on a wall, with a filter far
         below their thickness so the drawn line is the vein itself."""

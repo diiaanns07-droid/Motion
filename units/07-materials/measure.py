@@ -37,10 +37,15 @@ WIDTHS = (960, 1920)
 PIXEL_ANGLE = SPEC["camera"]["sensor"] / SPEC["camera"]["lens"]      # image width / depth
 
 
-def load(path):
+def load_module(path):
     loader = importlib.util.spec_from_file_location("unit07_measure_%d" % zlib.crc32(str(path).encode()), path)
     module = importlib.util.module_from_spec(loader)
     loader.loader.exec_module(module)
+    return module
+
+
+def load(path):
+    module = load_module(path)
     return module, module.make_materials(bpy_mock.Bpy("4.2"), SPEC)
 
 
