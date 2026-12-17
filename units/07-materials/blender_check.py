@@ -2,11 +2,16 @@
 
     blender -b --factory-startup --python-exit-code 1 --python units/07-materials/blender_check.py
     blender -b --factory-startup --python-exit-code 1 --python units/07-materials/blender_check.py -- --render
+    blender -b --factory-startup --python-exit-code 1 --python units/07-materials/blender_check.py -- --sequence
 
 The first form inspects data only: keys, types, outputs, links, roughness,
 external data, repeat calls and untouched scene settings. With --render it
 also builds a throw-away swatch scene and writes a Cycles render to
 build/07-materials/blender_swatches.png (local output, never committed).
+With --sequence (round 4) it renders frames 170..176 forward and backward at
+960x540, AgX, the spec exposure, one seed: the island of unit 06 (top slab,
+waterfall panel, 4 mm edge round) in front of unit-05-like veneer panels, and
+prints the frame-to-frame change in a veneer and an island window.
 """
 import importlib.util
 import json
@@ -99,6 +104,14 @@ def check(lib, spec):
              for s_ in n.outputs for l in s_.links if s_.name == "View Z Depth"]
     if lib.VERSION >= 3 and not depth:
         problems.append("glass: no close-camera fade on View Z Depth")
+    # Round 4: no texture reads the camera; the island vein is drawn around the real edge.
+    for key, mat in first.items():
+        if key != "glass" and lib.VERSION >= 4 and any(
+                n.bl_idname == "ShaderNodeCameraData" for n in mat.node_tree.nodes):
+            problems.append("%s: a texture reads the camera" % key)
+    if lib.VERSION >= 4 and not any(n.label == "distance from the island edge"
+                                    for n in first["stone"].node_tree.nodes):
+        problems.append("stone: the island vein is not drawn around the island edge")
     # A material saved by round 1 is rebuilt in place, keeping its datablock.
     stone = first["stone"]
     pointer, stone["motion_version"] = stone.as_pointer(), 1
@@ -223,6 +236,94 @@ def render_swatches(mats, path):
     print("07 swatches written to", path)
 
 
+def _box(name, lo, hi, material, bevel=0.0, attrs=None):
+    x0, y0, z0 = lo
+    x1, y1, z1 = hi
+    verts = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0), (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]
+    faces = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(verts, [], faces)
+    if attrs:
+        layer = mesh.uv_layers.new(name="UVMap")
+        uvs = [c for f in faces for i in f for c in (verts[i][0] + attrs[2], verts[i][2] + attrs[2])]
+        try:
+            layer.uv.foreach_set("vector", uvs)
+        except AttributeError:
+            layer.data.foreach_set("uv", uvs)
+        mesh.attributes.new(name="05_element", type="INT", domain="FACE").data.foreach_set("value", [attrs[0]] * 6)
+        mesh.attributes.new(name="05_rand", type="FLOAT", domain="FACE").data.foreach_set("value", [attrs[1]] * 6)
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    mesh.materials.append(material)
+    if bevel:
+        mod = obj.modifiers.new("07_round", "BEVEL")
+        mod.width, mod.segments = bevel, 2
+    return obj
+
+
+def render_sequence(mats, spec, out):
+    """Frames 170..176 and back: island edge and veneer in motion (round 4 acceptance)."""
+    sys.path.insert(0, str(ROOT / "core"))
+    import contract
+    import numpy as np
+    scene = bpy.data.scenes.new("07_sequence")
+    scene.render.engine = "CYCLES"
+    scene.cycles.samples, scene.cycles.seed, scene.cycles.use_animated_seed = 64, 7, False
+    scene.render.resolution_x, scene.render.resolution_y, scene.render.resolution_percentage = 960, 540, 100
+    scene.view_settings.view_transform = "AgX"
+    scene.view_settings.exposure = spec.get("continuity", {}).get("exposure_ev", -1.05)
+    world = bpy.data.worlds.new("07_sequence_world")
+    if getattr(world, "use_nodes", True) is False:
+        world.use_nodes = True
+    next(n for n in world.node_tree.nodes if n.bl_idname == "ShaderNodeBackground").inputs[
+        "Color"].default_value = (0.20, 0.21, 0.23, 1.0)
+    scene.world = world
+    isl = dict({"x": [-3.5, -0.9], "y": [3.0, 4.3], "top_z": 0.92}, **spec.get("continuity", {}).get("island", {}))
+    (x0, x1), (y0, y1), top = isl["x"], isl["y"], isl["top_z"]
+    parts = [_box("07_island_top", (x0, y0, top - 0.06), (x1 - 0.062, y1, top), mats["stone"], 0.004),
+             _box("07_island_end", (x1 - 0.06, y0, 0.0), (x1, y1, top), mats["stone"], 0.004),
+             _box("07_floor", (-6.0, 0.0, -0.02), (6.0, 5.6, 0.0), mats["parquet"])]
+    for k in range(12):                     # veneer panels, 0.56 m pitch from x = 6.0, ids rising right
+        a = 6.0 - (k + 1) * 0.56
+        parts.append(_box("07_veneer_%d" % k, (a + 0.004, 5.6, 0.0), (a + 0.556, 5.62, 2.8), mats["oak"],
+                          attrs=(40 - k, ((k * 37) % 100) / 100.0, 3.1 * k)))
+    for obj in parts:
+        scene.collection.objects.link(obj)
+    lamp = bpy.data.lights.new("07_sequence_key", type="AREA")
+    lamp.energy, lamp.size = 900.0, 2.5
+    key_light = bpy.data.objects.new("07_sequence_key", lamp)
+    key_light.location = (-1.0, 2.0, 2.9)
+    scene.collection.objects.link(key_light)
+    cam = bpy.data.cameras.new("07_sequence_camera")
+    cam.sensor_fit, cam.sensor_width, cam.lens = "HORIZONTAL", spec["camera"]["sensor"], spec["camera"]["lens"]
+    camera = bpy.data.objects.new("07_sequence_camera", cam)
+    camera.rotation_euler = (math.pi / 2, 0.0, 0.0)
+    scene.collection.objects.link(camera)
+    scene.camera = camera
+    out.mkdir(parents=True, exist_ok=True)
+    frames = list(range(170, 177))
+    images = {}
+    for direction, order in (("forward", frames), ("backward", frames[::-1])):
+        for f in order:
+            x, y, z, shift = contract.pose(f)
+            camera.location, cam.shift_x = (x, y, z), shift
+            scene.frame_set(f)
+            scene.render.filepath = str(out / ("seq_%s_%03d.png" % (direction, f)))
+            bpy.ops.render.render(write_still=True, scene=scene.name)
+            img = bpy.data.images.load(scene.render.filepath)
+            px = np.array(img.pixels[:]).reshape(540, 960, 4)[::-1, :, :3] @ [0.2126, 0.7152, 0.0722]
+            images[(direction, f)] = px
+            bpy.data.images.remove(img)
+    windows = {"veneer": (slice(270, 330), slice(510, 630)), "island end face": (slice(380, 480), slice(120, 240))}
+    for name, (rows, cols) in windows.items():
+        steps = [float(np.abs(images[("forward", b)][rows, cols] - images[("forward", a)][rows, cols]).mean())
+                 for a, b in zip(frames, frames[1:])]
+        same = max(float(np.abs(images[("forward", f)] - images[("backward", f)]).max()) for f in frames)
+        print("07 sequence %-15s mean change per frame %s; forward vs backward max %.4f" % (
+            name, " ".join("%.4f" % v for v in steps), same))
+    print("07 sequence frames written to", out)
+
+
 def main():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     print("07 check: Blender", bpy.app.version_string)
@@ -236,6 +337,8 @@ def main():
     print("07 PASS data checks for %d materials" % len(mats))
     if "--render" in argv:
         render_swatches(mats, ROOT / "build" / "07-materials" / "blender_swatches.png")
+    if "--sequence" in argv:
+        render_sequence(mats, spec, ROOT / "build" / "07-materials" / "sequence")
 
 
 main()

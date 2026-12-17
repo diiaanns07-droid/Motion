@@ -8,5 +8,7 @@
 python units/07-materials/test_materials.py
 python units/07-materials/emulate.py --out build/07-materials
 python units/07-materials/frames.py
+python units/07-materials/edge_motion.py
 blender -b --factory-startup --python-exit-code 1 --python units/07-materials/blender_check.py
+blender -b --factory-startup --python-exit-code 1 --python units/07-materials/blender_check.py -- --sequence
 ```

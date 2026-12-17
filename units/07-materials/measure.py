@@ -154,9 +154,26 @@ def ring_phase(mat, P, normal, attrs):
     return E.labelled(mat, E.Sample(P, normal, attrs=attrs), "growth ring 0..1")
 
 
+def restart(mat, pa, pb, normal, aa, ab, keep=None):
+    """How much the wood pattern restarts between two lines of points: the circular
+    spread of the ring phase when rings are drawn, else 1 - corr of the figure streaks
+    (round 4 leaves the sub-pixel rings out)."""
+    labels = {n.label for n in mat.node_tree.nodes}
+    if "growth ring 0..1" in labels:
+        ra, rb = ring_phase(mat, pa, normal, aa), ring_phase(mat, pb, normal, ab)
+        delta = rb - ra
+        return circular_spread(delta if keep is None else delta[keep])
+    va = E.labelled(mat, E.Sample(pa, normal, attrs=aa), "figure streaks")
+    vb = E.labelled(mat, E.Sample(pb, normal, attrs=ab), "figure streaks")
+    if keep is not None:
+        va, vb = va[keep], vb[keep]
+    return float(1.0 - np.corrcoef(va, vb)[0, 1])
+
+
 def joint_table(mats, label):
     print("\n### Joints, %s (synthetic unit-05 parts with 05_element, 05_rand, UVMap)" % label)
-    print("| place | samples | ring-phase spread across the line | mean abs lum step |")
+    print("| place | samples | pattern restart across the line (ring-phase spread, or 1 - corr of streaks) | "
+          "mean abs lum step |")
     print("|---|---|---|---|")
     mat = mats["parquet"]
     ys = np.arange(2.7, 5.5, 0.004)
@@ -169,10 +186,9 @@ def joint_table(mats, label):
             pts = [np.stack([np.full_like(ys, x0 + o), ys, np.zeros_like(ys)], 1) for o in offsets]
             att = [floor_parts(q[:, 0], q[:, 1])[0] for q in pts]
             keep = (att[0]["05_element"] > 0) & (att[1]["05_element"] > 0)
-            ra, rb = (ring_phase(mat, q, (0, 0, 1), a) for q, a in zip(pts, att))
             la, lb = (E.luminance(E.bsdf_values(mat, E.Sample(q, (0, 0, 1), attrs=a))["Base Color"])
                       for q, a in zip(pts, att))
-            spreads.append(circular_spread((rb - ra)[keep]))
+            spreads.append(restart(mat, pts[0], pts[1], (0, 0, 1), att[0], att[1], keep))
             steps.append(float(np.mean(np.abs(lb - la)[keep])))
             count += int(keep.sum())
         rows[name] = (float(np.mean(spreads)), float(np.mean(steps)))
@@ -186,10 +202,9 @@ def joint_table(mats, label):
             xj = -0.72 + k * 0.604 - 0.002
             pts = [np.stack([np.full_like(zs, xj + o), np.full_like(zs, 5.6), zs], 1) for o in offsets]
             att = [wall_parts(q[:, 0], zs) for q in pts]
-            ra, rb = (ring_phase(oak, q, (0, -1, 0), a) for q, a in zip(pts, att))
             la, lb = (E.luminance(E.bsdf_values(oak, E.Sample(q, (0, -1, 0), attrs=a))["Base Color"])
                       for q, a in zip(pts, att))
-            spreads.append(circular_spread(rb - ra))
+            spreads.append(restart(oak, pts[0], pts[1], (0, -1, 0), att[0], att[1]))
             steps.append(float(np.mean(np.abs(lb - la))))
         rows[name] = (float(np.mean(spreads)), float(np.mean(steps)))
         print("| veneer, %s | %d | %.2f | %.4f |" % (name, 6 * len(zs), rows[name][0], rows[name][1]))
@@ -201,7 +216,8 @@ def joint_table(mats, label):
     inside = (edge > 0.004) & (attrs["05_element"] > 0)
     seams = int(np.sum(np.diff((rough[inside] > 0.7).astype(int)) == 1))
     print("painted seams inside physical boards along a 2 m line: %d" % seams)
-    print("neighbours across one side joint (x, y, ring phase, luminance, part):")
+    shown = "growth ring 0..1" if any(n.label == "growth ring 0..1" for n in mat.node_tree.nodes) else "figure streaks"
+    print("neighbours across one side joint (x, y, %s, luminance, part):" % shown)
     for row in (-2, 1):
         x0 = row * 0.192
         for y in (3.31, 4.07):
@@ -210,7 +226,7 @@ def joint_table(mats, label):
                 q = np.array([[x0 + o, y, 0.0]])
                 a = floor_parts(q[:, 0], q[:, 1])[0]
                 s_ = E.Sample(q, (0, 0, 1), attrs=a)
-                vals.append("(%.4f, %.2f) %.2f %.3f #%d" % (x0 + o, y, E.labelled(mat, s_, "growth ring 0..1")[0],
+                vals.append("(%.4f, %.2f) %.2f %.3f #%d" % (x0 + o, y, E.labelled(mat, s_, shown)[0],
                                                             E.luminance(E.bsdf_values(mat, s_)["Base Color"])[0],
                                                             a["05_element"][0]))
             print("  " + " | ".join(vals))
