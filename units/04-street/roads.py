@@ -438,14 +438,13 @@ class Network:
             self.through_nodes += 1
             v = self.node_xy[node]
             n = len(groups)
-            reach = (MITER_LIMIT + 1) * max(max(self.roads[e[2]]["half"].values()) for e in found)
             for g in range(n):
                 if g in taken:
                     continue
                 cw = next(groups[(g - s) % n][0] for s in range(1, n) if (g - s) % n in taken)
                 ccw = next(groups[(g + s) % n][0] for s in range(1, n) if (g + s) % n in taken)
                 sweep = (ccw[0] - cw[0]) % (2 * math.pi)
-                wedge = (v, cw[1], ccw[1], sweep, reach)
+                wedge = (v, cw[1], ccw[1], sweep)
                 for e in groups[g]:
                     self.stems.setdefault(e[2], []).append(wedge)
                     self.stem_ends[(e[2], e[3], node)] = wedge
@@ -577,12 +576,6 @@ def _wedge(poly, wedge):
     return [p for p in parts if p]
 
 
-def _near(box, v, radius):
-    dx = max(box[0] - v[0], 0.0, v[0] - box[2])
-    dy = max(box[1] - v[1], 0.0, v[1] - box[3])
-    return dx * dx + dy * dy <= radius * radius
-
-
 def _stem_reach(wedge, w, h):
     """How far a stem leaving its node along w runs on behind the node, so that both of its edges
     reach the centerline it ends in before the wedge cuts it there: on an oblique junction the
@@ -611,11 +604,12 @@ def stroke_pieces(net, band, limit=MITER_LIMIT):
             continue
         length = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
         u = ((pb[0] - pa[0]) / length, (pb[1] - pa[1]) / length)
+        cuts = [w for w in (net.stem_ends.get((i, k, na)), net.stem_ends.get((i, k, nb))) if w]
         back = _stem_reach(net.stem_ends.get((i, k, na)), u, h)
         ahead = _stem_reach(net.stem_ends.get((i, k, nb)), (-u[0], -u[1]), h)
         qa = (pa[0] - back * u[0], pa[1] - back * u[1])
         qb = (pb[0] + ahead * u[0], pb[1] + ahead * u[1])
-        items.append((i, (min(pa[:2], pb[:2]), max(pa[:2], pb[:2])), _rect(qa, qb, h), _plane(pa, pb)))
+        items.append((i, (min(pa[:2], pb[:2]), max(pa[:2], pb[:2])), _rect(qa, qb, h), _plane(pa, pb), cuts))
         ends.setdefault(na, []).append((math.atan2(u[1], u[0]), u, i, h, pa[2]))
         ends.setdefault(nb, []).append((math.atan2(-u[1], -u[0]), (-u[0], -u[1]), i, h, pb[2]))
     for node, found in ends.items():
@@ -632,14 +626,13 @@ def stroke_pieces(net, band, limit=MITER_LIMIT):
             if poly:
                 owner = min((ei[2], ej[2]), key=lambda i: net.order[i])
                 z = ei[4] if owner == ei[2] else ej[4]
-                items.append((owner, (v, v), poly, (0.0, 0.0, z)))
+                items.append((owner, (v, v), poly, (0.0, 0.0, z), []))
     items.sort(key=lambda it: (net.order[it[0]], it[1]))
     out = []
-    for i, _, poly, plane in items:
+    for i, _, poly, plane, cuts in items:
         parts = [poly]
-        for wedge in net.stems.get(i, ()):
-            if _near(_bbox(poly), wedge[0], wedge[4]):
-                parts = [q for p in parts for q in _wedge(p, wedge)]
+        for wedge in cuts:               # only the segment that ends at the stem's node is cut
+            parts = [q for p in parts for q in _wedge(p, wedge)]
         out += [(i, p, plane) for p in parts]
     return out
 
@@ -833,7 +826,7 @@ def axis_cover(net, pieces, planes=None):
             box = (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
             for n in grid.query(box):
                 layer, j, poly, _ = pieces[n]
-                span = _seg_range(a, b, _halfplanes(poly))
+                span = _seg_range(a, b, [(nx, ny, c - 1e-6) for nx, ny, c in _halfplanes(poly)])
                 if span:
                     (mine if j == i and layer == centre else theirs).append(span)
             covered_own = _union_length(mine)
@@ -953,7 +946,7 @@ def surface_step(pieces, height):
         lift = height if layer in RAISED else 0.0
         for a, b in zip(poly, poly[1:] + poly[:1]):
             edges.append((a, b, n, lift, layer in RAISED))
-    worst, grid = 0.0, Grid(1.0)
+    worst, grid = 0.0, Grid()
     for k, (a, b, *_) in enumerate(edges):
         grid.add(k, (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])))
     for k, (a, b, n, lift, raised) in enumerate(edges):
@@ -1610,6 +1603,10 @@ def structure_clearance(pieces, structures, origin, layers=None):
         box = _bbox(ring)
         for n in grid.query((box[0] - CLEAR_REACH, box[1] - CLEAR_REACH, box[2] + CLEAR_REACH, box[3] + CLEAR_REACH)):
             layer, rid, poly, _ = pieces[n]
+            other = _bbox(poly)
+            gap = math.hypot(max(other[0] - box[2], box[0] - other[2], 0.0), max(other[1] - box[3], box[1] - other[3], 0.0))
+            if gap > min(best.get(rid, CLEAR_REACH), CLEAR_REACH) or (gap > 0.0 and gap == best.get(rid)):
+                continue                  # its bounding box is already farther than the nearest found
             d = poly_ring_distance(poly, ring)
             if d <= CLEAR_REACH:
                 best[rid] = min(best.get(rid, math.inf), d)

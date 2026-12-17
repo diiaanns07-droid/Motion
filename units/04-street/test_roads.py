@@ -332,8 +332,9 @@ class Junctions(unittest.TestCase):
         for rid in ("main", "side", "lane", "walk"):
             e = lengths[rid]
             self.assertAlmostEqual(e["axis_own_m"] + e["axis_other_m"] + e["axis_gap_m"], e["input_m"], places=9)
-        self.assertAlmostEqual(lengths["side"]["axis_other_m"], 3.5, places=9)
-        self.assertAlmostEqual(lengths["main"]["axis_own_m"], 80.0, places=9)
+        # axis cover counts a centerline lying on a shared edge as covered: 1 micrometre tolerance
+        self.assertAlmostEqual(lengths["side"]["axis_other_m"], 3.5, delta=1e-5)
+        self.assertAlmostEqual(lengths["main"]["axis_own_m"], 80.0, delta=1e-5)
 
     def test_crossing_roads_open_each_other(self):
         for angle in (90.0, 55.0):
@@ -349,8 +350,8 @@ class Junctions(unittest.TestCase):
                 self.assertEqual([c[0] for c in cover(result, X0 + t * math.cos(a) + 1e-3, Y0 + t * math.sin(a))],
                                  ["carriageway"], (angle, side))
             lengths = result["report"]["lengths"]
-            self.assertAlmostEqual(lengths["main"]["axis_own_m"], 80.0, places=9)
-            self.assertAlmostEqual(lengths["cross"]["axis_other_m"], 7.0 / math.sin(a), places=6)
+            self.assertAlmostEqual(lengths["main"]["axis_own_m"], 80.0, delta=1e-5)
+            self.assertAlmostEqual(lengths["cross"]["axis_other_m"], 7.0 / math.sin(a), delta=1e-5)
 
     def test_y_junction_needs_no_cut(self):
         arms = [("y%d" % k, "residential", [at(0, 0), at(30 * math.cos(math.radians(90 + 120 * k)),
@@ -400,6 +401,19 @@ class Junctions(unittest.TestCase):
         self.assertAlmostEqual(gaps[0][3], 1.5, places=9)
         self.assertEqual(result["report"]["junctions"]["stems"], 0)
         self.assertEqual(cover(result, X0 + 10, Y0 + 4.5), [("snow", "main")])
+
+    def test_stem_cut_stays_on_its_own_segment(self):
+        """A path that ends on a wide street (a stem there) and crosses the same street 10 m
+        further on keeps its crossing: the stem's cut belongs to the segment that ends at the T,
+        not to every piece of the path near it (regression found by the 1000-polyline profile)."""
+        loop = ("loop", "footway", [at(0, 0), at(0, 15), at(10, 15), at(10, -15)])
+        data = district(MAIN, loop)
+        result = R.road_mesh(data, {"main": street(12.0), "loop": {"path": [1.5, "measured"], "snow": [0.4, "estimate"]}})
+        self.assertEqual(R.overlap_area(result["pieces"]), 0.0)
+        self.assertEqual(result["report"]["junctions"]["stems"], 1)
+        self.assertAlmostEqual(result["report"]["lengths"]["loop"]["axis_gap_m"], 0.0, places=9)
+        self.assertEqual(cover(result, X0 + 10.013, Y0 - 11.0), [("path", "loop")])
+        self.assertEqual(cover(result, X0 + 0.013, Y0 + 11.0), [("path", "loop")])
 
     def test_walls_close_the_raised_bands(self):
         result = R.road_mesh(district(MAIN), {"main": street(7.0)})
@@ -778,5 +792,173 @@ class Build(unittest.TestCase):
             self.assertEqual(len(ctx["bpy"].data.materials), 0)
 
 
+# ------------------------------------------------------------------ report and profile
+
+def synthetic_city(count=1000, seed=1729):
+    """count synthetic polylines around the arbitrary zero: a jittered street grid cut into one
+    way per block (T, X and L nodes everywhere, OSM style), trodden paths across the blocks, and
+    one block footprint per block 3 m behind the street's outer edge. Nothing here is real."""
+    import random
+    rng = random.Random(seed)
+    lines, spacing, roads, widths, structures = 15, 60.0, [], {}, []
+    jitter = {(i, j): (rng.uniform(-3, 3), rng.uniform(-3, 3)) for i in range(lines) for j in range(lines)}
+    grid = lambda i, j: (i * spacing + jitter[i, j][0], j * spacing + jitter[i, j][1])
+    for axis in (0, 1):
+        for i in range(lines):
+            w = rng.choice((6.0, 7.0, 8.0, 10.0, 12.0))
+            for j in range(lines - 1):
+                a, b = (grid(i, j), grid(i, j + 1)) if axis else (grid(j, i), grid(j + 1, i))
+                mid = ((a[0] + b[0]) / 2 + rng.uniform(-1, 1), (a[1] + b[1]) / 2 + rng.uniform(-1, 1))
+                rid = f"s{axis}{i:02d}{j:02d}"
+                roads.append((rid, rng.choice(("residential", "tertiary", "service")), [at(*a), at(*mid), at(*b)]))
+                widths[rid] = street(w, snow=(rng.uniform(0.8, 1.6), "estimate"))
+    n = 0
+    while len(roads) < count:                 # paths round the blocks, to the street, across the yards
+        i, j = rng.randrange(lines - 1), rng.randrange(lines - 1)
+        x0, y0 = grid(i, j)
+        ring = [(x0 + 12.5, y0 + 12.5), (x0 + 47.5, y0 + 12.5), (x0 + 47.5, y0 + 47.5), (x0 + 12.5, y0 + 47.5)]
+        kind = rng.random()
+        if kind < 0.5:
+            k = rng.randrange(4)
+            pts = [ring[(k + m) % 4] for m in range(rng.randint(2, 4))]
+        elif kind < 0.8:
+            x = x0 + rng.uniform(16, 44)
+            pts = [(x, y0 + 12.5), (x + rng.uniform(-2, 2), y0)] if rng.random() < 0.5 else [(x, y0 + 47.5), (x, y0 + 60)]
+        else:
+            pts = [(x0 + rng.uniform(12.5, 20), y0 + rng.uniform(32, 36)), (x0 + rng.uniform(26, 34), y0 + rng.uniform(38, 44)),
+                   (x0 + rng.uniform(40, 47.5), y0 + rng.uniform(32, 36))]
+        rid = f"f{n:03d}"
+        roads.append((rid, rng.choice(("footway", "path", "pedestrian")), [at(*p) for p in pts]))
+        widths[rid] = {"path": [rng.uniform(1.0, 2.0), "estimate"], "snow": [0.4, "estimate"]}
+        n += 1
+    for i in range(lines - 1):
+        for j in range(lines - 1):
+            x0, y0 = grid(i, j)
+            structures.append((f"b{i:02d}{j:02d}", [at(x0 + 14, y0 + 14), at(x0 + 46, y0 + 14), at(x0 + 46, y0 + 30),
+                                                    at(x0 + 14, y0 + 30)], 18.0, "block", "estimate"))
+    return district(*roads[:count], structures=structures), widths
+
+
+def profile(count=1000):
+    import cProfile
+    import pstats
+    import time
+    data, widths = synthetic_city(count)
+    started = time.perf_counter()
+    prof = cProfile.Profile()
+    prof.enable()
+    result = R.road_mesh(data, widths)
+    prof.disable()
+    total = time.perf_counter() - started
+    plain = time.perf_counter()
+    R.road_mesh(data, widths)
+    plain = time.perf_counter() - plain
+    check = time.perf_counter()
+    overlap = R.overlap_area(result["pieces"])
+    check = time.perf_counter() - check
+    rep = result["report"]
+    print(f"{count} polylines, {sum(len(r[2]) for r in data['roads'])} vertices, {len(data['structures'])} structures")
+    print(f"road_mesh {plain:.2f} s without the profiler ({total:.2f} s with it); overlap check {check:.2f} s, "
+          f"overlap {overlap:.2e} m2")
+    print("pieces", rep["pieces"], "walls", {k: v["walls"] for k, v in result["layers"].items() if v["walls"]})
+    print("faces", {k: len(v["faces"]) for k, v in result["layers"].items()},
+          "vertices", sum(len(v["verts"]) for v in result["layers"].values()))
+    print("junctions", {k: (v if not isinstance(v, list) else len(v)) for k, v in rep["junctions"].items()})
+    gaps = sum(e["axis_gap_m"] for e in rep["lengths"].values() if e["owned_m"] is not None)
+    print(f"axis: input {sum(e['input_m'] for e in rep['lengths'].values()):.1f} m, own "
+          f"{sum(e.get('axis_own_m', 0) for e in rep['lengths'].values()):.1f} m, under another road "
+          f"{sum(e.get('axis_other_m', 0) for e in rep['lengths'].values()):.1f} m, uncovered {gaps:.2e} m")
+    near = [d for d in rep["structure_clearance_m"].values()]
+    print(f"structures: {len(near)} roads within {R.CLEAR_REACH:.0f} m, min clearance {min(near):.2f} m, "
+          f"contacts {len(rep['structure_contacts'])}, impassable {len(rep['impassable'])}")
+    stats = pstats.Stats(prof)
+    stats.sort_stats("cumulative")
+    width = max(len(f"{f[2]} ({Path(f[0]).name}:{f[1]})") for f in stats.stats)
+    print("cumulative s  own s    calls  function")
+    rows = sorted(stats.stats.items(), key=lambda kv: -kv[1][3])
+    for (filename, line, name), (cc, nc, tt, ct, _) in rows[:14]:
+        if Path(filename).name in ("roads.py", "test_roads.py"):
+            print(f"{ct:12.2f} {tt:6.2f} {nc:8d}  {name} ({Path(filename).name}:{line})")
+
+
+def report():
+    """Tables quoted in NOTES.md: axis lengths, gaps and overlaps before and after the junction
+    step, impassable stretches, clearance to structures, the route and its frames."""
+    print("AXIS LENGTHS, town (m): input / own band / under another road / uncovered / owned area / width")
+    town = R.road_mesh(TOWN, TOWN_W)
+    for rid, e in town["report"]["lengths"].items():
+        print(f"  {rid:6s} {e['input_m']:7.3f} {e['axis_own_m']:7.3f} {e['axis_other_m']:7.3f} {e['axis_gap_m']:8.1e}"
+              f" {e['owned_m']:8.3f}")
+    print(f"  overlap {R.overlap_area(town['pieces']):.1e} m2, outlines {len(loops(town))}, "
+          f"surface step {town['report']['junctions']['surface_step_m']:.1e} m")
+    print("JUNCTIONS before (step 1: no T/X vertex, square stem caps) and after, same data")
+    original = (R.Network._insert_junction_points, R.Network._topology)
+
+    def naive(enabled):
+        if enabled:
+            R.Network._insert_junction_points = lambda self: 0
+
+            def topology(self):
+                original[1](self)
+                self.stems, self.stem_ends = {}, {}
+            R.Network._topology = topology
+        else:
+            R.Network._insert_junction_points, R.Network._topology = original
+
+    stem = ("side", "service", [at(0, 0), at(40 * math.cos(math.radians(30)), 20)])
+    cases = (("oblique T 10 m into 7 m at 30 deg", district(MAIN, stem), {"main": street(7.0), "side": street(10.0)}),
+             ("T 5.5 m into 7 m at 90 deg", district(MAIN, ("side", "service", [at(0, 0), at(0, 30)])),
+              {"main": street(7.0), "side": street(5.5)}),
+             ("X 6 m over 7 m at 55 deg", district(MAIN, ("cross", "residential",
+                                                         [at(-25 * math.cos(0.96), -25 * math.sin(0.96)),
+                                                          at(25 * math.cos(0.96), 25 * math.sin(0.96))])),
+              {"main": street(7.0), "cross": street(6.0)}))
+    print("  case                              version  past centre m2  cw past far edge m2  overlap m2  outlines  curb outlines")
+    for label, data, widths in cases:
+        for version in ("before", "after"):
+            naive(version == "before")
+            try:
+                res = R.road_mesh(data, widths)
+            finally:
+                naive(False)
+            other = [r for r in widths if r != "main"][0]
+            past = clipped_area(pieces_of(res, road=other), 0, -1, -Y0) if other == "side" else 0.0
+            far = clipped_area(pieces_of(res, "carriageway"), 0, -1, -(Y0 - 3.5)) if other == "side" else 0.0
+            print(f"  {label:33s} {version:7s} {past:14.3f} {far:20.3f} {R.overlap_area(res['pieces']):11.1e}"
+                  f" {len(loops(res)):9d} {len(loops(res, {'curb'})):14d}")
+    print("IMPASSABLE AND CLEARANCE, hill district")
+    blocked = dict(HILL, structures=HILL["structures"] + [["b2", [at(60, 18), at(64, 18), at(64, 30), at(60, 30)],
+                                                             None, "kiosk", "measured"]])
+    for label, data in (("as built", HILL), ("with a kiosk on the hill road", blocked)):
+        rep = R.road_mesh(data, HILL_W)["report"]
+        print(f"  {label}: impassable {rep['impassable']}")
+        print(f"    clearance to structures within {R.CLEAR_REACH:.0f} m: "
+              f"{ {k: round(v, 3) for k, v in rep['structure_clearance_m'].items()} }, contacts {rep['structure_contacts']}")
+    print("ROUTE approach -> hill, start 40 m, spec speed, frames 1..432")
+    route = R.road_mesh(HILL, HILL_W, route=ROUTE, spec=SPEC432)["report"]["route"]
+    for key, value in route.items():
+        print(f"  {key}: {value}")
+    ctx = run({"district": HILL, "road_widths": HILL_W, "car_route": ROUTE}, spec=SPEC432)
+    obs = TS.objects(ctx)
+    print("  frame  s m      x        y        z      yaw deg  pitch deg  wheel FL rad  wheel FR rad")
+    for f in (1, 144, 287, 73, 144, 340, 432):
+        loc = [TS.channel(obs["04_car"], "location", i, f) - (X0, Y0, 0)[i] for i in range(3)]
+        rot = [TS.channel(obs["04_car"], "rotation_euler", i, f) for i in range(3)]
+        fl, fr = (TS.channel(obs[f"04_wheel_{w}"], "rotation_euler", 1, f) for w in ("FL", "FR"))
+        print(f"  {f:5d} {s_of(f):7.3f} {loc[0]:8.3f} {loc[1]:8.3f} {loc[2]:6.3f} {math.degrees(rot[2]):8.3f}"
+              f" {math.degrees(-rot[1]):9.3f} {fl:13.6f} {fr:13.6f}")
+    bend = ("bend", "residential", [at(-40, 0), at(0, 0), at(40 * math.cos(math.radians(150)),
+                                                              40 * math.sin(math.radians(150)))])
+    sharp = R.road_mesh(district(bend), {"bend": STREET}, route={"roads": ["bend"], "start_m": 20.0},
+                        spec=SPEC432)["report"]["route"]
+    print(f"  150 deg bend: max steer {sharp['max_steer_deg']:.1f} deg, beyond lock {sharp['steer_beyond_lock_m']},"
+          f" front axle off route {sharp['front_axle_off_route_m']:.3f} m")
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    if "--profile" in sys.argv:
+        profile()
+    elif "--report" in sys.argv:
+        report()
+    else:
+        unittest.main(verbosity=2)
