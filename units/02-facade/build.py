@@ -6,11 +6,17 @@ head frames recessed into the slabs with a drained rebate and weep slots, and
 an external sill flashing with a drip. The geometry is plain Python data, so it
 can be checked without Blender; build(ctx) only turns it into meshes.
 
-Glass has two modes. "optical" (the default, used for rendering) gives every
-pane one open face on spec.continuity.glass_y, -0.012 and +0.012, with the
-normal to the street: material 07 treats one face as a whole pane, so a ray
-into the room meets exactly two optical surfaces. "section" keeps the closed
-8 | 16 | 8 mm panes for checks of the section, edges, drainage and gaskets.
+Glass follows the shader that spends it (optics.py traces both, round 5):
+"optical" gives every pane one open face on spec.continuity.glass_y, -0.012
+and +0.012, with the normal to the street, for a shader that describes a whole
+pane per surface (material 07): a ray into the room meets exactly two optical
+surfaces. "film" gives every pane a closed 0.4 mm slab on the same plane, for a
+shader that describes one air/glass interface (a refracting Principled or Glass
+BSDF, as in the pilot palette): every entry is paired with an exit, so nothing
+bends, magnifies or traps light, and the 12 mm close-up clip never cuts a pane
+on a rendered frame. build(ctx) picks the mode from the glass material.
+"section" keeps the closed 8 | 16 | 8 mm panes for checks of the section,
+edges, drainage and gaskets.
 
 Metres. X along the facade, Y into the room (street at y<0), Z up. The glass
 unit is centred on y=0. The mullion nose, 65 mm wide, crosses that plane, so
@@ -46,7 +52,10 @@ CAP_GROOVE = 0.005   # 90 degree V groove: two facets, darkened by a double refl
 GASKET_REVEAL = 0.006  # outer gasket beyond the 85 mm cap: >= 2 px at 960 on the near side, and on
                        # both sides in a frontal view; an oblique view hides the far one behind the cap
 GLASS_Y = (-0.012, 0.012)  # optical planes when the spec has no continuity.glass_y
-GLASS_MODES = ("optical", "section")
+GLASS_MODES = ("optical", "film", "section")
+FILM = 0.0004        # glass="film": both interfaces of a pane, 0.2 mm either side of its plane
+GLASS_FOR = {"panel": "optical", "interface": "film"}    # shader model -> geometry, see glass_model
+REFRACTING = ("BSDF_GLASS", "BSDF_REFRACTION")
 
 
 def section(spec):
@@ -326,6 +335,9 @@ def _bay(s, i, a, b, glass="optical"):
         if glass == "section":
             parts.append(_part(name, name, pivot, "glass", "glass", "v",
                                _prism(_rect(y0, y1, gb, gt), x0, x1, _along)))
+        elif glass == "film":
+            parts.append(_part(name, name, pivot, "glass", "glass", "film",
+                               _prism(_rect(y - FILM / 2, y + FILM / 2, gb, gt), x0, x1, _along)))
         else:
             parts.append(_part(name, name, pivot, "glass", "glass", "plane",
                                _plane(x0, x1, y, gb, gt), closed=False))
@@ -365,7 +377,8 @@ def _bay(s, i, a, b, glass="optical"):
 def facade_parts(spec, glass="optical", edge=EDGE_DEFAULT):
     """Every part of the facade in world coordinates.
 
-    glass="optical": two open planes per bay, the rendering mode.
+    glass="optical": two open planes per bay, for a shader that is a whole pane (unit 07).
+    glass="film": two closed 0.4 mm slabs on the same planes, for a refracting interface shader.
     glass="section": closed 8 | 16 | 8 mm panes, every part a closed solid.
     edge: the cap corner that build(ctx) renders is EDGE_DEFAULT; "satin" (round 3),
     "satin_r2" and "chamfer" only reproduce the variants compared in NOTES.md.
@@ -425,14 +438,48 @@ def _rubber(bpy):
     return mat
 
 
-def build(ctx, glass="optical"):
-    """Link the facade to ctx["collection"]. glass="section" is for checks, not for the render."""
+def glass_model(material):
+    """How the glass shader spends one surface: "panel" (a whole pane) or "interface".
+
+    material["motion_glass"] = "panel" | "interface" decides when present. Otherwise a
+    refracting BSDF in the node tree (Glass, Refraction, Principled with transmission) is
+    one air/glass interface; anything else, a missing tree included, counts as a whole
+    pane, the unit 07 thin glass that the open planes were made for.
+    """
+    get = getattr(material, "get", None)
+    tag = get("motion_glass") if callable(get) else None
+    if tag in GLASS_FOR:
+        return tag
+    tree = getattr(material, "node_tree", None)
+    if tree is None or not getattr(material, "use_nodes", True):
+        return "panel"
+    for node in getattr(tree, "nodes", ()):
+        kind = getattr(node, "type", "")
+        if kind in REFRACTING:
+            return "interface"
+        if kind == "BSDF_PRINCIPLED":
+            inputs = getattr(node, "inputs", {})
+            weight = inputs.get("Transmission Weight") or inputs.get("Transmission")
+            if weight is not None and (getattr(weight, "is_linked", False)
+                                       or (getattr(weight, "default_value", 0) or 0) > 0):
+                return "interface"
+    return "panel"
+
+
+def build(ctx, glass=None):
+    """Link the facade to ctx["collection"].
+
+    glass=None follows glass_model(ctx["materials"]["glass"]): "optical" for a whole-pane
+    shader, "film" for an interface shader. glass="section" is for checks, not for the render.
+    """
     bpy, spec = ctx["bpy"], ctx["spec"]
     if ctx["stage"] not in spec["panes"]["states"]:
         raise ValueError("unknown stage %r" % (ctx["stage"],))
     lib = ctx["materials"]
     mats = {"aluminum": lib["aluminum"], "glass": lib["glass"],
             "rubber": lib.get("rubber") or _rubber(bpy)}
+    if glass is None:
+        glass = GLASS_FOR[glass_model(lib["glass"])]
     groups = {}
     for part in facade_parts(spec, glass):
         groups.setdefault(part["object"], []).append(part)
@@ -462,6 +509,8 @@ def build(ctx, glass="optical"):
         obj.location = (px, py, pz)
         obj["unit"] = "02"
         obj["role"] = parts[0]["role"]
+        if parts[0]["role"] == "glass":
+            obj["glass"] = glass
         ctx["collection"].objects.link(obj)
         made.append(obj)
     return made
