@@ -17,12 +17,23 @@ is relative to an integer origin near the middle of the data (returned as "origi
 storage in Blender keeps every corner far inside 1 mm.
 
 Body. Rings are put on a 0.1 mm grid; corners and T-contacts of different rings closer than
-0.5 mm merge. All rings are overlaid exactly (integer and rational arithmetic, no tolerance after
-that) and every face of the overlay takes the highest structure covering it. Walls stand only
-where the height changes, from the lower to the higher side, split at every height that meets at
-their vertical edges; roofs are triangulated per owner region with holes; a bottom below grade
-closes the body. No face is duplicated or hidden inside the body: no double roof, no coplanar
-overlap, no T-junction. Heights are used as given; no floors are added to the body.
+0.5 mm merge. All rings are noded by iterated snap rounding (checked exactly; exact rational
+overlay as the fallback) and every face of the overlay takes the highest structure covering it.
+Walls stand only where the height changes, from the lower to the higher side, split at every
+height that meets at their vertical edges; roofs are ear-clipped per owner region with holes and
+flipped to the constrained Delaunay triangulation; a bottom below grade closes the body. No face
+is duplicated or hidden inside the body: no double roof, no coplanar overlap, no T-junction.
+Heights are used as given; no floors are added to the body.
+
+Facade detail only with explicit parameters (facade=...): glass rows on the facade coordinates of
+every footprint edge, as one flush ribbon per floor (bands; mullions drawn by the 03_bay map) or
+set back with reveals, mullions and belts (relief). It only cuts into the body. The level is
+chosen once per building from the nearest point of the drive (view["path"] or view["road"]).
+
+Measured facades: the corners of walls that a photo camera shows whole and unhidden carry
+homogeneous (a, b, w); the material divides per sample and clips behind the optical plane.
+Walls the photos do not show stay unknown; nothing is copied around a building. Nothing here
+animates, reads the frame or the stage, downloads or opens files.
 """
 import math
 from collections import Counter
@@ -1142,11 +1153,14 @@ def _occluded(cam, p, walls, own, grid):
 def _ray_walls(grid, a, b, cell=8.0):
     """Wall indices in the 8 m buckets along the plan segment a-b, clipped to the buckets in use
     (a camera far outside the district costs no more than one inside it)."""
-    if not grid:
-        return []
-    keys = grid.keys()
-    x0, x1 = (min(k[0] for k in keys) - 1) * cell, (max(k[0] for k in keys) + 2) * cell
-    y0, y1 = (min(k[1] for k in keys) - 1) * cell, (max(k[1] for k in keys) + 2) * cell
+    bounds = grid.get(None)
+    if bounds is None:
+        keys = [k for k in grid if k is not None]
+        if not keys:
+            return []
+        bounds = grid[None] = ((min(k[0] for k in keys) - 1) * cell, (max(k[0] for k in keys) + 2) * cell,
+                               (min(k[1] for k in keys) - 1) * cell, (max(k[1] for k in keys) + 2) * cell)
+    x0, x1, y0, y1 = bounds
     t0, t1 = 0.0, 1.0
     for p, d, lo, hi in ((a[0], b[0] - a[0], x0, x1), (a[1], b[1] - a[1], y0, y1)):
         if d == 0:
@@ -1169,56 +1183,68 @@ def _ray_walls(grid, a, b, cell=8.0):
     return sorted(found)
 
 
-def _known(walls, recs, cams, report):
-    """Camera index for every wall of a measured structure that one photo shows whole and unhidden.
-
-    A wall is known only if it faces the camera, no visibility sample above the ground is hidden by
-    the body, and at least one sample lies in front of the optical plane inside the image; the
-    rest of the frustum and the optical plane are clipped exactly per shading sample by the
-    material. Back and side walls the photos do not show stay unknown; nothing is copied around."""
-    known = {}
-    cams = [c for c in cams if c is not None]
-    if not cams:
-        return known
+def _wall_grid(walls):
     grid = {}
     for w in walls:
         (xu, yu), (xv, yv) = w["xy_u"], w["xy_v"]
         for gx in range(int(min(xu, xv) // 8), int(max(xu, xv) // 8) + 1):
             for gy in range(int(min(yu, yv) // 8), int(max(yu, yv) // 8) + 1):
                 grid.setdefault((gx, gy), []).append(w["id"])
+    return grid
+
+
+def _framed(cam, p):
+    a, b, z = project(cam, p)
+    return z > W_NEAR and abs(a / z) <= cam["width"] / 2 and abs(b / z) <= cam["height"] / 2
+
+
+def _choose_cameras(walls, recs, cams, grid):
+    """For every wall of a measured structure, the photo that shows most of it (visible samples
+    above ground, then pixel density); walls no photo shows at all get none."""
+    chosen = {}
+    cams = [c for c in cams if c is not None]
     for w in walls:
-        if recs[w["k"]]["source"] != "measured" or w["hi"] <= 0.0:
+        if not cams or recs[w["k"]]["source"] != "measured" or w["hi"] <= 0.0:
             continue
         lo = max(w["lo"], 0.0)
         ns = max(2, min(12, int(w["length"] / SAMPLE_STEP) + 1))
         nz = max(2, min(12, int((w["hi"] - lo) / SAMPLE_STEP) + 1))
         (ux, uy), (tx, ty) = w["xy_u"], w["t"]
         out_n = (ty, -tx)
+        mid = ((w["xy_u"][0] + w["xy_v"][0]) / 2, (w["xy_u"][1] + w["xy_v"][1]) / 2)
         samples = [(ux + tx * w["length"] * (i + 0.5) / ns, uy + ty * w["length"] * (i + 0.5) / ns,
                     lo + (w["hi"] - lo) * (j + 0.5) / nz) for i in range(ns) for j in range(nz)]
         best = None
         for cam in cams:
             c = cam["pos"]
-            mid = ((w["xy_u"][0] + w["xy_v"][0]) / 2, (w["xy_u"][1] + w["xy_v"][1]) / 2)
             if (c[0] - mid[0]) * out_n[0] + (c[1] - mid[1]) * out_n[1] <= 0:
-                continue                                   # the wall turns its back on the camera
-            framed, depth = 0, 0.0
-            for p in samples:
-                if _occluded(cam, p, walls, w, grid):
-                    framed = -1
-                    break
-                a, b, z = project(cam, p)
-                if z > W_NEAR and abs(a / z) <= cam["width"] / 2 and abs(b / z) <= cam["height"] / 2:
-                    framed += 1
-                    depth += z
-            if framed > 0:
-                score = (framed / len(samples), framed / depth * cam["f"])
+                continue        # turned away: an early out; for a closed body occlusion says the same
+            seen = [p for p in samples if _framed(cam, p) and not _occluded(cam, p, walls, w, grid)]
+            if seen:
+                depth = sum(project(cam, p)[2] for p in seen) / len(seen)
+                score = (len(seen) / len(samples), cam["f"] / depth)
                 if best is None or score > best[0]:
                     best = (score, cam["index"])
         if best is not None:
-            known[w["id"]] = best[1]
-    report.append("photo: %d walls of measured structures known from %d cameras" % (len(known), len(cams)))
-    return known
+            chosen[w["id"]] = best[1]
+    return chosen
+
+
+def _face_known(cam, pts, wall, walls, grid):
+    """A face of a chosen wall takes the photo only if no corner (pulled 1 cm into the face) is
+    hidden by the body and one of them is framed in front of the optical plane; the shader clips
+    the rest of the frustum and the optical plane per sample. Half-hidden faces stay unknown."""
+    c = tuple(sum(p[i] for p in pts) / 3 for i in range(3))
+    pulled = []
+    for p in pts:
+        d = math.dist(p, c)
+        k = min(0.01 / d, 0.5) if d > 0 else 0.0
+        pulled.append(tuple(p[i] + k * (c[i] - p[i]) for i in range(3)))
+    if any(p[2] < 0.0 for p in pulled):
+        return False                                  # below the ground line: never in a photo
+    if any(_occluded(cam, p, walls, wall, grid) for p in pulled + [c]):
+        return False
+    return any(_framed(cam, p) for p in pulled + [c])
 
 
 def _ladder(left, right):
@@ -1489,7 +1515,12 @@ def _body(recs, rings, below, report, exact=False, fac=None, view=None, roads=No
             report.append("facade: %s falls back to bands (triangle budget %d)" % (recs[k]["id"], TRI_BUDGET))
         stats["estimate"] = sum(_estimate(w, lod[w["k"]]) for w in walls if w["rows"])
 
-    # vertical stacks: every height that meets at a plan vertex, band levels included
+    # photo cameras per wall; walls of measured structures get horizontal strips so that the
+    # part a photo shows can be told from the part an occluder hides
+    wall_grid = _wall_grid(walls)
+    chosen = _choose_cameras(walls, recs, cams, wall_grid)
+
+    # vertical stacks: every height that meets at a plan vertex, band and strip levels included
     stack = [set() for _ in P]
     for h in range(nh):
         stack[ov.org[h]].add(height(ov.left[h]))
@@ -1497,6 +1528,12 @@ def _body(recs, rings, below, report, exact=False, fac=None, view=None, roads=No
         for z0, z1, _ in w["rows"]:
             stack[w["u"]].update((z0, z1))
             stack[w["v"]].update((z0, z1))
+        if w["id"] in chosen:
+            z = math.floor(max(w["lo"], 0.0) / SAMPLE_STEP + 1) * SAMPLE_STEP
+            while z < w["hi"]:
+                stack[w["u"]].add(z)
+                stack[w["v"]].add(z)
+                z += SAMPLE_STEP
 
     for r, lps in sorted(loops.items()):
         k = owner[r]
@@ -1534,17 +1571,27 @@ def _body(recs, rings, below, report, exact=False, fac=None, view=None, roads=No
     stats["lod"] = lod
     stats["near"] = near
 
-    # photo projection: homogeneous (a, b, w) on the corners of every face of a known wall
-    known = _known(walls, recs, cams, report)
+    # photo projection: homogeneous (a, b, w) on the corners of every face a photo shows
     by_index = {c["index"]: c for c in cams if c is not None}
+    known_walls = set()
     for part in parts.values():
-        part.cam = [known.get(wid, -1) for wid in part.wall]
+        part.cam = []
+        for face, wid in zip(part.faces, part.wall):
+            c = chosen.get(wid, -1)
+            if c >= 0 and not _face_known(by_index[c], [part.verts[i] for i in face], walls[wid], walls, wall_grid):
+                c = -1
+            part.cam.append(c)
+            if c >= 0:
+                known_walls.add(wid)
         part.uvw = None
         if any(c >= 0 for c in part.cam):
             part.uvw = []
             for face, c in zip(part.faces, part.cam):
                 part.uvw.extend(project(by_index[c], part.verts[i]) if c >= 0 else (0.0, 0.0, 0.0) for i in face)
-    stats["known_walls"] = len(known)
+    stats["known_walls"] = len(known_walls)
+    if cams and any(c is not None for c in cams):
+        report.append("photo: %d walls of measured structures shown by %d cameras, %d with at least one known face"
+                      % (len(chosen), len([c for c in cams if c is not None]), len(known_walls)))
     for key, value in noding.items():
         stats[key] = value
     return ov, owner, parts, stats

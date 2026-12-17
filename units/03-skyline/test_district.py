@@ -613,10 +613,31 @@ class Body(unittest.TestCase):
             self.assertEqual(coplanar_overlaps(triangles(district.mesh_district({"structures": data}))), [])
 
     def test_inverted_ring_gives_the_same_body(self):
+        """A clockwise ring gives the same triangles and the same facade UV (U still grows to the
+        right seen from outside, so a texture is not mirrored)."""
         a = district.mesh_district({"structures": shift(LSHAPE)})
         b = district.mesh_district({"structures": shift(INVERTED)})
         self.assertEqual(canon(a), canon(b))
         self.assertGreater(volume(triangles(b)), 0)
+
+        def corners(res):
+            bl = res["buildings"][0]
+            return sorted((tuple(round(c, 9) for c in bl["verts"][i]), tuple(round(c, 9) for c in bl["uv"][3 * k + j]))
+                          for k, f in enumerate(bl["faces"]) if bl["role"][k] == "wall" for j, i in enumerate(f))
+
+        self.assertEqual(corners(a), corners(b))
+        bl = a["buildings"][0]
+        for k, f in enumerate(bl["faces"]):
+            if bl["role"][k] != "wall":
+                continue
+            (p, q, r), uv = [bl["verts"][i] for i in f], bl["uv"][3 * k: 3 * k + 3]
+            n = normal((p, q, r))[0]
+            right = (-n[1], n[0])                          # the viewer's right, facing the wall from outside
+            du = [(uv[1][0] - uv[0][0]), (uv[2][0] - uv[0][0])]
+            dx = [(q[0] - p[0]) * right[0] + (q[1] - p[1]) * right[1], (r[0] - p[0]) * right[0] + (r[1] - p[1]) * right[1]]
+            for a_, b_ in zip(du, dx):
+                if abs(b_) > 1e-6:
+                    self.assertGreater(a_ * b_, 0)
 
     def test_order_and_orientation_free(self):
         for data in ALL:
@@ -686,6 +707,22 @@ class Robust(unittest.TestCase):
             found, res = problems(data)
             self.assertEqual(found, (0, 0, 0, 0), "trial %d" % trial)
             self.assertEqual(res["stats"]["noding"], "snap-rounded")
+
+    def test_delaunay_flips_remove_hairline_diagonals(self):
+        """Two fixed hard layouts where plain ear clipping leaves a roof diagonal within 1e-7 m of
+        a vertex (a sliver float32 can turn over); after the flips no vertex is that close."""
+        for seed, trial in ((1, 31), (6, 23)):
+            rng = random.Random(seed)
+            for _ in range(trial + 1):
+                data = hard_case(rng)
+            keep = district._delaunay
+            district._delaunay = lambda P, tris, fixed: list(tris)
+            try:
+                plain = len(t_junctions(triangles(district.mesh_district({"structures": data}))))
+            finally:
+                district._delaunay = keep
+            self.assertGreater(plain, 0, "the layout must still show the hairline without flips")
+            self.assertEqual(t_junctions(triangles(district.mesh_district({"structures": data}))), [])
 
     def test_exact_fallback_gives_the_same_body(self):
         """If snap rounding is refused, the exact rational overlay builds the same body."""
@@ -886,17 +923,17 @@ class Drive(unittest.TestCase):
 
 CAM = [OFF[0], OFF[1], 0.0, 1200.0, 0.0, 0.0]          # at the far origin, looking north, level
 PHOTO = shift([
-    ["front", sq(-10, 20, 20, 10), 30.0, "", "measured"],                # 20 m ahead, square to the photo
-    ["oblique", [[14, 18], [24, 28], [17, 35], [7, 25]], 24.0, "", "measured"],   # turned 45 degrees
+    ["front", sq(-14, 20, 16, 10), 30.0, "", "measured"],                # 20 m ahead, square to the photo
+    ["oblique", [[10, 16], [18, 24], [12, 30], [4, 22]], 24.0, "", "measured"],   # turned 45 degrees
     ["behind", sq(-10, -40, 20, 10), 30.0, "", "measured"],              # wholly behind the camera
-    ["side", sq(-27, -15, 2, 60), 12.0, "", "measured"],                 # beside it, across the optical plane
+    ["side", sq(-27, -15, 2, 45), 12.0, "", "measured"],                 # beside it, across the optical plane
     ["plain", sq(-40, 20, 10, 10), 30.0, "", "OSM"],                     # not measured: never projected
 ])
 
 
 def photo(structures=PHOTO, cams=(CAM,), **view):
     return district.mesh_district({"structures": structures, "cameras": list(cams)},
-                                  view=dict(dict(image_px=[1600, 1200]), **view))
+                                  view=dict(dict(image_px=[2400, 1800]), **view))
 
 
 def facing(b, f):
@@ -981,6 +1018,37 @@ class Photo(unittest.TestCase):
         self.assertTrue(all(c < 0 for c in [b for b in res["buildings"] if b["id"] == "behind"][0]["cam"]))
         self.assertLess(district.project(cam, (0.0, -5.0, 1.6))[2], 0)
 
+    def test_tower_above_a_podium_from_the_street(self):
+        """A measured tower on a plain podium seen from the boulevard: the strips above the sight
+        line over the parapet take the photo, the strip the parapet hides stays unknown."""
+        data = shift([["podium", sq(0, 0, 60, 40), 15.0, "", "OSM"], ["tower", sq(20, 10, 20, 20), 80.0, "", "measured"]])
+        cam = [OFF[0] + 30, OFF[1] - 40, 0.0, 1200.0, 600.0, 0.0]          # looking up 26.6 degrees
+        res = photo(data, cams=(cam,))
+        tower = [b for b in res["buildings"] if b["id"] == "tower"][0]
+        sight = 1.6 + 50 * (15 - 1.6) / 40                                   # 18.35 m on the tower wall
+        known = [[tower["verts"][i] for i in f] for f, c in zip(tower["faces"], tower["cam"]) if c >= 0]
+        self.assertTrue(known)
+        self.assertTrue(all(min(v[2] for v in f) >= sight - 1e-6 for f in known))
+        self.assertTrue(all(abs(normal(f)[0][1] + 1) < 1e-9 for f in known))           # the south wall only
+        hidden = [[tower["verts"][i] for i in f] for f, c in zip(tower["faces"], tower["cam"])
+                  if c < 0 and abs(normal([tower["verts"][i] for i in f])[0][1] + 1) < 1e-9
+                  and min(tower["verts"][i][2] for i in f) >= 15.0 and max(tower["verts"][i][2] for i in f) <= sight + 3]
+        self.assertTrue(hidden)
+        self.assertTrue(all(c < 0 for c in [b for b in res["buildings"] if b["id"] == "podium"][0]["cam"]))
+
+    def test_the_camera_that_sees_the_wall_is_chosen(self):
+        """Of two photos the nearer one stands right behind a plain screen: the south wall takes the
+        farther, clear photo instead of losing its texture to the blocked one."""
+        data = shift([["target", sq(-10, 40, 20, 10), 20.0, "", "measured"],
+                      ["screen", sq(-3, 22, 6, 3), 30.0, "", "OSM"]])
+        near = [OFF[0], OFF[1] + 20, 0.0, 1200.0, 300.0, 0.0]          # 2 m behind the screen
+        far = [OFF[0] - 60, OFF[1] - 20, 43.0, 1200.0, 100.0, 0.0]     # 88 m away, clear of it
+        res = photo(data, cams=(near, far))
+        target = [b for b in res["buildings"] if b["id"] == "target"][0]
+        south = [c for f, c in zip(target["faces"], target["cam"]) if facing(target, f)[1] < -0.999]
+        self.assertEqual({c for c in south if c >= 0}, {1})
+        self.assertGreater(south.count(1), 4)
+
     def test_hidden_wall_stays_unknown(self):
         """A measured wall behind a taller plain block is not given the block's pixels."""
         data = shift([["hidden", sq(-10, 40, 20, 10), 20.0, "", "measured"],
@@ -1001,6 +1069,27 @@ class Photo(unittest.TestCase):
         self.assertTrue({"wall", "glass", "reveal"} <= set(roles))
         none = district.mesh_district({"structures": PHOTO})
         self.assertTrue(all(b["uvw"] is None and set(b["cam"]) == {-1} for b in none["buildings"]))
+
+
+class View(unittest.TestCase):
+    def test_raster_silhouette_and_flicker(self):
+        """A small z-buffer raster of one view (district_probe): the naive extrusion has pixels where
+        two faces tie in float32 depth (flicker), the module's body and its relief have none, and the
+        relief keeps the skyline and the coverage of the plain body to the pixel."""
+        probe = _load("district_probe_t", HERE / "district_probe.py")
+        data = shift(probe.VIEW_DATA)
+        naive = naive_extrusion(data)
+        body = district.mesh_district({"structures": data})
+        relief = district.mesh_district({"structures": data}, facade=dict(FACADE, lod="relief"))
+        dx, dy = body["origin"][0] - OFF[0], body["origin"][1] - OFF[1]
+        cam = probe.view_camera((58.0 - dx, -160.0 - dy, 30.0), 0.0, 7.0, 192, 108)
+        (cn, _, tn), (cb, _, tb), (cr, _, tr) = (probe.render(probe.faces_of(m), cam) for m in (naive, body, relief))
+        self.assertGreater(sum(map(sum, tn)), 100)
+        self.assertEqual(sum(map(sum, tb)) + sum(map(sum, tr)), 0)
+        self.assertEqual(probe.silhouette(cb), probe.silhouette(cr))
+        cover = lambda c: [[v is not None for v in row] for row in c]
+        self.assertEqual(cover(cb), cover(cr))
+        self.assertEqual(probe.silhouette(cn), probe.silhouette(cb))
 
 
 class Blender(unittest.TestCase):
