@@ -15,6 +15,11 @@ build(ctx) is called once per clean stage state (see CLAUDE.md).
   on the foliage with emissive micro bulbs twinkling with balanced phases,
   muted matte ornaments and one polished gold ball at spec.continuity.hero
   on a carrier twig with cap, ring and cord loop, its front kept clear.
+  Round 4: the few shoots and needles that would touch the outer upper
+  outline of the ball (from frame 250 to the end of the close-up) are turned
+  about their base or root, so the outline reads against a gap; the two
+  bulb groups nearest the ball part by frame 269, stay calm through 288 and
+  return to the common level before the glass.
 
 The generators below never import bpy, so plain Python tests can run them.
 Random values come from a counter-based hash of spec.seed and a stable key
@@ -79,9 +84,10 @@ BULB_LEVEL = (0.70, 0.30)     # level = gain * base + swing * sin(omega * t + ph
 BULB_KELVIN = (2350.0, 2800.0)
 BULB_CYCLES = (1, 2, 3, 4, 5)   # whole cycles per shot length
 BULB_HERO_GAP = 0.20          # no bulb this close to the hero centre
-LEAD_FRAMES = (250, 288)      # the two bulb groups nearest the hero part here...
-LEAD_GAIN = 0.40              # ...the nearest six rise 40 %, the next eight dip to keep
-LEAD_COUNTS = (6, 8)          # the total light constant; each group twinkles balanced
+LEAD_FRAMES = (220, 269, 289, 342)  # rise, done by 269, calm hold through 288, soft return
+LEAD_GAIN = 0.30              # the nearest six rise 30 %, the next eight dip to keep the
+LEAD_COUNTS = (6, 8)          # total light constant; each group twinkles balanced
+LEAD_CALM = 0.6               # while they lead, both groups twinkle at 40 % of their swing
 
 # Hero hardware, metres.
 CAP = (0.011, 0.0004, 0.0145)  # height above the ball top, inset below, radius
@@ -101,6 +107,14 @@ HERO_EDGE = (1.0, 0.93, 0.82)    # F82 tint toward grazing angles
 HERO_ROUGHNESS = 0.025
 HERO_SEGMENTS = (160, 80)        # sphere tessellation for a clean mirror at 432
 NEAR_DETAIL = (0.22, 0.10)       # single needles within 0.22 m of the hero, < 0.10 m behind it
+
+# Round 4: a clear band around the outer upper outline of the hero, so the
+# ball reads against a gap instead of merging with the nearest needles.
+HALO = (0.020, 0.20)          # band width beyond the outline, depth behind the hero centre (m)
+HALO_ARC = (45.0, 225.0)      # outer upper part of the outline, image degrees (0 = right, y up)
+HALO_FROM = 250               # cameras from here to the end of the close-up
+HALO_TURN = (4.0, 40.0)       # twig turn step and limit about its base, degrees
+HALO_COMB = (5.0, 50.0)       # needle comb step and limit about its root, degrees
 
 # Muted matte palette as sRGB, converted to linear when stored.  No near-white.
 PALETTE = (
@@ -733,6 +747,119 @@ def _spline(knots, steps):
 # --------------------------------------------------------------------------
 # Spruce model
 # --------------------------------------------------------------------------
+def _rotate(p, origin, axis, angle):
+    """Rodrigues rotation of point p about a unit axis through origin."""
+    v = _sub(p, origin)
+    c, s = math.cos(angle), math.sin(angle)
+    return _add(origin, _add(_add(_mul(v, c), _mul(_cross(axis, v), s)), _mul(axis, _dot(axis, v) * (1.0 - c))))
+
+
+def halo_frames(spec):
+    marks = continuity(spec)["marks"]
+    last = marks["closeup_last"]
+    return sorted(set(range(HALO_FROM, last + 1, 4)) | {269, 279, marks["hold"], 320, 352, last})
+
+
+class Halo:
+    """Band just outside the hero outline on its outer upper arc, per camera.
+
+    For the cameras of frames HALO_FROM..432 a point is inside when it lies
+    within HALO[0] beyond the outline as seen from that camera, on the arc
+    HALO_ARC, and not deeper than HALO[1] behind the hero centre.  Points the
+    ball itself hides are outside.  ``extent`` widens a point to a ball.
+    """
+
+    def __init__(self, center, radius, views):
+        self.c, self.r = center, radius
+        self.cams = []
+        for eye, forward in views:
+            to = _sub(center, eye)
+            dist = math.sqrt(_dot(to, to))
+            rho = math.asin(radius / dist)
+            delta = math.asin(min(1.0, (radius + HALO[0]) / dist)) - rho
+            right, up = camera_axes(forward)
+            self.cams.append((eye, _mul(to, 1.0 / dist), dist, rho, delta, right, up))
+        self.view = _unit(tuple(sum(c[1][k] for c in self.cams) for k in range(3)), (0.0, 1.0, 0.0))
+
+    def touches(self, p, extent=0.0):
+        for eye, b, dist, rho, delta, right, up in self.cams:
+            d = _sub(p, eye)
+            along = _dot(d, b)
+            if along > dist + HALO[1] + extent or along < dist - 1.5 * self.r - extent:
+                continue
+            n = math.sqrt(_dot(d, d))
+            ang = math.acos(_clamp(along / n, -1.0, 1.0))
+            eps = extent / n
+            if ang + eps <= rho or ang - eps > rho + delta:
+                continue
+            lat = _sub(d, _mul(b, along))
+            th = math.degrees(math.atan2(_dot(lat, up), _dot(lat, right))) % 360.0
+            tol = 0.0
+            if extent > 0.0:                       # the ball of the point may reach over the arc ends
+                tol = math.degrees(math.asin(min(1.0, extent / max(1e-9, math.sqrt(_dot(lat, lat))))))
+            if HALO_ARC[0] - tol <= th < HALO_ARC[1] + tol:
+                return True
+        return False
+
+    def outward(self, p):
+        """Comb direction at p: away from the hero across the view, or straight
+        back when the ball hides p."""
+        d = _sub(p, self.c)
+        lat = _sub(d, _mul(self.view, _dot(d, self.view)))
+        n = math.sqrt(_dot(lat, lat))
+        if n < self.r and _dot(d, self.view) > 0.0:
+            return self.view
+        return _mul(lat, 1.0 / n) if n > 1e-9 else (0.0, 0.0, 1.0)
+
+
+def halo_views(spec, pose, origin=(0.0, 0.0, 0.0)):
+    out = []
+    for f in halo_frames(spec):
+        eye, forward = camera_at(f, spec, pose)[:2]
+        out.append((_sub(eye, origin), forward))
+    return out
+
+
+def _samples(line, step=0.008):
+    n = max(2, int(line.length / step) + 1)
+    return [line.at(line.length * i / (n - 1))[0] for i in range(n)]
+
+
+def _halo_turn(item, halo, guard, cord, reach):
+    """Turn a twig about its base, by the least angle that clears the halo.
+
+    Lift first, then swing about the vertical or the view axis (sideways in
+    the picture), then mixed turns; the twig keeps its shape and its base on
+    the parent.  Returns the item and the angle (0 when untouched,
+    None when nothing up to HALO_TURN[1] clears it).
+    """
+    line = item["line"]
+    pts = _samples(line)
+    if not any(halo.touches(p, reach) for p in pts):
+        return item, 0.0
+    base = line.points[0]
+    d = _unit(_sub(line.points[-1], base))
+    lift = _unit(_cross(d, (0.0, 0.0, 1.0)), (1.0, 0.0, 0.0))
+    view = halo.view
+    axes = (lift, (0.0, 0.0, 1.0), (0.0, 0.0, -1.0), view, _mul(view, -1.0),
+            _unit(_add(lift, (0.0, 0.0, 1.0))), _unit(_add(lift, (0.0, 0.0, -1.0))), _mul(lift, -1.0))
+    step, limit = HALO_TURN
+    a = step
+    while a <= limit + 1e-9:
+        for k in axes:
+            turned = [_rotate(p, base, k, math.radians(a)) for p in pts]
+            if any(halo.touches(p, reach) or guard.blocks(p, reach) for p in turned):
+                continue
+            if any(_seg_dist(p, *cord) < reach + 0.004 for p in turned):
+                continue
+            new = dict(item)
+            new["line"] = Polyline([_rotate(p, base, k, math.radians(a)) for p in line.points], line.radii)
+            new["halo_turn"] = a
+            return new, a
+        a += step
+    return item, None
+
+
 class Guard:
     """Keep the hero ball free: collision shell plus its view toward the camera."""
 
@@ -954,11 +1081,28 @@ def tree_model(seed, front=-math.pi / 2, period=4.8, spec=None, density=None, ca
     hero = hero_layout((hero_w[0] - tc[0], hero_w[1] - tc[1], hero_w[2] - tc[2]), hero_r)
     dens = dict(DENSITY)
     dens.update(density or {})
+    sp = spec or {"continuity": FALLBACK, "panes": {"edges": [-4.8, 4.8]}, "room": {"z": [0.0, 3.1]},
+                  "camera": {"lens": 32, "sensor": 36}}
     if cams is None or pose is None:
         contract = load_contract()
         pose = pose or contract.pose
-        cams = cams if cams is not None else hero_cameras(spec or {"continuity": FALLBACK}, contract)
+        cams = cams if cams is not None else hero_cameras(sp, contract)
     guard = Guard(hero["center"], hero_r, cams)
+    halo = Halo(hero["center"], hero_r, halo_views(sp, pose, tc))
+    cord = (_add(hero["center"], (0.0, 0.0, hero["radius"])), hero["hang"])
+    turned = {}
+
+    def settle(items, order):
+        """Round 4: local twigs that touch the halo turn about their base."""
+        reach = 0.8 * dens["tufts"][order][2]
+        out = []
+        for it in items:
+            if min(math.dist(q, hero["center"]) for q in it["line"].points) < 0.40:
+                it, angle = _halo_turn(it, halo, guard, cord, reach)
+                if angle != 0.0:
+                    turned[it["key"]] = angle
+            out.append(it)
+        return out
 
     def rnd(*key):
         return Stream(seed, "09-tree", *key)
@@ -1055,12 +1199,14 @@ def tree_model(seed, front=-math.pi / 2, period=4.8, spec=None, density=None, ca
                  "order": 3, "h": hfrac(zt), "key": (77, j), "frac": 0.0}
         if _clip(shoot, guard) is shoot:
             twigs.append(shoot)
+    twigs = settle(twigs, 2)
     small = []
     for t in twigs:
         if t["line"].length > dens["tertiary_min"]:
             for s in _tertiaries(t, rnd("tertiary", *t["key"]), dens["tertiary_step"]):
                 if _clip(s, guard) is s:
                     small.append(s)
+    small = settle(small, 3)
 
     rules = dens["tufts"]
     leader_from = zs[-3] - 0.02
@@ -1070,14 +1216,11 @@ def tree_model(seed, front=-math.pi / 2, period=4.8, spec=None, density=None, ca
     for item in branches + twigs + small:
         raw += _tufts(item["line"], *rules[item["order"]], rnd("tufts", item["order"], *item["key"]),
                       (item["order"],) + item["key"])
-    cord = (_add(hero["center"], (0.0, 0.0, hero["radius"])), hero["hang"])
     tufts = [t for t in raw if not guard.blocks(t[0], t[4] + 0.004)
              and _seg_dist(t[0], *cord) > 0.5 * t[4] + 0.006]
     # Close-up: drop the few tufts that would stand in front of the window
     # inside the reflection; the crown behind the ball is untouched.
-    keepout = reflection_keepout(spec or {"continuity": FALLBACK, "panes": {"edges": [-4.8, 4.8]},
-                                          "room": {"z": [0.0, 3.1]}, "camera": {"lens": 32, "sensor": 36}},
-                                 pose)
+    keepout = reflection_keepout(sp, pose)
     reach = 0.9 + hero_r + 0.05
     near = []
     kept = []
@@ -1096,9 +1239,11 @@ def tree_model(seed, front=-math.pi / 2, period=4.8, spec=None, density=None, ca
         near = [t for t in tufts if math.dist(t[0], hero["center"]) < NEAR_DETAIL[0]
                 and depth(t[0]) - d_ball < NEAR_DETAIL[1]]
 
+    # Needles of these tufts may still reach into the halo; tree_buffers combs them.
+    combed = {t[-1] for t in tufts if math.dist(t[0], hero["center"]) < 0.40
+              and halo.touches(t[0], t[3] + t[4])}
     profile = _crown_profile(tufts, envelope, asym)
-    hold_eye = _sub(camera_at(continuity(spec)["marks"]["hold"], spec or {"continuity": FALLBACK,
-                                                                           "camera": {"lens": 32}}, pose)[0], tc)
+    hold_eye = _sub(camera_at(continuity(spec)["marks"]["hold"], sp, pose)[0], tc)
     garland, bulbs, laid = _garland(profile, tufts, axis, trunk_r, rnd("garland"), front, period, seed,
                                     guard, hero, hold_eye)
     matte = _ornaments(branches, garland, bulbs, front, rnd("ornaments"), trunk, profile, guard, hero, rmax)
@@ -1106,6 +1251,7 @@ def tree_model(seed, front=-math.pi / 2, period=4.8, spec=None, density=None, ca
         "trunk": trunk, "whorls": zs, "branches": branches, "twigs": twigs, "small": small,
         "tufts": tufts, "pruned_tufts": len(raw) - len(tufts), "window_pruned": window_pruned,
         "near_tufts": near, "garland": garland, "bulbs": bulbs,
+        "halo": halo, "halo_turned": turned, "halo_tufts": combed,
         "garland_laid": laid, "ornaments": {"polished": hero, "matte": matte}, "front": front,
         "full_side": full_side, "needle_width": dens["needle_width"], "needle_mode": dens["needles"],
         "height": H, "radius": rmax,
@@ -1180,8 +1326,8 @@ def _garland(profile, tufts, axis, trunk_r, g, front, period, seed, guard, hero,
             spots.append(p)
         s += BULB_SPACING
     # Lead groups: the bulbs nearest the hero on the camera side (A) and the
-    # next ones (B).  A rises and B dips over LEAD_FRAMES with equal and
-    # opposite power, so the eye is led to the ball while the total stays.
+    # next ones (B).  A rises and B dips with equal and opposite power over
+    # LEAD_FRAMES, so the eye is led to the ball while the total stays.
     team = [0] * len(spots)
     if hold_eye is not None:
         view = _unit(_sub(hold_eye, hero["center"]))
@@ -1224,6 +1370,7 @@ def _garland(profile, tufts, axis, trunk_r, g, front, period, seed, guard, hero,
             "kelvin": gb.uniform(*BULB_KELVIN),
             "team": team[i],
             "lead": 0.0,
+            "calm": 1.0 if team[i] else 0.0,
         })
     a_sum = sum(b["base"] for b in bulbs if b["team"] == 1)
     b_sum = sum(b["base"] for b in bulbs if b["team"] == 2)
@@ -1235,16 +1382,21 @@ def _garland(profile, tufts, axis, trunk_r, g, front, period, seed, guard, hero,
     return line, bulbs, laid
 
 
-def lead_ramp(t, fps=60):
-    """0 before LEAD_FRAMES, smooth rise, 1 from the hold on (also in the close-up)."""
-    t0, t1 = frame_time(LEAD_FRAMES[0], fps), frame_time(LEAD_FRAMES[1], fps)
-    return _smoothstep_unit(_clamp(t * (1.0 / (t1 - t0)) + (-t0 / (t1 - t0))))
+def lead_envelope(t, fps=60):
+    """Lead weight at time t: 0, smooth rise to 1 by LEAD_FRAMES[1], 1 through
+    the hold, smooth return to 0 over LEAD_FRAMES[2..3], then 0 again."""
+    f0, f1, f2, f3 = (frame_time(f, fps) for f in LEAD_FRAMES)
+    up = _smoothstep_unit(_clamp(t * (1.0 / (f1 - f0)) + (-f0 / (f1 - f0))))
+    down = _smoothstep_unit(_clamp(t * (1.0 / (f3 - f2)) + (-f2 / (f3 - f2))))
+    return up * (1.0 - down)
 
 
 def bulb_level(bulb, t, fps=60):
     """Reference of the bulb shader: relative emission at time t (seconds)."""
-    level = math.sin(t * bulb["omega"] + bulb["phase"]) * BULB_LEVEL[1] + bulb["base"]
-    return level * (bulb.get("lead", 0.0) * lead_ramp(t, fps) + 1.0)
+    env = lead_envelope(t, fps)
+    swing = math.sin(t * bulb["omega"] + bulb["phase"]) * ((bulb.get("calm", 0.0) * env) * -LEAD_CALM + 1.0)
+    level = swing * BULB_LEVEL[1] + bulb["base"]
+    return level * (bulb.get("lead", 0.0) * env + 1.0)
 
 
 def _ornaments(branches, garland, bulbs, front, g, trunk, profile, guard, hero, rmax):
@@ -1396,7 +1548,7 @@ def _needles(buf, tufts, seed, width):
     buf.attrs["09_tint"] = ("FLOAT", tint)
 
 
-def _needle_rows(buf, tufts, seed):
+def _needle_rows(buf, tufts, seed, record=None):
     """Needles in four rows along each shoot segment, roots shared in a row.
 
     Every needle is one triangle from its root gap on the shoot to its tip.
@@ -1447,13 +1599,15 @@ def _needle_rows(buf, tufts, seed):
                               oz + tz * mid + (tz * cb + rz * sb) * ln))
                 faces.append((base + i, base + i + 1, base + per_row + 1 + i))
                 tint.append(tnt)
+                if record is not None:
+                    record.append(((base + i, base + i + 1), (base + per_row + 1 + i,)))
     added = len(faces) - first
     buf.mats.extend([0] * added)
     buf.smooth.extend([True] * added)
     buf.face_attrs.setdefault("09_tint", ("FLOAT", []))[1].extend(tint)
 
 
-def _needles_fine(buf, tufts, seed, per_tuft=24):
+def _needles_fine(buf, tufts, seed, per_tuft=24, record=None):
     """Single four-sided needles for the tufts next to the hero (close-up LOD).
 
     A rhombic root, a slimmer ring at 72 % and a sharp tip with a slight
@@ -1505,10 +1659,67 @@ def _needles_fine(buf, tufts, seed, per_tuft=24):
                 faces.append((base + k, base + k1, base + 4 + k1, base + 4 + k))
                 faces.append((base + 4 + k, base + 4 + k1, base + 8))
             tint.extend([tnt] * 8)
+            if record is not None:
+                record.append((tuple(range(base, base + 4)), tuple(range(base + 4, base + 9))))
     added = len(faces) - first
     buf.mats.extend([0] * added)
     buf.smooth.extend([True] * added)
     buf.face_attrs.setdefault("09_tint", ("FLOAT", []))[1].extend(tint)
+
+
+def _needle_probe(root, pts):
+    """Points that stand for a needle: its moving vertices and its axis."""
+    tip = pts[-1]
+    return list(pts) + [_add(root, _mul(_sub(tip, root), k)) for k in (0.35, 0.7)]
+
+
+def comb_needles(buf, record, halo):
+    """Round 4: turn needles of the flagged tufts about their root, away from
+    the hero, by the least angle (HALO_COMB) that takes them out of the halo.
+
+    A needle whose root is too close keeps the full turn and is shortened
+    toward its root, as if pressed against the shoot.  Returns the counts of
+    turned, shortened and remaining needles.
+    """
+    step, limit = HALO_COMB
+    verts = buf.verts
+    turned = shortened = left = 0
+    for roots, movers in record:
+        root = tuple(sum(verts[i][k] for i in roots) / len(roots) for k in range(3))
+        pts = [verts[i] for i in movers]
+        if not any(halo.touches(q) for q in _needle_probe(root, pts)):
+            continue
+        n = _unit(_sub(pts[-1], root))
+        target = halo.outward(root)
+        axis = _cross(n, target)
+        if _dot(axis, axis) < 1e-18:
+            axis = _cross(n, (0.0, 0.0, 1.0)) if abs(n[2]) < 0.9 else _cross(n, (1.0, 0.0, 0.0))
+        axis = _unit(axis)
+        reach = min(limit, math.degrees(math.acos(_clamp(_dot(n, target), -1.0, 1.0))))
+        best = None
+        a = min(step, reach)
+        while a <= reach + 1e-9:
+            new = [_rotate(q, root, axis, math.radians(a)) for q in pts]
+            best = new
+            if not any(halo.touches(q) for q in _needle_probe(root, new)):
+                break
+            a += step
+        else:
+            best = None
+        if best is not None:
+            turned += 1
+        else:
+            bent = [_rotate(q, root, axis, math.radians(reach)) for q in pts]
+            for k in (0.7, 0.5, 0.35):
+                best = [_add(root, _mul(_sub(q, root), k)) for q in bent]
+                if not any(halo.touches(q) for q in _needle_probe(root, best)):
+                    shortened += 1
+                    break
+            else:
+                left += 1
+        for i, q in zip(movers, best):
+            verts[i] = q
+    return {"turned": turned, "shortened": shortened, "left": left}
 
 
 def _cap(buf, o):
@@ -1594,11 +1805,15 @@ def tree_buffers(model, seed, spec=None):
         tube(wood, item["line"].points, item["line"].radii, sides)
 
     needles = Buf(PREFIX + "spruce_needles")
+    record = []
     if model.get("needle_mode", "rows") == "rows":
         near = model.get("near_tufts", [])
         fine = {t[-1] for t in near}
-        _needle_rows(needles, [t for t in model["tufts"] if t[-1] not in fine], seed)
-        _needles_fine(needles, near, seed)
+        comb = model.get("halo_tufts", set())
+        _needle_rows(needles, [t for t in model["tufts"] if t[-1] not in fine and t[-1] not in comb], seed)
+        _needles_fine(needles, [t for t in near if t[-1] not in comb], seed)
+        _needle_rows(needles, [t for t in model["tufts"] if t[-1] not in fine and t[-1] in comb], seed, record)
+        _needles_fine(needles, [t for t in near if t[-1] in comb], seed, record=record)
     else:
         _needles(needles, model["tufts"], seed, model.get("needle_width", DENSITY["needle_width"]))
 
@@ -1624,6 +1839,7 @@ def tree_buffers(model, seed, spec=None):
         lights.paint("09_bulb", "FLOAT_VECTOR", (b["omega"], b["phase"], b["base"]), start)
         lights.paint("09_kelvin", "FLOAT", b["kelvin"], start)
         lights.paint("09_lead", "FLOAT", b.get("lead", 0.0), start)
+        lights.paint("09_calm", "FLOAT", b.get("calm", 0.0), start)
 
     matte = Buf(PREFIX + "ornaments_matte")
     for o in model["ornaments"]["matte"]:
@@ -1641,10 +1857,12 @@ def tree_buffers(model, seed, spec=None):
     kr = min(1.0, (rmax - 0.003) / rmax_now)
     for b in bufs:
         b.verts = [(v[0] * kr, v[1] * kr, v[2] * kz) for v in b.verts]
+    # Comb in the final (scaled) space: the halo is built on the true hero.
+    combing = comb_needles(needles, record, model["halo"]) if record and model.get("halo") else {}
     hero = model["ornaments"]["polished"]
     hang = (hero["hang"][0] * kr, hero["hang"][1] * kr, hero["hang"][2] * kz)
     bufs.append(_hero_buffer(hero, hang))
-    return {b.name: b for b in bufs}, {"scale_z": kz, "scale_r": kr}
+    return {b.name: b for b in bufs}, {"scale_z": kz, "scale_r": kr, "combing": combing}
 
 
 def mesh_stats(buf):
@@ -1880,11 +2098,15 @@ def tree_materials(bpy, shared, fps):
     kelvin = gr.node("ShaderNodeAttribute", attribute_type="GEOMETRY", attribute_name="09_kelvin")
     clock = gr.node("ShaderNodeValue", name="09_time", label="t = (frame - 1) / fps")
     wave = gr.math("SINE", gr.math("MULTIPLY_ADD", clock.outputs[0], omega, phase))
-    level = gr.math("MULTIPLY_ADD", wave, BULB_LEVEL[1], base)
     lead = gr.node("ShaderNodeAttribute", attribute_type="GEOMETRY", attribute_name="09_lead")
-    t0, t1 = frame_time(LEAD_FRAMES[0], fps), frame_time(LEAD_FRAMES[1], fps)
-    ramp = gr.smooth(gr.math("MULTIPLY_ADD", clock.outputs[0], 1.0 / (t1 - t0), -t0 / (t1 - t0), clamp=True))
-    factor = gr.math("MULTIPLY_ADD", _sock(lead.outputs, "Fac"), ramp, 1.0)
+    calm = gr.node("ShaderNodeAttribute", attribute_type="GEOMETRY", attribute_name="09_calm")
+    f0, f1, f2, f3 = (frame_time(f, fps) for f in LEAD_FRAMES)
+    up = gr.smooth(gr.math("MULTIPLY_ADD", clock.outputs[0], 1.0 / (f1 - f0), -f0 / (f1 - f0), clamp=True))
+    down = gr.smooth(gr.math("MULTIPLY_ADD", clock.outputs[0], 1.0 / (f3 - f2), -f2 / (f3 - f2), clamp=True))
+    env = gr.math("MULTIPLY", up, gr.math("SUBTRACT", 1.0, down))
+    quiet = gr.math("MULTIPLY_ADD", gr.math("MULTIPLY", _sock(calm.outputs, "Fac"), env), -LEAD_CALM, 1.0)
+    level = gr.math("MULTIPLY_ADD", gr.math("MULTIPLY", wave, quiet), BULB_LEVEL[1], base)
+    factor = gr.math("MULTIPLY_ADD", _sock(lead.outputs, "Fac"), env, 1.0)
     body = gr.node("ShaderNodeBlackbody")
     gr.link(_sock(kelvin.outputs, "Fac"), _sock(body.inputs, "Temperature"))
     em = gr.node("ShaderNodeEmission")

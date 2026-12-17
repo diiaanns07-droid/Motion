@@ -14,7 +14,9 @@ previous stage is unlinked first), evaluates the dependency graph and checks:
   and frame 1 + 288 repeats the positions of frame 1 (flakes the eye zone hides
   in only one of the two frames excepted) while frame 288 differs;
 * the snow modifier has no inputs (time comes from Scene Time) and the bulb
-  shader driver gives t = (frame - 1) / 60; bulbs carry the 09_lead weights;
+  shader driver gives t = (frame - 1) / 60; bulbs carry the 09_lead and
+  09_calm weights; the round trip 250 > 288 > 352 > 432 > 352 > 288 > 250
+  gives the same snow and bulb time on every revisit (round 4);
 * no camera object is created and scene.camera is left as it was;
 * tree objects exist only in home; the gold ball sits at spec.continuity.hero
   with the spec radius; evaluated triangle and instance counts;
@@ -50,7 +52,8 @@ SPEC = CONTRACT.SPEC
 LAST = SPEC["frames"]
 REVIEW = (1, 81, 144, 207, 250, 279, LAST)
 CLOSEUP = (LAST + 1, 320, 342, 343, 352, 372, 408, 432)
-FRAMES = REVIEW + CLOSEUP + tuple(reversed(REVIEW + CLOSEUP)) + (2,)
+ROUND_TRIP = (250, 288, 352, 432, 352, 288, 250)
+FRAMES = REVIEW + CLOSEUP + tuple(reversed(REVIEW + CLOSEUP)) + (2,) + ROUND_TRIP
 INSIDE = 343                    # first frame with the eye behind the glass
 TREE = {"09_spruce_wood", "09_spruce_needles", "09_spruce_stand", "09_garland_wire",
         "09_garland_bulbs", "09_ornaments_matte", "09_ornament_polished"}
@@ -183,6 +186,11 @@ def main():
             info["lead_values"] = values
             if len(values) < 3:
                 failures.append("%s: bulb lead weights missing %s" % (stage, values))
+            calm = bulbs.data.attributes.get("09_calm")
+            calm_values = sorted({round(d.value, 4) for d in calm.data}) if calm is not None else []
+            info["calm_values"] = calm_values
+            if calm_values != [0.0, 1.0]:
+                failures.append("%s: bulb calm weights %s" % (stage, calm_values))
         hero = next((o for o in coll.objects if base_name(o.name) == "09_ornament_polished"), None)
         if hero is not None:
             info["hero"] = hero_check(hero, failures, stage)

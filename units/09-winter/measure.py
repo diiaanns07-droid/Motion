@@ -17,14 +17,24 @@ The tree meshes are rasterised with 3x3 samples per pixel.  Per frame:
   geometry blocks within 1.2 m of the ball;
 * glints: bulbs whose mirror image falls on the visible disc (count, how
   many inside 0.7 of the radius, strongest relative weight);
-* frames up to 288 also report crown gaps and the visible trunk share.
+* frames up to 288 also report crown gaps and the visible trunk share;
+* round 4: rim contact, the share of 3-degree bins on the outer upper arc of
+  the outline (45..225 degrees, image y up) with needles inside the halo band
+  of build.HALO (2 cm beyond the outline, at most 15 cm behind the ball
+  centre), the same for a 3 px band down to 0.25 m and for all depths, and the
+  gap in px from the outline to the nearest such needle; lamp levels of the
+  two lead groups; the window posts in the mirror image (width in px, share
+  blocked by the tree, glints on them, roughness blur); on 432 the zone around
+  (0.47, 0.47): tree geometry in front, tree geometry or bulbs in the mirror.
 
 Everything is geometry only: no light, material, noise or denoising of a real
 render.  ``--image`` is the one exception: it reads a rendered 8 or 16 bit PNG
 (zlib and numpy only) and prints the medians of the pixels within the given
 radius of the given point (defaults: the ball on frame 279 at 960x540, scaled
 to the width of the image): per channel, luma L = (299 R + 587 G + 114 B) / 1000
-and the channel mean, all on the 0..255 scale.  ``--module`` measures another version of build.py (for example the
+and the channel mean, all on the 0..255 scale.  It also gives the share of
+grey values below 12 in the needle box x 560..657, y 238..429 of frame 279
+(grey as Pillow converts RGB to L: (19595 R + 38470 G + 7471 B + 32768) >> 16).  ``--module`` measures another version of build.py (for example the
 previous commit) with the camera of the current one.  ``--png DIR`` writes
 coverage masks for local viewing (keep them in build/, never in the repo).
 """
@@ -42,6 +52,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 ACCEPT = [279, 288, 320, 342, 352, 372, 408, 432]
 REGION = (554.0, 289.0, 14.0, 960)   # x, y, radius in px of a 960 px wide frame 279
+NEEDLE_BOX = (560, 238, 657, 429)    # x0, y0, x1, y1 (inclusive) of the needles next to it, same frame
+ZONE = (0.47, 0.47, 0.04)            # frame 432: u, v and radius (share of the width) kept free
 WINDOW = {"x": (-4.8, 4.8), "z": (0.0, 3.1)}
 
 
@@ -240,8 +252,8 @@ def window_reflection(np, cam, ball_center, radius, verts, tris, grid=28, reach=
             "window_blocked_share": round(blocked / max(1, window), 4)}
 
 
-def glints(np, cam, ball_center, radius, bulbs):
-    """Mirror images of the bulbs on the visible disc of the ball."""
+def glints(np, cam, ball_center, radius, bulbs, points=None):
+    """Mirror images of the bulbs on the visible disc of the ball (positions to ``points``)."""
     c = np.asarray(ball_center, dtype=np.float64)
     e = np.asarray(cam.eye)
     cpx, cpy, _ = cam.project(np, c[None, :])
@@ -259,6 +271,8 @@ def glints(np, cam, ball_center, radius, bulbs):
         if n @ (e - p) <= 0 or n @ (L - p) <= 0:
             continue
         px, py, d = cam.project(np, p[None, :])
+        if points is not None:
+            points.append((float(px[0]), float(py[0])))
         r = math.hypot(px[0] - cpx[0], py[0] - cpy[0]) / rim
         weight = b.get("weight", 1.0) / max(1e-6, float(np.linalg.norm(L - p)) ** 2)
         out.append((r, weight))
@@ -318,6 +332,162 @@ def trunk_exposure(np, w, cam, model, scale, center, occ_v, occ_t, ss):
     _, occ_z = raster(np, cam, occ_v, occ_t, box, ss, depth=True)
     seen = trunk_cov & (occ_z >= trunk_z - 1e-4)
     return round(float(seen.sum() / max(1, trunk_cov.sum())), 4)
+
+
+def rim_contact(np, cam, ball_center, radius, verts, tris, ss, band, depth_back, arc, gap_px=None):
+    """Bins of the outer upper outline touched by needles in a band beyond it.
+
+    ``band`` in metres at the ball (or ``gap_px`` pixels); only needles from
+    1.2 radii in front of the ball centre down to ``depth_back`` behind it
+    count.  Also returns the gap from the outline to the nearest such needle
+    on the arc, searched up to four bands out.
+    """
+    c = np.asarray(ball_center, dtype=np.float64)
+    eye = np.asarray(cam.eye)
+    dist = float(np.linalg.norm(c - eye))
+    rho = math.asin(radius / dist)
+    pix = 1.0 / (cam.k * cam.w)
+    delta = gap_px * pix if gap_px else math.asin(min(1.0, (radius + band) / dist)) - rho
+    px, py, _ = cam.project(np, c[None, :])
+    R = math.tan(rho) * cam.k * cam.w
+    half = int(R + 4.0 * delta / pix) + 4
+    box = (int(px[0]) - half, int(py[0]) - half, int(px[0]) + half + 1, int(py[0]) + half + 1)
+    x0, y0, x1, y1 = box
+    cover, zbuf = raster(np, cam, verts, tris, box, ss, depth=True)
+    gy, gx = np.mgrid[0:(y1 - y0) * ss, 0:(x1 - x0) * ss]
+    spx, spy = x0 + (gx + 0.5) / ss, y0 + (gy + 0.5) / ss
+    ray = cam.ray(np, spx, spy)
+    ray /= np.linalg.norm(ray, axis=-1, keepdims=True)
+    ang = np.arccos(np.clip(ray @ ((c - eye) / dist), -1.0, 1.0))
+    d_ball = float((c - eye) @ np.asarray(cam.fwd))
+    near = cover & (zbuf > d_ball - 1.2 * radius) & (zbuf < d_ball + depth_back)
+    th = np.degrees(np.arctan2(-(spy - py[0]), spx - px[0])) % 360.0
+    on_arc = (th >= arc[0]) & (th < arc[1])
+    ring = (ang > rho) & (ang <= rho + delta)
+    hit = ring & near & on_arc
+    nb = int(round((arc[1] - arc[0]) / 3.0))
+    touched = np.zeros(nb, dtype=bool)
+    touched[np.clip(((th[hit] - arc[0]) // 3).astype(int), 0, nb - 1)] = True
+    outside = near & on_arc & (ang > rho)
+    gap = float((ang[outside].min() - rho) / pix) if outside.any() else 4.0 * delta / pix
+    return {"bins": round(float(touched.mean()), 3),
+            "cover": round(float(hit.sum() / max(1, (ring & on_arc).sum())), 4),
+            "band_px": round(delta / pix, 2), "gap_px": round(gap, 2), "gap_searched": not outside.any()}
+
+
+def lamp_levels(w, bulbs, frame, fps):
+    """Mean relative emission of the lead groups A and B (round 3 on)."""
+    a = [b for b in bulbs if b.get("team") == 1]
+    b2 = [b for b in bulbs if b.get("team") == 2]
+    if not a or not b2:
+        return None
+    t = (frame - 1) / fps
+    la = sum(w.bulb_level(x, t) for x in a) / len(a)
+    lb = sum(w.bulb_level(x, t) for x in b2) / len(b2)
+    return {"A": round(la, 4), "B": round(lb, 4), "A_to_B": round(la / lb, 3),
+            "all": round(sum(w.bulb_level(x, t) for x in bulbs), 4)}
+
+
+def _first_hits(np, origins, dirs, verts, tris, reach):
+    """Per ray: does it hit a triangle within reach (Moller-Trumbore, numpy)."""
+    tri = verts[tris]
+    cen = tri.mean(axis=1)
+    size = np.linalg.norm(tri - cen[:, None, :], axis=2).max(axis=1)
+    e1, e2 = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
+    out = np.zeros(len(origins), dtype=bool)
+    for i, (o, d) in enumerate(zip(origins, dirs)):
+        rel = cen - o
+        along = rel @ d
+        perp = np.linalg.norm(rel - along[:, None] * d, axis=1)
+        cand = np.nonzero((along > -size) & (along < reach + size) & (perp < size + 1e-4))[0]
+        if not len(cand):
+            continue
+        p = np.cross(d, e2[cand])
+        det = (e1[cand] * p).sum(1)
+        ok = np.abs(det) > 1e-14
+        inv = np.where(ok, 1.0 / np.where(ok, det, 1.0), 0.0)
+        sv = o - tri[cand, 0]
+        uu = (sv * p).sum(1) * inv
+        q = np.cross(sv, e1[cand])
+        vv = (d * q).sum(1) * inv
+        tt = (e2[cand] * q).sum(1) * inv
+        out[i] = bool(np.any(ok & (uu >= 0) & (vv >= 0) & (uu + vv <= 1) & (tt > 1e-6) & (tt < reach)))
+    return out
+
+
+def _mirror(np, cam, ball_center, radius, spx, spy):
+    """Hit points and mirror directions on the ball for image samples (NaN when off)."""
+    c = np.asarray(ball_center, dtype=np.float64)
+    ray = cam.ray(np, spx, spy)
+    ray = ray / np.linalg.norm(ray, axis=-1, keepdims=True)
+    oc = np.asarray(cam.eye) - c
+    b = ray @ oc
+    disc = b * b - (oc @ oc - radius * radius)
+    ok = (disc >= 0) & (b < 0)
+    t = -b - np.sqrt(np.maximum(disc, 0.0))
+    hit = np.asarray(cam.eye) + ray * t[..., None]
+    n = (hit - c) / radius
+    out = ray - 2.0 * (ray * n).sum(-1)[..., None] * n
+    return ok, hit, out
+
+
+def window_posts(np, cam, ball_center, radius, verts, tris, spec, roughness, glint_px, ss=2, reach=1.2):
+    """Window posts in the mirror image: width in px, blocked share, glints on them."""
+    box, (cx, cy), _, disc, _ = disc_samples(np, cam, ball_center, radius, ss, margin=1.02)
+    x0, y0, x1, y1 = box
+    gy, gx = np.mgrid[0:(y1 - y0) * ss, 0:(x1 - x0) * ss]
+    spx, spy = x0 + (gx + 0.5) / ss, y0 + (gy + 0.5) / ss
+    ok, hit, out = _mirror(np, cam, ball_center, radius, spx, spy)
+    ok &= out[..., 1] < -1e-6
+    k = np.where(ok, -hit[..., 1] / np.where(ok, out[..., 1], -1.0), 0.0)
+    wp = hit + out * k[..., None]
+    zr = spec["room"]["z"]
+    half = spec["panes"]["post_width"] / 2.0
+    post = np.full(ok.shape, -1)
+    for i, e in enumerate(spec["panes"]["edges"]):
+        on = ok & (np.abs(wp[..., 0] - e) <= half) & (wp[..., 2] >= zr[0]) & (wp[..., 2] <= zr[1])
+        post[on] = i
+    ys, xs = np.nonzero(post >= 0)
+    blocked = np.zeros(len(ys), dtype=bool)
+    if len(ys):
+        pick = np.arange(len(ys)) if len(ys) <= 900 else np.linspace(0, len(ys) - 1, 900).astype(int)
+        hits = _first_hits(np, hit[ys[pick], xs[pick]], out[ys[pick], xs[pick]], verts, tris, reach)
+        blocked = hits
+    widths = []
+    for i in range(len(spec["panes"]["edges"])):
+        rows = [np.count_nonzero(post[r] == i) / ss for r in range(post.shape[0]) if (post[r] == i).any()]
+        if rows:
+            widths.append(float(np.median(rows)))
+    on_post = 0
+    for gxp, gyp in glint_px:
+        ix, iy = int((gxp - x0) * ss), int((gyp - y0) * ss)
+        if 0 <= iy < post.shape[0] and 0 <= ix < post.shape[1] and post[iy, ix] >= 0:
+            on_post += 1
+    R = math.tan(math.asin(radius / math.dist(ball_center, cam.eye))) * cam.k * cam.w
+    return {"posts_seen": len(widths), "post_px": [round(v, 1) for v in widths],
+            "post_blocked_share": round(float(blocked.mean()) if len(blocked) else 0.0, 4),
+            "glints_on_posts": on_post, "blur_px": round(R * 3.0 * roughness * roughness, 2)}
+
+
+def free_zone(np, cam, ball_center, radius, occ_v, occ_t, tree_v, tree_t, glint_px, zone, ss=2, reach=2.0):
+    """Frame 432: the zone around (u, v) on the ball: geometry in front, in the mirror, glints."""
+    zx, zy, zr = zone[0] * cam.w, zone[1] * cam.h, zone[2] * cam.w
+    box = (int(zx - zr) - 1, int(zy - zr) - 1, int(zx + zr) + 2, int(zy + zr) + 2)
+    x0, y0, x1, y1 = box
+    gy, gx = np.mgrid[0:(y1 - y0) * ss, 0:(x1 - x0) * ss]
+    spx, spy = x0 + (gx + 0.5) / ss, y0 + (gy + 0.5) / ss
+    inside = (spx - zx) ** 2 + (spy - zy) ** 2 <= zr * zr
+    ok, hit, out = _mirror(np, cam, ball_center, radius, spx, spy)
+    cover, zbuf = raster(np, cam, occ_v, occ_t, box, ss, depth=True)
+    t_ball = ((hit - np.asarray(cam.eye)) @ np.asarray(cam.fwd))
+    front = inside & cover & (~ok | (zbuf < t_ball))
+    ys, xs = np.nonzero(inside & ok)
+    pick = np.arange(len(ys)) if len(ys) <= 400 else np.linspace(0, len(ys) - 1, 400).astype(int)
+    mirrored = _first_hits(np, hit[ys[pick], xs[pick]], out[ys[pick], xs[pick]], tree_v, tree_t, reach)
+    glints_in = sum(1 for gxp, gyp in glint_px if (gxp - zx) ** 2 + (gyp - zy) ** 2 <= zr * zr)
+    return {"zone": list(zone), "on_ball": round(float((inside & ok).sum() / max(1, inside.sum())), 3),
+            "tree_in_front": int(front.sum()), "tree_in_mirror_share": round(float(mirrored.mean()), 4),
+            "glints_in_zone": glints_in}
 
 
 def needle_clearance(np, bufs, center, ball_center, radius, prefix):
@@ -423,15 +593,22 @@ def read_png(np, path, rows=None):
     return out.reshape(rows, width, channels).astype(np.float64)
 
 
+def gray_l(np, rgb):
+    """8-bit grey as Pillow's RGB -> L conversion (ITU-R 601-2 weights)."""
+    q = np.round(rgb).astype(np.int64)
+    return (q[..., 0] * 19595 + q[..., 1] * 38470 + q[..., 2] * 7471 + 0x8000) >> 16
+
+
 def region_stats(np, path, at=None):
     """Medians of the pixels within the radius around the point (see --image)."""
     head = Path(path).read_bytes()[16:24]
     width, height = int.from_bytes(head[0:4], "big"), int.from_bytes(head[4:8], "big")
+    k = width / REGION[3]
     if at is None:
-        k = width / REGION[3]
         at = (REGION[0] * k, REGION[1] * k, REGION[2] * k)
     cx, cy, r = at
-    img = read_png(np, path, rows=int(math.floor(cy + r)) + 1)
+    box = [int(round(v * k)) for v in NEEDLE_BOX]
+    img = read_png(np, path, rows=max(int(math.floor(cy + r)) + 1, min(height, box[3] + 1)))
     ys, xs = np.mgrid[0:img.shape[0], 0:width]
     pick = img[(xs - cx) ** 2 + (ys - cy) ** 2 <= r * r]
     if pick.shape[-1] in (1, 2):
@@ -439,7 +616,11 @@ def region_stats(np, path, at=None):
     else:
         rgb = pick[:, :3]
     luma = (299 * rgb[:, 0] + 587 * rgb[:, 1] + 114 * rgb[:, 2]) / 1000.0
+    full = img if img.shape[-1] >= 3 else np.repeat(img[..., :1], 3, axis=-1)
+    patch = gray_l(np, full[box[1]:box[3] + 1, box[0]:box[2] + 1, :3])
     return {"image": str(path), "size": [width, height], "at": [round(v, 2) for v in at],
+            "needle_box": box, "needle_dark_share": round(float((patch < 12).mean()), 4) if patch.size else None,
+            "needle_gray_median": float(np.median(patch)) if patch.size else None,
             "pixels": int(len(rgb)),
             "median_rgb": [float(np.median(rgb[:, i])) for i in range(3)],
             "median_luma": float(np.median(luma)), "median_mean": float(np.median(rgb.mean(axis=1))),
@@ -512,11 +693,30 @@ def main(argv=None, module=None, density=None, quiet=False):
     parts = {k: b for k, b in bufs.items() if k != w.PREFIX + "spruce_wood"}
     parts[limbs.name] = limbs
     cover_v, cover_t = triangles(np, parts, center)
+    needle_name = w.PREFIX + "spruce_needles"
+    needle_v, needle_t = triangles(np, {needle_name: bufs[needle_name]}, center)
+    rough = getattr(w, "HERO_ROUGHNESS", 0.07)
+    last = rig.continuity(spec)["marks"]["closeup_last"]
     for f in opt.frames:
         cam = Camera(rig, spec, contract, f, opt.width, opt.width * 9 // 16)
         row = ball_metrics(np, cam, ball_c, ball["radius"], occ_v, occ_t, cap_v, cap_t, opt.ss)
         row.update(window_reflection(np, cam, ball_c, ball["radius"], occ_v, occ_t))
-        row.update(glints(np, cam, ball_c, ball["radius"], bulbs))
+        spots = []
+        row.update(glints(np, cam, ball_c, ball["radius"], bulbs, spots))
+        big = row["diameter_px"] > 120
+        ss = 2 if big else 4
+        row["rim"] = rim_contact(np, cam, ball_c, ball["radius"], needle_v, needle_t, ss,
+                                 rig.HALO[0], rig.HALO[1], rig.HALO_ARC)
+        row["rim_3px_25cm"] = rim_contact(np, cam, ball_c, ball["radius"], needle_v, needle_t, ss,
+                                          None, 0.25, rig.HALO_ARC, gap_px=3.0)
+        row["rim_3px_all"] = rim_contact(np, cam, ball_c, ball["radius"], needle_v, needle_t, ss,
+                                         None, 99.0, rig.HALO_ARC, gap_px=3.0)
+        row["lamps"] = lamp_levels(w, model["bulbs"], f, spec["fps"])
+        if f > spec["frames"]:
+            row["posts"] = window_posts(np, cam, ball_c, ball["radius"], occ_v, occ_t, spec, rough, spots)
+        if f == last:
+            row["free_zone"] = free_zone(np, cam, ball_c, ball["radius"], occ_v, occ_t, occ_v, occ_t,
+                                         spots, ZONE)
         if f <= spec["frames"]:
             row.update(crown_gaps(np, cam, all_v, all_t, center, height, opt.ss, opt.png, f))
             row["trunk_seen"] = trunk_exposure(np, w, cam, model, scale, center, cover_v, cover_t, opt.ss)

@@ -1146,6 +1146,131 @@ class SpruceTests(unittest.TestCase):
         rows = sum(len(t[-1]) for t in near)
         self.assertGreater(rows, 0)
 
+    def _halo_inside(self, np, halo, pts):
+        """Vectorised Halo.touches(p) for many points (extent 0)."""
+        pts = np.asarray(pts, dtype=np.float64)
+        inside = np.zeros(len(pts), dtype=bool)
+        for eye, b, dist, rho, delta, right, up in halo.cams:
+            d = pts - np.asarray(eye)
+            along = d @ np.asarray(b)
+            n = np.linalg.norm(d, axis=1)
+            ang = np.arccos(np.clip(along / n, -1.0, 1.0))
+            lat = d - along[:, None] * np.asarray(b)
+            th = np.degrees(np.arctan2(lat @ np.asarray(up), lat @ np.asarray(right))) % 360.0
+            inside |= ((along <= dist + W.HALO[1]) & (along >= dist - 1.5 * halo.r) & (ang > rho)
+                       & (ang <= rho + delta) & (th >= W.HALO_ARC[0]) & (th < W.HALO_ARC[1]))
+        return inside
+
+    def _needle_points(self, np, buf):
+        V = np.asarray(buf.verts, dtype=np.float64)
+        c = np.asarray(self.hero["center"])
+        keep = np.linalg.norm(V - c, axis=1) < 0.45
+        pts = [V[keep]]
+        for f in buf.faces:
+            if keep[f[0]]:
+                q = V[list(f)]
+                pts.append((q + np.roll(q, 1, axis=0)) / 2.0)
+                pts.append(q.mean(axis=0, keepdims=True))
+        return np.concatenate(pts)
+
+    def test_halo_outline_clear(self):
+        """Round 4: no needle or twig in the band around the outer upper outline, frames 250..432.
+
+        The band is 2 cm beyond the outline as each camera sees it, needles
+        down to 20 cm behind the ball centre.  Checked on every second frame,
+        denser than the frames the model uses, and against the geometry the
+        model would have without the turns (round 3), where needles do enter.
+        """
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy is not available")
+        c, r, tc = self.hero["center"], self.hero["radius"], self.center
+        views = []
+        for f in range(W.HALO_FROM, LAST + 1, 2):
+            eye, fwd = W.camera_at(f, SPEC, CONTRACT.pose)[:2]
+            views.append((W._sub(eye, tc), fwd))
+        halo = W.Halo(c, r, views)
+        pts = self._needle_points(np, self.bufs["09_spruce_needles"])
+        inside = self._halo_inside(np, halo, pts)
+        for k in range(0, len(pts), max(1, len(pts) // 300)):     # the vectorised test matches the class
+            self.assertEqual(bool(inside[k]), halo.touches(tuple(pts[k])))
+        kz = self.scale["scale_z"]
+        wood = [(p[0], p[1], p[2] * kz) for it in self.model["twigs"] + self.model["small"]
+                if min(math.dist(q, c) for q in it["line"].points) < 0.45 for p in W._samples(it["line"], 0.004)]
+        wood_in = int(self._halo_inside(np, halo, wood).sum())
+        saved = W._halo_turn, W.comb_needles
+        try:                                       # the same tree without turns and combing (round 3)
+            W._halo_turn = lambda item, *args: (item, 0.0)
+            W.comb_needles = lambda buf, record, halo: {}
+            m0 = W.tree_model(SPEC["seed"], front=self.front, period=SPEC["frames"] / SPEC["fps"], spec=SPEC,
+                              pose=CONTRACT.pose, cams=W.hero_cameras(SPEC, CONTRACT))
+            b0, _ = W.tree_buffers(m0, SPEC["seed"], spec=SPEC)
+        finally:
+            W._halo_turn, W.comb_needles = saved
+        before = int(self._halo_inside(np, halo, self._needle_points(np, b0["09_spruce_needles"])).sum())
+        REPORT.update(halo_points_inside=int(inside.sum()), halo_wood_inside=wood_in, halo_points_inside_round3=before,
+                      tufts_round3=len(m0["tufts"]), needles_round3=len(b0["09_spruce_needles"].faces))
+        self.assertEqual(int(inside.sum()), 0)
+        self.assertEqual(wood_in, 0)
+        self.assertGreater(before, 100)
+        self.assertEqual(m0["halo_turned"], {})
+        self.assertLessEqual(abs(len(m0["tufts"]) - len(self.model["tufts"])), 3)     # nothing removed
+        n0, n1 = len(b0["09_spruce_needles"].faces), len(self.bufs["09_spruce_needles"].faces)
+        self.assertLess(abs(n1 - n0) / n0, 0.005)
+
+    def test_halo_turns_local_and_bounded(self):
+        turned = self.model["halo_turned"]
+        self.assertTrue(turned)
+        self.assertNotIn(None, turned.values())
+        self.assertLessEqual(max(turned.values()), W.HALO_TURN[1])
+        self.assertLessEqual(len(turned), 20)
+        c = self.hero["center"]
+        items = {t["key"]: t for t in self.model["twigs"] + self.model["small"]}
+        for key in turned:
+            self.assertLess(min(math.dist(q, c) for q in items[key]["line"].points), 0.40, key)
+            self.assertEqual(items[key]["halo_turn"], turned[key])
+        carrier = next(b for b in self.model["branches"] if b.get("carrier"))
+        self.assertNotIn(carrier["key"], turned)                 # the hang point and the loop stay
+        self.assertTrue(any(math.dist(q, self.hero["hang"]) < 1e-9 for q in carrier["line"].points))
+        self.assertEqual(self.scale["combing"].get("left", 0), 0)
+        REPORT.update(halo_turned=len(turned), halo_turn_max_deg=max(turned.values()),
+                      halo_combing=self.scale["combing"])
+
+    def test_free_zone_at_432(self):
+        """Round 4: around (0.47, 0.47) on 432 no tree part stands in front and no bulb shines in the mirror."""
+        zu, zv, zr = 0.47, 0.47, 0.04
+        aspect = 16 / 9
+        c_world = W.hero_ball(SPEC)[0]
+        eye = eye_at(LAST)
+        d_ball = math.dist(eye, c_world) - self.hero["radius"]
+        tc, kz = self.center, self.scale["scale_z"]
+        front = 0
+        for name, buf in self.bufs.items():
+            if name == "09_ornament_polished":
+                continue
+            for v in buf.verts:
+                w = (v[0] + tc[0], v[1] + tc[1], v[2] + tc[2])
+                if math.dist(w, eye) >= d_ball:
+                    continue
+                uvd = W.project_uv(LAST, w, SPEC, CONTRACT.pose)
+                if uvd and math.hypot(uvd[0] - zu, (uvd[1] - zv) / aspect) <= zr:
+                    front += 1
+        glints = 0
+        for b in self.model["bulbs"]:
+            L = (b["center"][0] + tc[0], b["center"][1] + tc[1], b["center"][2] * kz + tc[2])
+            n = W._unit(W._add(W._unit(W._sub(eye, c_world)), W._unit(W._sub(L, c_world))))
+            for _ in range(30):
+                p = W._add(c_world, W._mul(n, self.hero["radius"]))
+                n = W._unit(W._add(W._unit(W._sub(eye, p)), W._unit(W._sub(L, p))))
+            p = W._add(c_world, W._mul(n, self.hero["radius"]))
+            uvd = W.project_uv(LAST, p, SPEC, CONTRACT.pose)
+            if uvd and math.hypot(uvd[0] - zu, (uvd[1] - zv) / aspect) <= zr:
+                glints += 1
+        REPORT["free_zone_432"] = {"tree_vertices_in_front": front, "bulb_glints": glints}
+        self.assertEqual(front, 0)
+        self.assertEqual(glints, 0)
+
     def test_hero_front_is_clear(self):
         g = self.guard()
         blocked = [t for t in self.model["tufts"] if g.blocks(t[0], t[4])]
@@ -1216,19 +1341,33 @@ class SpruceTests(unittest.TestCase):
         def ratio(f):
             t = W.frame_time(f, SPEC["fps"])
             return (sum(W.bulb_level(x, t) for x in a) / len(a)) / (sum(W.bulb_level(x, t) for x in bb) / len(bb))
-        r = {f: ratio(f) for f in (200, 249, 250, 269, 288, 289, 342, 343, 432)}
+        r = {f: ratio(f) for f in (200, 219, 240, 250, 269, 279, 288, 289, 320, 342, 343, 352, 432)}
         REPORT["lead_ratio_A_to_B"] = {f: round(v, 3) for f, v in r.items()}
-        self.assertLess(abs(r[200] - r[249]), 1e-12)
-        self.assertGreater(r[288], 1.7 * r[249])
-        self.assertAlmostEqual(r[288], r[432], places=9)
+        # Round 4: the change is done by 269, one calm contrast holds through
+        # 279-288, then the original level returns softly before the glass
+        # (round 3 kept the contrast up to 432; that expectation is replaced).
+        self.assertLess(abs(r[200] - r[219]), 1e-12)
+        self.assertGreater(r[269], 1.5 * r[219])
+        for f in (279, 288, 289):
+            self.assertAlmostEqual(r[f], r[269], places=9)
+        self.assertGreater(r[240], r[219])
+        self.assertGreater(r[320], r[342])
+        for f in (342, 343, 352, 432):
+            self.assertAlmostEqual(r[f], r[219], places=9)
+        for b in a + bb:                                   # calm: 40 % of the swing while leading
+            for f in (269, 279, 288):
+                t = W.frame_time(f, SPEC["fps"])
+                level = W.bulb_level(b, t) / (b["lead"] * W.lead_envelope(t) + 1.0)
+                self.assertLessEqual(abs(level - b["base"]), (1.0 - W.LEAD_CALM) * W.BULB_LEVEL[1] + 1e-12)
         for team in (a, bb):                               # no synchronous flashes inside a team
             phases = sorted(b["phase"] % W.TAU for b in team)
             gaps = [q - p for p, q in zip(phases, phases[1:])] + [phases[0] + W.TAU - phases[-1]]
             self.assertLess(max(gaps) - min(gaps), 1e-9)
             self.assertEqual(len({b["omega"] for b in team}), 1)
         steps = [abs(sum(W.bulb_level(x, W.frame_time(f + 1, 60)) for x in a)
-                     - sum(W.bulb_level(x, W.frame_time(f, 60)) for x in a)) for f in range(240, 300)]
-        self.assertLess(max(steps), 0.2 * sum(x["base"] for x in a))
+                     - sum(W.bulb_level(x, W.frame_time(f, 60)) for x in a)) for f in range(200, 360)]
+        self.assertLess(max(steps), 0.05 * sum(x["base"] for x in a))
+        REPORT["lead_step_max_share"] = round(max(steps) / sum(x["base"] for x in a), 4)
 
 class FakeBlenderTests(unittest.TestCase):
     def build(self, stage, spec=None, exposure=-1.05):
@@ -1329,11 +1468,42 @@ class FakeBlenderTests(unittest.TestCase):
         self.assertEqual(body.bl_idname, "ShaderNodeBlackbody")
         self.assertEqual(body.inputs["Temperature"].link.node.attribute_name, "09_kelvin")
         bulbs = shared()["model"]["bulbs"]
-        for frame in (1, 37, 200):
+        picks = list(enumerate(bulbs[:30])) + [(k, b) for k, b in enumerate(bulbs) if b["team"]]
+        for frame in (1, 37, 200, 245, 269, 279, 300, 342, 432):
             t = W.frame_time(frame, SPEC["fps"])
-            for k, b in enumerate(bulbs[:30]):
+            for k, b in picks:
                 got = shader_value(em.inputs["Strength"], bulbs_ob.data, 12 * k, frame, tree)
                 self.assertAlmostEqual(got, W.bulb_level(b, t) * W.BULB_STRENGTH, places=9)
+
+    def test_round_trip_state(self):
+        """Round 4: 250 > 288 > 352 > 432 > 352 > 288 > 250 shows the same state on every revisit."""
+        ctx, made = self.build("home")
+        by = {o.name: o for o in made}
+        snow, bulbs_ob = by["09_snow"], by["09_garland_bulbs"]
+        tree = bulbs_ob.data.materials[0].node_tree
+        em = next(n for n in tree.nodes if n.bl_idname == "ShaderNodeEmission")
+        (curve,) = tree.drivers
+        d = shared()
+        bulbs = d["model"]["bulbs"]
+        picks = [k for k, b in enumerate(bulbs) if b["team"]] + [0, 1, 2]
+        seen, order = {}, (250, 288, 352, 432, 352, 288, 250)
+        for f in order:
+            geo = snow_instances(snow, f)
+            inst = tuple((fid, tuple(p), tuple(sc)) for fid, p, sc in geo["instances"])
+            light = tuple(shader_value(em.inputs["Strength"], bulbs_ob.data, 12 * k, f, tree) for k in picks)
+            state = (inst, light, run_driver(curve.driver.expression, f))
+            ref = [(fid, (x, y, z), sc) for fid, x, y, z, sc, kept in W.snow_at(d["flakes"], d["layout"], f) if kept]
+            self.assertEqual([i[0] for i in inst], [r[0] for r in ref], f)
+            err = max(max(abs(a - b) for a, b in zip(i[1] + i[2][:1], r[1] + (r[2],))) for i, r in zip(inst, ref))
+            self.assertLess(err, 1e-12, f)
+            t = W.frame_time(f, SPEC["fps"])
+            for k, v in zip(picks, light):
+                self.assertAlmostEqual(v, W.bulb_level(bulbs[k], t) * W.BULB_STRENGTH, places=9)
+            if f in seen:
+                self.assertEqual(seen[f], state, f)
+            seen[f] = state
+            self.assertLess(max(p[1] + sc[0] for _, p, sc in inst), W.SNOW_Y_LIMIT)    # no snow indoors
+        REPORT["round_trip_frames"] = list(order)
 
     def test_materials_and_attributes(self):
         ctx, made = self.build("home")
@@ -1347,6 +1517,9 @@ class FakeBlenderTests(unittest.TestCase):
         matte = by["09_ornaments_matte"].data
         self.assertEqual([m.name for m in matte.materials], ["09_ornament_matte", "09_cap_dull"])
         self.assertEqual(set(matte.polygons.material_index), {0, 1})
+        lights = by["09_garland_bulbs"].data
+        self.assertEqual({a.domain for n, a in lights.attributes.items() if n in ("09_lead", "09_calm")}, {"POINT"})
+        self.assertEqual(set(lights.attributes["09_calm"].data.attr.values), {0.0, 1.0})
         pol = by["09_ornament_polished"].data
         self.assertEqual([m.name for m in pol.materials], ["09_gold", "09_brass"])
         gold = next(n for n in pol.materials[0].node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
@@ -1445,7 +1618,8 @@ class RealBlenderTests(unittest.TestCase):
                     out.append((tuple(m.translation), m.to_scale()[0]))
             return sorted(out)
         seen = {}
-        for f in list(REVIEW_FRAMES) + list(reversed(REVIEW_FRAMES)) + [289, 342, 343, 432, 343, 342, 289]:
+        for f in (list(REVIEW_FRAMES) + list(reversed(REVIEW_FRAMES)) + [289, 342, 343, 432, 343, 342, 289]
+                  + [250, 288, 352, 432, 352, 288, 250]):
             scene.frame_set(f)
             got = grab()
             ref = sorted(((x, y, z), s) for _, x, y, z, s, kept in W.snow_at(d["flakes"], d["layout"], f) if kept)
@@ -1602,6 +1776,12 @@ class MeasureImageTests(unittest.TestCase):
             self.assertEqual(got["pixels"], n)
             self.assertAlmostEqual(got["median_luma"], median, places=9)
             self.assertEqual(got["at"], [55.4, 28.9, 1.4])
+            k = width / 960.0
+            x0, y0, x1, y1 = (int(round(v * k)) for v in (560, 238, 657, 429))
+            grey = [(a * 19595 + b * 38470 + c * 7471 + 0x8000) >> 16
+                    for y in range(y0, y1 + 1) for x in range(x0, x1 + 1) for a, b, c in [pixels[y][x]]]
+            self.assertEqual(got["needle_box"], [x0, y0, x1, y1])
+            self.assertAlmostEqual(got["needle_dark_share"], round(sum(g < 12 for g in grey) / len(grey), 4))
             report = self.M.main(["--image", str(path), "--at", "10", "12", "3"], quiet=True)
             self.assertEqual(report["pixels"], sum(1 for y in range(height) for x in range(width)
                                                    if (x - 10) ** 2 + (y - 12) ** 2 <= 9))
