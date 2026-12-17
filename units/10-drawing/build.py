@@ -1,21 +1,30 @@
-"""10 · Spatial drawing for the drawing stage.
+"""10 · Spatial drawing for the drawing stage: one gesture.
 
-Thin warm-white 3D linework that previews the next interior stage over the bare
-concrete, in world space and seen in perspective. One focus: a single pen inks the stone
-edge of the island between source frames 66 and 110: up the stone cheek, a stop at the
-corner, then along the front edge. The one dimension, 2600, sits in the plane of that
-front under the stone, next to the cheek, at the same weight as the edge. Everything else
-stays at a second or third weight: the island outline and build-up with its four real
-fronts, the sofa and table envelopes, one opening arc, dash-dot grid axes and the light
-line inside the ceiling niche. Sizes come from spec.continuity, with the same numbers as
-a fallback for the round-1 spec.
+A barely visible point appears on the floor at the back foot of the stone end of the island.
+From there one pen draws the island in a single walk: the foot line comes toward the glass,
+the stone end rises, the countertop edge runs around and closes at the corner where the end
+meets the front edge (the main junction). Then one dimension develops beside that corner, the
+height of the countertop surface over the floor, computed in millimetres from the geometry
+(920 for spec.continuity).
 
-The plan and the tube meshes are computed in pure Python, so they can be checked
-without Blender. build(ctx) only stores them as meshes in ctx["collection"], keys one
-object colour for the reveal and creates nothing in the other stages: no graphics in
-home, at the hold on 288 or in the close-up after it.
+The walk is planned in pure Python. The island is a graph of connected segments; the walk is
+an Euler trail (no edge drawn twice) from a floor node to the main junction, its start chosen by
+visibility through the camera of core.contract and its loop direction by how much of the pen
+the 16:9 frame and the 390x844 cover crop of the player see. The pen moves along the walk
+parameterised by arc length: a steady pace in screen pixels while visible, fast while a post or
+the shell pane hides it, continuous speed throughout and a smooth stop at the main junction.
+
+Lines and digits are Blender curves in metres: bevelled poly splines, no meshes, no fonts, no
+screen overlays. The pen is the bevel end factor of the walk's spline, mapped to spline length
+and keyed on every source frame, so forward, backward and repeated frames show the same picture.
+The sofa, the table, the grid axes and the niche light line stay as quiet static context.
+Nothing is created outside the drawing stage: not in home, at the hold on 288 or after it.
 """
+import importlib.util
+import json
 import math
+import os
+import sys
 import zlib
 
 STAGE = "drawing"
@@ -30,69 +39,69 @@ CONTINUITY = {
     "cove_start_y": 5.20,
     "cove_yz": [5.40, 2.94],
 }
+# Hero ornament and hold of the player crop when the spec has no continuity (round-1 base).
+HERO_FALLBACK = (3.40, 2.38, 1.34)
 
-# Build-up of the island that unit 06 shows in finish: stone slab and a stone waterfall end
-# on +x, oak body set back under a seating overhang toward the glass, four equal fronts.
-SLAB = 0.06
-WATERFALL = 0.06
-JOINT = 0.002
-OVERHANG = 0.30
-END_SET = 0.03  # slab overhang over the body at the free -x end
-KICK, FRONT_LIFT, FRONT_REVEAL = 0.10, 0.003, 0.003
-FRONTS, FRONT_GAP = 4, 0.004
-OPEN_FRONT = FRONTS - 1  # the front next to the waterfall shows its opening arc
+# The island as unit 06 builds it in finish: a stone top and a stone end on +x, every stone
+# edge with a 4 mm arris. The walk rounds its corners with the same radius, so a corner of the
+# drawing lies on the rounded corner of the future slab and the bevel keeps its width in a turn.
+ARRIS = 0.004
+FILLET_STEPS = 4
 SOFA_BACK_DEPTH = 0.26  # assumption: no task fixes the depth of the back
 
-# Three weights. Pen: on-screen width in pixels at the far end of an object, 1920 px wide
-# frame (lower REF_WIDTH to thicken every pen for a low-resolution preview). Ink: radiance
-# after the exposure of the pass.
-REF_WIDTH = 1920
+# Unit 02's post section in depth, cap face to the back of the tube: what hides the pen.
+POST_DEPTH = (-0.070, 0.140)
+
+# Three weights. Pen: on-screen width in pixels in a 1920 px wide frame. Ink: radiance after
+# the exposure of the pass.
+REF_WIDTH, REF_HEIGHT = 1920, 1080
 TIER_PX = {"w1": 3.2, "w2": 2.0, "w3": 1.5}
-TIER_ID = {"w1": 0, "w2": 1, "w3": 2}
 INK_WEIGHT = {"w1": 1.0, "w2": 0.45, "w3": 0.25}
-GROUP_INK = {"edge": "w1", "furniture": "w2", "dimensions": "w2", "labels": "w1",
-             "openings": "w3", "axes": "w3", "services": "w3"}
+GROUP_INK = {"gesture": "w1", "value": "w1", "ticks": "w2", "dimension": "w3",
+             "furniture": "w2", "axes": "w3", "services": "w3"}
+GROUP_PEN = {"gesture": "w1", "value": "w1", "ticks": "w1", "dimension": "w3",
+             "furniture": "w2", "axes": "w3", "services": "w3"}
 GROUPS = tuple(GROUP_INK)
-SIDES = 8
 OFFSET = (0.003, 0.006)  # centreline distance from a visible plane
 CLEARANCE = 0.0015  # surface gap kept by a tube lying on a plane
 R_MIN = 0.0015
 R_LYING = OFFSET[1] - CLEARANCE
+BEVEL_RESOLUTION = 1  # round profile of the bevel, as the pilot's lines
 
 # Line types in metres along the line: on, off, on, off...
 AXIS = (0.50, 0.09, 0.09, 0.09)  # dash-dot
 HIDDEN = (0.16, 0.06)  # dashed
-
-# Layout. The one dimension lies in the plane of the island front (y of the stone edge):
-# its line under the stone, its value between that line and the stone, next to the cheek.
-DIM_Z = 0.70  # dimension line, 0.16 under the slab and over the fronts
-LABEL_GAP = 0.025  # value above its line
-LABEL_FROM_END = 0.40  # centre of the value from the outer face of the stone cheek: in a 390x844
-# cover crop gliding from 43 % toward 58.8 % it stays whole through 110-122 (0.48 left it at 121)
-LABEL_CLEAR = 0.10  # construction lines over the value are muted this far around it
-TEXT_H = 0.09  # digit height: 16 px at 960 across the island, the round-2 0.075 was 13.5
-TEXT_STROKE = 0.10  # stroke width over digit height, GOST 2.304 type B
-JOINT_CLEAR = 0.10  # joints of the fronts stop this far under the dimension line
 AXIS_GAP = 0.10  # axes stop under the soffit
 NICHE_RISE = 0.04  # light line on the far wall inside the strip seen under the soffit
-EXTEND = 0.04  # dimension and extension line overshoot
-TICK = 0.06
-ARC_Z = 0.5  # opening arc at half the front height: at its bottom edge it ran 11 px from the frame
 
-# Reveal of the stone edge, keyed on absolute source frames at 60 fps, played both ways.
-REVEAL = (66, 110)
-REVEAL_SOFT = 1.0  # frames of soft pen tip
-REVEAL_ATTR = "10_reveal"
-# One pen, one edge at a time. It rises up the stone cheek with a soft start and stops at
-# the corner, passes the slab joint slowly and runs along the front edge to the free end,
-# where it stops again. Each stroke follows smootherstep, so speed and acceleration are
-# zero at both ends. Frames are absolute; the free end is behind post -2.4 until 110.
-PEN = {"foot": 67, "corner": 76, "end": 109}  # peaks 68 and 53 px/frame against the scene
-PEN_STEP = 0.5  # frames between attribute samples along a stroke
-LABEL_DELAY = 1.0  # the value appears this many frames after the pen passes over each digit
-SECONDARY_DELAY = 2.0  # the island's construction and its dimension follow the pen by this much
-ALONG_MIN = 0.002  # closest spacing of the pen's samples inserted into construction lines
-STATIC_REVEAL = -1.0  # attribute of lines that never wait for the pen, in a revealed object
+# The walk. Its end is the corner where the stone end meets the front edge of the countertop.
+T_CLOSE = 110.0  # source frame at which the countertop edge closes at the main junction
+START_MARGIN = 4.0  # px a start point keeps from a post or a pane edge when it appears
+STEP = 0.125  # frames per integration step; integer frames lie on the grid
+TAU = 1.5  # frames, two-stage inertia of the pen: speed and acceleration stay continuous
+HIDDEN_SPEED = 0.45  # metres per frame while a post or the shell pane hides the pen
+MAX_SPEED = 0.60  # metres per frame on edges that run into depth
+HIDE_BAND = 12.0  # px of cover before the pen speeds up
+LOOK_AHEAD = 5.0  # frames: the pen slows before a corner or a coming into view it will reach
+STOP_FRAMES = 8.0  # the smooth stop at the main junction
+PACE_RANGE = (5.0, 600.0)  # px per frame searched for the visible pace
+FALLBACK_START = 73.0  # start frame when core.contract cannot be loaded
+# The one dimension develops after the walk closes: lines first, then the value is written.
+DIM_DELAY = (1.0, 5.0)
+VALUE_DELAY = (4.0, 9.0)
+DIM_OFFSET = 0.16  # dimension line right of the stone end, in the plane of the front
+EXT_GAP = 0.02  # extension lines start this far from the object
+EXTEND = 0.04  # extension lines pass the dimension line by this much
+OVERSHOOT = 0.02  # the dimension line passes its upper tick
+TICK = 0.06
+LABEL_GAP = 0.025  # value left of its vertical line, reading upward (GOST 2.307)
+TEXT_H = 0.09  # digit height: 32 px at 1920 near the stone end
+TEXT_STROKE = 0.10  # stroke width over digit height, GOST 2.304 type B
+
+# Player crop for phones (unit 11, round 4, cropPositionAt and fitFrame): 16:9 cover in a
+# 390x844 viewport, object-position x from 43 % at frame 1 to the ornament at the hold.
+PHONE = (390, 844)
+CROP_START = 0.43
 
 INK = (1.0, 0.86, 0.69)  # warm white emission, scene linear
 INK_ALBEDO = (0.80, 0.72, 0.60)
@@ -107,27 +116,22 @@ def continuity(spec):
     return merged
 
 
+def ctx_value(ctx, key, default=None):
+    """ctx[key] for a mapping, ctx.key for an object, default when neither has it."""
+    try:
+        return ctx[key]
+    except (KeyError, TypeError, IndexError):
+        return getattr(ctx, key, default)
+
+
 def ink_strength(weight, exposure=EXPOSURE_REF):
     """Emission that lands near INK_WEIGHT[weight] after the exposure of the pass."""
     return INK_STRENGTH * 2.0 ** (EXPOSURE_REF - exposure) * INK_WEIGHT[weight]
 
 
-def reveal_alpha(frame):
-    """Keyed pen position, 0 before and 1 after the reveal: a pure function of the frame."""
-    f0, f1 = REVEAL
-    return min(1.0, max(0.0, (frame - f0) / (f1 - f0)))
-
-
-def reveal_value(frame):
-    """Attribute value of a point the pen passes at `frame`."""
-    f0, f1 = REVEAL
-    return (frame - f0) / (f1 - f0)
-
-
-def revealed(alpha, value):
-    """Shader gate, evaluated as the material does it: 1 drawn, 0 not yet."""
-    f0, f1 = REVEAL
-    return min(1.0, max(0.0, (alpha - value) * (f1 - f0) / REVEAL_SOFT + 0.5))
+def smoothstep(t):
+    t = min(1.0, max(0.0, t))
+    return t * t * (3.0 - 2.0 * t)
 
 
 def smootherstep(t):
@@ -136,166 +140,57 @@ def smootherstep(t):
     return t * t * t * (t * (6.0 * t - 15.0) + 10.0)
 
 
-def pen_strokes(spec):
-    """The pen's strokes as (start, end, first frame, last frame), all in the plane of the front."""
-    isl = island_frame(continuity(spec))
-    (x0, x1), y0, top = isl["x"], isl["y"][0], isl["top"]
-    foot = (x1, y0, lift(pen(spec, "w1", [(x1, y0, 0.0)])))
-    corner, end = (x1, y0, top), (x0, y0, top)
-    return [(foot, corner, PEN["foot"], PEN["corner"]), (corner, end, PEN["corner"], PEN["end"])]
-
-
-def pen_position(spec, frame):
-    """Where the pen is at a frame: a pure function, the same forward and backward."""
-    strokes = pen_strokes(spec)
-    if frame <= strokes[0][2]:
-        return strokes[0][0]
-    for a, b, f0, f1 in strokes:
-        if frame <= f1:
-            s = smootherstep((frame - f0) / (f1 - f0))
-            return tuple(a[k] + (b[k] - a[k]) * s for k in range(3))
-    return strokes[-1][1]
-
-
-def pen_time_at_z(spec, z):
-    """Frame at which the pen, rising up the stone cheek, passes height z (bisection, monotone)."""
-    (_, _, f0, f1), = [s for s in pen_strokes(spec) if s[0][0] == s[1][0]]
-    lo, hi = float(f0), float(f1)
-    for _ in range(40):
-        mid = 0.5 * (lo + hi)
-        if pen_position(spec, mid)[2] < z:
-            lo = mid
-        else:
-            hi = mid
-    return 0.5 * (lo + hi)
-
-
-def follow_pen(spec, delay):
-    """Reveal value for a point of the island's construction: it appears `delay` frames after
-    the pen passes its place (see pen_time_for), and by the end of the reveal at the latest."""
-    last = REVEAL[1] - REVEAL_SOFT  # whole by the end of the reveal, as the edge is
-
-    def value(p):
-        return reveal_value(min(pen_time_for(spec, p) + delay, last))
-    return value
-
-
-def pen_time_for(spec, p):
-    """Frame at which the pen passes the place of p: points at the cheek's x go by the pen's
-    height on the cheek (its depth lines rise with it), all others by the pen's x along the
-    front edge, clamped to the island."""
-    isl = island_frame(continuity(spec))
-    (x0, x1), top = isl["x"], isl["top"]
-    if p[0] >= x1 - 1e-9:
-        return pen_time_at_z(spec, min(p[2], top))
-    return pen_time_at_x(spec, max(p[0], x0))
-
-
-def along_pen(spec, points):
-    """Insert the pen's own samples into construction segments: its x along the front edge,
-    its height for segments at the cheek, so that the linear attribute between rings keeps
-    to the eased timing within half a frame."""
-    path, _ = pen_path(spec)
-    x1 = path[0][0]
-
-    def spaced(values, keep=None):
-        out = []
-        for v in sorted(values):
-            if keep is not None and abs(v - keep) <= ALONG_MIN:
-                continue
-            if not out or v - out[-1] > ALONG_MIN:
-                out.append(v)
-        return sorted(out + ([keep] if keep is not None else []))
-    xs = spaced((p[0] for p in path), keep=x1)  # the cheek's x: where the timing turns the corner
-    zs = spaced(p[2] for p in path if p[0] >= x1 - 1e-9)
-    out = [points[0]]
-    for a, b in zip(points, points[1:]):
-        k = 0 if abs(b[0] - a[0]) > 1e-9 else (2 if min(a[0], b[0]) >= x1 - 1e-9 else None)
-        if k is not None and abs(b[k] - a[k]) > 1e-9:
-            lo, hi = min(a[k], b[k]), max(a[k], b[k])
-            cuts = [v for v in (xs if k == 0 else zs) if lo + ALONG_MIN < v < hi - ALONG_MIN]
-            cuts.sort(reverse=b[k] < a[k])
-            for v in cuts:
-                t = (v - a[k]) / (b[k] - a[k])
-                out.append(tuple(a[j] + (b[j] - a[j]) * t for j in range(3)))
-        out.append(b)
-    return out
-
-
-def pen_time_at_x(spec, x):
-    """Frame at which the pen, running along the front edge, passes x (bisection, monotone)."""
-    (_, _, f0, f1), = [s for s in pen_strokes(spec) if s[0][0] != s[1][0]]
-    lo, hi = float(f0), float(f1)
-    for _ in range(40):
-        mid = 0.5 * (lo + hi)
-        if pen_position(spec, mid)[0] > x:
-            lo = mid
-        else:
-            hi = mid
-    return 0.5 * (lo + hi)
-
-
-def pen_path(spec):
-    """Points of the stone edge sampled every PEN_STEP frames, with the frame the pen passes each.
-
-    The shader interpolates the attribute linearly between these rings, so the eased timing
-    holds to within half a frame."""
-    points, frames = [], []
-    for a, b, f0, f1 in pen_strokes(spec):
-        n = round((f1 - f0) / PEN_STEP)
-        for i in range(0 if not points else 1, n + 1):
-            f = f0 + (f1 - f0) * i / n
-            s = smootherstep(i / n)
-            points.append(tuple(a[k] + (b[k] - a[k]) * s for k in range(3)))
-            frames.append(f)
-    return points, frames
-
+# ---------------------------------------------------------------- build
 
 def build(ctx):
-    """Create the linework for the drawing stage only. Returns the created objects."""
-    if ctx.get("stage") != STAGE:
+    """Create the drawing for the drawing stage only. Returns the created objects."""
+    if ctx_value(ctx, "stage") != STAGE:
         return []
-    bpy = ctx["bpy"]
-    exposure = ctx.get("exposure", EXPOSURE_REF)
-    if exposure is None:
-        exposure = EXPOSURE_REF
+    bpy, spec, collection = (ctx_value(ctx, k) for k in ("bpy", "spec", "collection"))
+    if bpy is None or spec is None or collection is None:
+        return []  # nothing to build into: create nothing rather than half a drawing
+    exposure = ctx_value(ctx, "exposure")
+    exposure = EXPOSURE_REF if exposure is None else exposure
     materials = {weight: ink_material(bpy, weight, exposure) for weight in TIER_PX}
     objects = []
-    for group, lines in drawing(ctx["spec"]).items():
-        if not lines:
-            continue
-        verts, faces, tiers, ids, reveal = mesh_arrays(lines)
-        mesh = bpy.data.meshes.new(PREFIX + group)
-        mesh.from_pydata(verts, [], faces)
-        mesh.validate(verbose=False)
-        if len(mesh.polygons) == len(faces):  # stored by name on faces, like a captured field
-            for name, values in (("10_tier", tiers), ("10_line", ids)):
-                mesh.attributes.new(name, "INT", "FACE").data.foreach_set("value", values)
-        if reveal is not None and len(mesh.vertices) == len(verts):
-            mesh.attributes.new(REVEAL_ATTR, "FLOAT", "POINT").data.foreach_set("value", reveal)
-        mesh.materials.append(materials[GROUP_INK[group]])
-        mesh.update()
-        obj = bpy.data.objects.new(PREFIX + "drawing_" + group, mesh)
-        obj["10_group"] = group
-        obj["10_weight"] = GROUP_INK[group]
-        # A drawing aid: seen by the camera and through glass, but casts and bounces nothing.
-        for flag in ("visible_diffuse", "visible_glossy", "visible_shadow", "visible_volume_scatter"):
-            if hasattr(obj, flag):
-                setattr(obj, flag, False)
-        ctx["collection"].objects.link(obj)
-        if reveal is not None:
-            key_reveal(obj)
-        objects.append(obj)
+    for group, part in plan(spec)["groups"].items():
+        if part["splines"]:
+            objects.append(curve_object(bpy, collection, group, part, materials[GROUP_INK[group]]))
     return objects
 
 
-def key_reveal(obj):
-    """Pen position in the object colour, one key per source frame: exact forward and back."""
-    f0, f1 = REVEAL
-    for frame in range(f0 - 1, f1 + 1):
-        a = reveal_alpha(frame)
-        obj.color = (a, a, a, a)
-        obj.keyframe_insert(data_path="color", frame=frame)
+def curve_object(bpy, collection, group, part, material):
+    """One bevelled poly-spline curve in metres; a keyed group draws by its bevel end factor."""
+    data = bpy.data.curves.new(PREFIX + group, "CURVE")
+    data.dimensions = "3D"
+    data.bevel_depth = part["bevel"]
+    data.bevel_resolution = BEVEL_RESOLUTION
+    data.use_fill_caps = True
+    data.materials.append(material)
+    for line in part["splines"]:
+        spline = data.splines.new("POLY")
+        spline.points.add(len(line["points"]) - 1)
+        spline.points.foreach_set("co", [c for p in line["points"] for c in (p[0], p[1], p[2], 1.0)])
+        spline.points.foreach_set("radius", [r / part["bevel"] for r in line["radii"]])
+        spline.use_cyclic_u = bool(line.get("closed"))
+    obj = bpy.data.objects.new(PREFIX + "drawing_" + group, data)
+    obj["10_group"] = group
+    obj["10_weight"] = GROUP_INK[group]
+    # A drawing aid: seen by the camera and through glass, but casts and bounces nothing.
+    for flag in ("visible_diffuse", "visible_glossy", "visible_shadow", "visible_volume_scatter"):
+        if hasattr(obj, flag):
+            setattr(obj, flag, False)
+    collection.objects.link(obj)
+    if part["keys"]:
+        # The factor runs along each spline's length; a key on every source frame makes the
+        # picture a pure function of the frame. Hidden in render until anything is drawn.
+        data.bevel_factor_mapping_end = "SPLINE"
+        for frame, value in part["keys"]:
+            data.bevel_factor_end = value
+            data.keyframe_insert(data_path="bevel_factor_end", frame=frame)
+            obj.hide_render = value <= 0.0
+            obj.keyframe_insert(data_path="hide_render", frame=frame)
+    return obj
 
 
 # ---------------------------------------------------------------- material
@@ -348,54 +243,13 @@ def _ink_nodes(mat, weight, strength):
     glow.label = "Ink %s: 5.5 * 2^(-2.45 - exposure) * %.2f" % (weight, k)
     links.new(diffuse.outputs[0], add.inputs[0])
     links.new(glow.outputs[0], add.inputs[1])
-    shader = add.outputs[0]
-    placed = [(out, (320, 0)), (add, (120, 0)), (diffuse, (-120, 140)), (glow, (-120, -60))]
-    shader = _reveal_nodes(nodes, links, shader, placed)  # every weight: construction follows the pen
-    links.new(shader, out.inputs["Surface"])
-    for node, location in placed:
+    links.new(add.outputs[0], out.inputs["Surface"])  # the pen is geometry: no transparency gate
+    for node, location in ((out, (320, 0)), (add, (120, 0)), (diffuse, (-120, 140)), (glow, (-120, -60))):
         node.location = location
     try:
         mat.cycles.emission_sampling = "NONE"  # thin strips are not light sources
     except (AttributeError, TypeError):
         pass
-
-
-def _reveal_nodes(nodes, links, shader, placed):
-    """Transparent until the keyed pen (object colour) passes the point's reveal attribute.
-
-    A mesh without the attribute reads 0 and an object without keys has colour 1, so it stays
-    drawn; inside a keyed object, lines that never wait carry STATIC_REVEAL."""
-    attr = nodes.new("ShaderNodeAttribute")
-    attr.attribute_name = REVEAL_ATTR
-    info = nodes.new("ShaderNodeObjectInfo")
-    ahead = nodes.new("ShaderNodeMath")
-    ahead.operation = "SUBTRACT"
-    gate = nodes.new("ShaderNodeMath")
-    gate.operation = "MULTIPLY_ADD"
-    gate.use_clamp = True
-    gate.inputs[1].default_value = (REVEAL[1] - REVEAL[0]) / REVEAL_SOFT
-    gate.inputs[2].default_value = 0.5
-    clear = nodes.new("ShaderNodeBsdfTransparent")
-    mix = nodes.new("ShaderNodeMixShader")
-    links.new(_output(info, "Alpha", "Color"), ahead.inputs[0])
-    links.new(_output(attr, "Fac"), ahead.inputs[1])
-    links.new(ahead.outputs[0], gate.inputs[0])
-    links.new(gate.outputs[0], mix.inputs[0])
-    links.new(clear.outputs[0], mix.inputs[1])
-    links.new(shader, mix.inputs[2])
-    placed += [(attr, (-560, -260)), (info, (-560, -420)), (ahead, (-360, -300)), (gate, (-160, -300)),
-               (clear, (120, -160)), (mix, (300, -120))]
-    placed[0] = (placed[0][0], (500, 0))
-    return mix.outputs[0]
-
-
-def _output(node, *names):
-    for name in names:
-        try:
-            return node.outputs[name]
-        except (KeyError, IndexError):
-            continue
-    raise KeyError(names)
 
 
 # ---------------------------------------------------------------- vectors
@@ -428,21 +282,554 @@ def _dist(a, b):
     return math.sqrt(_dot(_sub(a, b), _sub(a, b)))
 
 
-# ---------------------------------------------------------------- plan
+# ---------------------------------------------------------------- camera
 
-def pen(spec, tier, points, lying=False):
-    """Tube radius that gives the tier's pixel width at the line's farthest depth."""
-    cam = spec["camera"]
-    focal = REF_WIDTH * cam["lens"] / cam["sensor"]
-    far = max(p[1] for p in points) - cam["y"]
-    radius = max(R_MIN, 0.5 * TIER_PX[tier] * far / focal)
-    return min(radius, R_LYING) if lying else radius
+def contract_module():
+    """core.contract as the caller loaded it (proof.py, tests), else from this repository."""
+    mod = sys.modules.get("contract")
+    if mod is not None and all(hasattr(mod, k) for k in ("pose", "spans", "SPEC")):
+        return mod
+    here = globals().get("__file__")
+    if not here:
+        return None
+    path = os.path.join(os.path.dirname(os.path.abspath(here)), os.pardir, os.pardir, "core", "contract.py")
+    if not os.path.isfile(path):
+        return None
+    try:
+        loader = importlib.util.spec_from_file_location("unit10_contract", path)
+        mod = importlib.util.module_from_spec(loader)
+        loader.loader.exec_module(mod)
+    except Exception:  # an unreadable contract leaves the camera-free timing
+        return None
+    return mod
+
+
+class View:
+    """The camera of core.contract: projection at 1920x1080, posts, the drawing pane, the phone crop."""
+
+    def __init__(self, spec, contract):
+        self.spec, self.contract = spec, contract
+        cam = spec["camera"]
+        self.k = cam["lens"] / cam["sensor"]
+        self.aspect = REF_WIDTH / REF_HEIGHT
+        self.half = spec["panes"]["post_width"] / 2
+        self._bands, self._panes, self._end = {}, {}, None
+
+    def project(self, f, p):
+        """(u, v, depth): image fractions from the top left, depth along the view axis."""
+        x, y, z, shift = self.contract.pose(f)
+        d = p[1] - y
+        if d <= 1e-9:
+            return None
+        s = self.k / d
+        return 0.5 - shift + (p[0] - x) * s, 0.5 - (p[2] - z) * s * self.aspect, d
+
+    def bands(self, f):
+        if f not in self._bands:
+            out = []
+            for edge in self.spec["panes"]["edges"]:
+                us = [self.project(f, (edge + side * self.half, y, 1.0))[0] for y in POST_DEPTH for side in (-1, 1)]
+                out.append((min(us), max(us)))
+            self._bands[f] = tuple(out)
+        return self._bands[f]
+
+    def pane(self, f, state=STAGE):
+        key = (f, state)
+        if key not in self._panes:
+            self._panes[key] = self.contract.spans(f).get(state)
+        return self._panes[key]
+
+    def margin(self, f, p, state=STAGE):
+        """Signed distance in px at 1920 to the edge of what the camera shows of `state`:
+        positive inside the pane and the frame and clear of every post."""
+        uvd = self.project(f, p)
+        span = self.pane(f, state)
+        if uvd is None or span is None:
+            return -math.inf
+        u, v, _ = uvd
+        m = min(u - span[0], span[1] - u, u, 1.0 - u) * REF_WIDTH
+        m = min(m, v * REF_HEIGHT, (1.0 - v) * REF_HEIGHT)
+        for lo, hi in self.bands(f):
+            if lo <= u <= hi:
+                m = min(m, -min(u - lo, hi - u) * REF_WIDTH)
+            elif m > 0:
+                m = min(m, (lo - u if u < lo else u - hi) * REF_WIDTH)
+        return m
+
+    def visible(self, f, p, state=STAGE):
+        return self.margin(f, p, state) >= 0.0
+
+    def crop(self, f, viewport=PHONE):
+        """Image-width fractions shown by a 16:9 cover crop in `viewport` (unit 11's player)."""
+        w, h = viewport
+        fh = max(w / self.aspect, h)
+        fw = fh * self.aspect
+        if fw - w < 0.5:
+            return 0.0, 1.0
+        c = continuity(self.spec)
+        hold = c.get("marks", {}).get("hold", self.spec["frames"])
+        if self._end is None:
+            uvd = self.project(hold, tuple(c.get("hero", {}).get("center", HERO_FALLBACK)))
+            self._end = min(1.0, max(0.0, (uvd[0] * fw - w / 2) / (fw - w)))
+        p = CROP_START + (self._end - CROP_START) * smootherstep((min(f, hold) - 1) / (hold - 1))
+        left = (w - fw) * p
+        return -left / fw, (w - left) / fw
+
+    def in_crop(self, f, p, viewport=PHONE):
+        uvd = self.project(f, p)
+        lo, hi = self.crop(f, viewport)
+        return uvd is not None and lo <= uvd[0] <= hi and self.visible(f, p)
+
+    def first_clear(self, p, margin=START_MARGIN, frames=None):
+        """First frame (on the integration grid) at which p is shown with `margin` px to spare."""
+        last = frames or self.spec["frames"]
+        f = 1.0
+        while f <= last:
+            if self.margin(f, p) >= margin:
+                return f
+            f += STEP
+        return None
+
+    def px_per_metre(self, f, p, direction):
+        """Screen pixels at 1920 per metre of travel from p along `direction` (camera held)."""
+        a, b = self.project(f, p), self.project(f, _add(p, _mul(direction, 0.01)))
+        if a is None or b is None:
+            return 0.0
+        return math.hypot((b[0] - a[0]) * REF_WIDTH, (b[1] - a[1]) * REF_HEIGHT) / 0.01
+
+
+# ---------------------------------------------------------------- the island as a graph
+
+def island_graph(spec):
+    """Nodes (points on real surfaces) and edges of the island that the walk draws.
+
+    The stone end stands on +x (unit 06): its foot runs along the floor, its front edge rises
+    to the countertop, and the countertop edge is a closed loop. The main junction is the
+    corner where the stone end meets the front edge of the countertop."""
+    isl = continuity(spec)["island"]
+    (x0, x1), (y0, y1), top = isl["x"], isl["y"], isl["top_z"]
+    floor = spec["room"]["z"][0]
+    nodes = {
+        "foot-back": (x1, y1, floor), "foot-front": (x1, y0, floor),
+        "junction": (x1, y0, top), "top-back-end": (x1, y1, top),
+        "top-free-front": (x0, y0, top), "top-free-back": (x0, y1, top),
+    }
+    edges = [
+        ("foot-back", "foot-front", "foot"),  # the island's line on the floor
+        ("foot-front", "junction", "rise"),  # the stone end rises to the surface
+        ("junction", "top-free-front", "front"),  # the countertop edge, a closed loop
+        ("top-free-front", "top-free-back", "free-end"),
+        ("top-free-back", "top-back-end", "back"),
+        ("top-back-end", "junction", "side"),
+    ]
+    return nodes, edges, "junction"
+
+
+def euler_walks(nodes, edges, start, end):
+    """Every walk start -> end that draws each edge once after the fewest metres are doubled.
+
+    Route inspection on a small graph: the nodes whose parity is wrong for a walk from start to
+    end are paired by shortest paths, those paths are doubled (the returns the walk cannot
+    avoid), then every Euler trail of the multigraph is listed. Returns (walks, doubled metres);
+    a walk is a list of (from, to, kind)."""
+    length = {k: _dist(nodes[a], nodes[b]) for a, b, k in edges}
+    degree = {n: 0 for n in nodes}
+    for a, b, _ in edges:
+        degree[a] += 1
+        degree[b] += 1
+    odd = {n for n, d in degree.items() if d % 2}
+    need = sorted(odd ^ ({start, end} if start != end else set()))
+    # shortest paths over the edges (Floyd-Warshall with path recovery)
+    names = sorted(nodes)
+    dist = {(a, b): (0.0 if a == b else math.inf) for a in names for b in names}
+    via = {}
+    for a, b, k in edges:
+        for p, q in ((a, b), (b, a)):
+            if length[k] < dist[(p, q)]:
+                dist[(p, q)], via[(p, q)] = length[k], [(p, q, k)]
+    for m in names:
+        for a in names:
+            for b in names:
+                if dist[(a, m)] + dist[(m, b)] < dist[(a, b)] - 1e-12:
+                    dist[(a, b)] = dist[(a, m)] + dist[(m, b)]
+                    via[(a, b)] = via[(a, m)] + via[(m, b)]
+    best = (math.inf, [])
+
+    def pair(rest, cost, chosen):
+        nonlocal best
+        if not rest:
+            if cost < best[0] - 1e-12:
+                best = (cost, list(chosen))
+            return
+        a = rest[0]
+        for b in rest[1:]:
+            if dist[(a, b)] < math.inf:
+                pair([n for n in rest[1:] if n != b], cost + dist[(a, b)], chosen + [(a, b)])
+    pair(need, 0.0, [])
+    if best[0] == math.inf and need:
+        return [], math.inf
+    multi = [(a, b, k) for a, b, k in edges]
+    for a, b in best[1]:
+        multi += [(p, q, k) for p, q, k in via[(a, b)]]
+    walks, seen = [], set()
+
+    def step(at, used, walk):
+        if len(walk) == len(multi):
+            key = tuple((p, q) for p, q, _ in walk)
+            if at == end and key not in seen:
+                seen.add(key)
+                walks.append(list(walk))
+            return
+        for i, (a, b, k) in enumerate(multi):
+            if i in used or at not in (a, b):
+                continue
+            nxt = b if at == a else a
+            step(nxt, used | {i}, walk + [(at, nxt, k)])
+    step(start, frozenset(), [])
+    return walks, best[0]
 
 
 def lift(radius):
     """Centreline offset of a tube lying on a visible plane."""
     return min(OFFSET[1], max(OFFSET[0], radius + CLEARANCE))
 
+
+def pen_radius(spec, tier, p, lying=False):
+    """Tube radius that gives the tier's pixel width at the depth of p (camera of the spec)."""
+    cam = spec["camera"]
+    focal = REF_WIDTH * cam["lens"] / cam["sensor"]
+    radius = max(R_MIN, 0.5 * TIER_PX[tier] * (p[1] - cam["y"]) / focal)
+    return min(radius, R_LYING) if lying else radius
+
+
+def fillet(a, b, c, radius, steps=FILLET_STEPS):
+    """Points of the arc of `radius` that rounds the corner b between a-b and b-c."""
+    d1, d2 = _unit(_sub(b, a)), _unit(_sub(c, b))
+    cos = max(-1.0, min(1.0, _dot(d1, d2)))
+    turn = math.acos(cos)
+    if turn < 1e-6 or turn > math.radians(170):
+        return [b]
+    t = min(radius * math.tan(turn / 2), 0.45 * _dist(a, b), 0.45 * _dist(b, c))
+    r = t / math.tan(turn / 2)
+    p1 = _sub(b, _mul(d1, t))
+    inward = _unit(_sub(d2, _mul(d1, cos)))
+    centre = _add(p1, _mul(inward, r))
+    spoke = _sub(p1, centre)
+    return [_add(centre, _add(_mul(spoke, math.cos(turn * i / steps)), _mul(d1, r * math.sin(turn * i / steps))))
+            for i in range(steps + 1)]
+
+
+def walk_route(spec, nodes, walk):
+    """Polyline in metres of a walk: floor nodes lifted by the pen offset, corners rounded with
+    the arris radius, one pen radius per point for a constant width on screen."""
+    floor = spec["room"]["z"][0]
+    names = [walk[0][0]] + [q for _, q, _ in walk]
+    r_floor = pen_radius(spec, "w1", nodes[names[0]], lying=True)
+    pts = [(p[0], p[1], floor + lift(r_floor)) if p[2] <= floor + 1e-9 else p for p in (nodes[n] for n in names)]
+    points = [pts[0]]
+    for a, b, c in zip(pts, pts[1:], pts[2:]):
+        points += fillet(a, b, c, ARRIS)
+    points.append(pts[-1])
+    lying = [p[2] <= floor + OFFSET[1] + 1e-9 for p in points]
+    radii = [pen_radius(spec, "w1", p, lying=f) for p, f in zip(points, lying)]
+    cum = [0.0]
+    for a, b in zip(points, points[1:]):
+        cum.append(cum[-1] + _dist(a, b))
+    corners, s = [0.0], 0.0
+    for p, q, _ in walk:
+        s += _dist(nodes[p], nodes[q])
+        corners.append(s)
+    scale = cum[-1] / corners[-1]  # fillets shorten the walk by a few millimetres
+    return {"names": names, "points": points, "radii": radii, "lying": lying, "cum": cum,
+            "length": cum[-1], "corners": [c * scale for c in corners], "walk": walk}
+
+
+def route_at(route, s):
+    """Point and unit tangent at arc length s along the route."""
+    cum, pts = route["cum"], route["points"]
+    s = min(max(s, 0.0), cum[-1])
+    lo, hi = 0, len(cum) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if cum[mid] <= s:
+            lo = mid
+        else:
+            hi = mid
+    a, b = pts[lo], pts[hi]
+    seg = cum[hi] - cum[lo]
+    t = 0.0 if seg <= 0 else (s - cum[lo]) / seg
+    return _add(a, _mul(_sub(b, a), t)), _unit(_sub(b, a)) if seg > 0 else (1.0, 0.0, 0.0)
+
+
+# ---------------------------------------------------------------- the pen in time
+
+def _quintic(s0, v0, a0, s1, duration):
+    """Position over [0, duration] from (s0, v0, a0) to (s1, 0, 0): the smooth stop."""
+    d = s1 - s0
+
+    def at(t):
+        x = min(1.0, max(0.0, t / duration))
+        h10 = x - 6 * x ** 3 + 8 * x ** 4 - 3 * x ** 5
+        h20 = 0.5 * x * x - 1.5 * x ** 3 + 1.5 * x ** 4 - 0.5 * x ** 5
+        h01 = 10 * x ** 3 - 15 * x ** 4 + 6 * x ** 5
+        return s0 + v0 * duration * h10 + a0 * duration * duration * h20 + d * h01
+    return at
+
+
+def allowed_speed(view, route, f, s, pace):
+    """Speed the pen may have at arc length s on frame f: `pace` px per frame on screen while
+    shown (capped at MAX_SPEED metres per frame), HIDDEN_SPEED once covered by HIDE_BAND px."""
+    p, tangent = route_at(route, s)
+    cover = smoothstep(-view.margin(f, p) / HIDE_BAND)
+    shown = min(MAX_SPEED, pace / max(view.px_per_metre(f, p, tangent), 1e-6))
+    return shown + (HIDDEN_SPEED - shown) * cover
+
+
+def pen_run(view, route, t0, pace):
+    """Integrate the pen from t0 at `pace` px per frame. Returns samples [(frame, s)] on the
+    STEP grid up to the end of the smooth stop at the main junction.
+
+    The target speed is the lowest speed allowed (allowed_speed) over the stretch the pen
+    covers in the next LOOK_AHEAD frames, so it slows before a corner that turns toward the
+    camera and before it comes out from behind a post, and speeds up only where everything
+    ahead stays covered. Two first-order stages of inertia (TAU) follow the target, so speed
+    and acceleration are continuous along the length. When the rest of the walk fits into a
+    stop of STOP_FRAMES at the present speed, a quintic brings the pen to rest on the junction
+    with zero speed and zero acceleration."""
+    total = route["length"]
+    f, s, v, w = t0, 0.0, 0.0, 0.0
+    out = [(f, s)]
+    alpha = 1.0 - math.exp(-STEP / TAU)
+    for _ in range(int(400 / STEP)):
+        reach = max(v, 0.05) * LOOK_AHEAD
+        target = min(allowed_speed(view, route, f + k * LOOK_AHEAD / 4, s + k * reach / 4, pace) for k in range(5))
+        if total - s <= 0.5 * v * STOP_FRAMES and v > 0.0:
+            # A pen still gathering speed enters the stop without it: the stop only slows down.
+            stop = _quintic(s, v, min(0.0, (w - v) / TAU), total, STOP_FRAMES)
+            n = int(round(STOP_FRAMES / STEP))
+            out += [(f + i * STEP, stop(i * STEP)) for i in range(1, n + 1)]
+            return out
+        w += (target - w) * alpha
+        v += (w - v) * alpha
+        s = min(s + v * STEP, total)
+        f += STEP
+        out.append((f, s))
+    return out
+
+
+def solve_pace(view, route, t0, t_close=T_CLOSE):
+    """Visible pace (px per frame) that brings the pen to rest on the junction at t_close."""
+    lo, hi = PACE_RANGE
+    if pen_run(view, route, t0, hi)[-1][0] > t_close:
+        return hi
+    if pen_run(view, route, t0, lo)[-1][0] <= t_close:
+        return lo
+    for _ in range(32):
+        mid = 0.5 * (lo + hi)
+        if pen_run(view, route, t0, mid)[-1][0] > t_close:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo < 1e-3:
+            break
+    return hi
+
+
+def camera_free_run(route, t0, t_close=T_CLOSE):
+    """Without core.contract: smootherstep in time from t0 to t_close, the same smooth stop."""
+    n = int(round((t_close - t0) / STEP))
+    return [(t0 + i * STEP, route["length"] * smootherstep(i / n)) for i in range(n + 1)]
+
+
+def progress(samples, frame):
+    """Arc length drawn at `frame` from the run samples (constant before and after)."""
+    if frame <= samples[0][0]:
+        return 0.0
+    if frame >= samples[-1][0]:
+        return samples[-1][1]
+    i = int((frame - samples[0][0]) / STEP)
+    (fa, sa), (fb, sb) = samples[i], samples[min(i + 1, len(samples) - 1)]
+    return sa if fb == fa else sa + (sb - sa) * (frame - fa) / (fb - fa)
+
+
+def run_metrics(view, route, samples):
+    """How much of its run the viewer sees: share of samples with the pen tip shown in 16:9 and
+    in the phone crop, fastest shown tip in px per frame against the scene."""
+    shown = phone = 0
+    peak = 0.0
+    for (fa, sa), (fb, sb) in zip(samples, samples[1:]):
+        p, _ = route_at(route, sb)
+        if view.visible(fb, p):
+            shown += 1
+            q, _ = route_at(route, sa)
+            a, b = view.project(fb, q), view.project(fb, p)
+            peak = max(peak, math.hypot((b[0] - a[0]) * REF_WIDTH, (b[1] - a[1]) * REF_HEIGHT) / (fb - fa))
+            phone += view.in_crop(fb, p)
+    n = max(1, len(samples) - 1)
+    return {"shown": shown / n, "phone": phone / n, "peak_px": peak}
+
+
+def choose_walk(spec, view):
+    """Candidates: every floor node as a start, every walk with the fewest doubled metres to the
+    main junction. A start needs to be clearly shown before the walk can close; among the walks
+    the fewest doubled metres win, then the largest share of the pen seen in 16:9 plus the phone
+    crop, then the slowest shown pen."""
+    nodes, edges, end = island_graph(spec)
+    floor = spec["room"]["z"][0]
+    table = []
+    for start in sorted(n for n, p in nodes.items() if p[2] <= floor + 1e-9):
+        walks, doubled = euler_walks(nodes, edges, start, end)
+        for walk in walks:
+            route = walk_route(spec, nodes, walk)
+            row = {"start": start, "walk": [k for _, _, k in walk], "doubled": doubled, "route": route}
+            if view is None:
+                row.update(t0=FALLBACK_START, pace=None, samples=camera_free_run(route, FALLBACK_START),
+                           shown=None, phone=None, peak_px=None)
+            else:
+                t0 = view.first_clear(route["points"][0], frames=T_CLOSE - STOP_FRAMES)
+                if t0 is None:
+                    continue
+                pace = solve_pace(view, route, t0)
+                samples = pen_run(view, route, t0, pace)
+                row.update(t0=t0, pace=pace, samples=samples, **run_metrics(view, route, samples))
+            table.append(row)
+    if not table:
+        raise ValueError("no walk of the island can start on a visible floor point")
+
+    def rank(row):
+        late = max(0.0, row["samples"][-1][0] - T_CLOSE)
+        seen = 0.0 if row["shown"] is None else row["shown"] + row["phone"]
+        return (round(row["doubled"], 6), round(late, 3), -round(seen, 6), row["peak_px"] or 0.0, row["walk"])
+    table.sort(key=rank)
+    return table[0], table
+
+
+# ---------------------------------------------------------------- plan
+
+_PLANS = {}
+
+
+def plan(spec):
+    """Deterministic plan (cached per spec): the chosen walk, its run and every group of curves."""
+    key = json.dumps(spec, sort_keys=True, default=str)
+    if key not in _PLANS:
+        contract = contract_module()
+        view = View(spec, contract) if contract is not None else None
+        _PLANS[key] = _plan(spec, view)
+    return _PLANS[key]
+
+
+def _plan(spec, view):
+    best, table = choose_walk(spec, view)
+    route, samples = best["route"], best["samples"]
+    groups = {g: {"splines": [], "keys": None} for g in GROUPS}
+    closed = samples[-1][0]
+    first, last = int(math.floor(samples[0][0])), int(math.ceil(closed)) + 1
+    gesture_keys = [(f, progress(samples, f) / route["length"]) for f in range(first, last + 1)]
+    groups["gesture"].update(splines=[{"key": "island/walk", "points": route["points"], "radii": route["radii"],
+                                       "lying": route["lying"]}], keys=gesture_keys)
+    dimension(spec, groups, closed)
+    context(spec, groups)
+    for part in groups.values():
+        radii = [r for line in part["splines"] for r in line["radii"]]
+        part["bevel"] = max(radii) if radii else 0.0
+    return {"groups": groups, "route": route, "samples": samples, "choice": best, "table": table,
+            "closed": closed, "camera": view is not None}
+
+
+def eased_keys(f0, f1):
+    """Factor 0 -> 1 between source frames f0 and f1 (smootherstep), a key on every frame."""
+    return [(f, smootherstep((f - f0) / (f1 - f0))) for f in range(int(math.floor(f0)) - 1, int(math.ceil(f1)) + 2)]
+
+
+def dimension(spec, groups, closed):
+    """The one dimension: the height of the countertop surface over the floor, measured on the
+    rise the pen has just drawn, in the plane of the front, right of the stone end."""
+    nodes, edges, _ = island_graph(spec)
+    rise = next((a, b) for a, b, k in edges if k == "rise")
+    foot, top_p = nodes[rise[0]], nodes[rise[1]]
+    value = "%d" % round(_dist(foot, top_p) * 1000)
+    x1, y0 = top_p[0], top_p[1]
+    floor, top = foot[2], top_p[2]
+    xl = x1 + DIM_OFFSET
+    r3 = pen_radius(spec, "w3", top_p)
+    low = floor + lift(min(r3, R_LYING))
+    lines = [
+        ("dim/ext-top", [(x1 + EXT_GAP, y0, top), (xl + EXTEND, y0, top)], False),
+        ("dim/ext-floor", [(x1 + EXT_GAP, y0, low), (xl + EXTEND, y0, low)], True),
+        ("dim/line", [(xl, y0, top + OVERSHOOT), (xl, y0, low)], False),
+    ]
+    for key, pts, lying in lines:
+        groups["dimension"]["splines"].append({"key": key, "points": pts, "radii": [min(r3, R_LYING) if lying else r3] * 2,
+                                               "lying": [lying] * 2})
+    slash = _unit((1.0, 0.0, 1.0))
+    r_tick = pen_radius(spec, "w1", top_p)
+    ticks = [("dim/tick-top", [_sub((xl, y0, top), _mul(slash, TICK / 2)), _add((xl, y0, top), _mul(slash, TICK / 2))]),
+             ("dim/tick-floor", [(xl, y0, low), _add((xl, y0, low), _mul(slash, TICK / 2))])]  # above the floor only
+    for key, pts in ticks:
+        groups["ticks"]["splines"].append({"key": key, "points": pts, "radii": [r_tick] * 2, "lying": [False] * 2})
+    keys = eased_keys(closed + DIM_DELAY[0], closed + DIM_DELAY[1])
+    groups["dimension"]["keys"] = groups["ticks"]["keys"] = keys
+    # The value reads upward, left of its line (GOST 2.307 for a vertical dimension line).
+    centre = (xl - LABEL_GAP, y0, 0.5 * (floor + top))
+    strokes = text(value, centre, (0.0, 0.0, 1.0), (-1.0, 0.0, 0.0), TEXT_H)
+    r_text = max(0.5 * TEXT_STROKE * TEXT_H, max(pen_radius(spec, "w1", p) for pts, _ in strokes for p in pts))
+    for j, (pts, closed_glyph) in enumerate(strokes):
+        groups["value"]["splines"].append({"key": f"value/{value}/{j:02d}", "points": pts + (pts[:1] if closed_glyph else []),
+                                           "radii": [r_text] * (len(pts) + (1 if closed_glyph else 0)),
+                                           "lying": [False] * (len(pts) + (1 if closed_glyph else 0))})
+    groups["value"]["keys"] = eased_keys(closed + VALUE_DELAY[0], closed + VALUE_DELAY[1])
+    groups["value"]["text"] = value
+
+
+def context(spec, groups):
+    """Static quiet context: sofa and table envelopes, grid axes on the far wall, niche light."""
+    c, room = continuity(spec), spec["room"]
+
+    def put(group, key, tier, points, lying=False, closed=False, pattern=None, anchor=0.0):
+        radius = max(pen_radius(spec, tier, p, lying) for p in points)
+        if lying:
+            points = onto_room(spec, points, lift(radius))
+        pieces = dashed(points + points[:1] if closed else points, pattern, anchor) if pattern else [points]
+        for i, piece in enumerate(pieces):
+            groups[group]["splines"].append({"key": key if len(pieces) == 1 else f"{key}/{i:03d}",
+                                             "points": piece, "radii": [radius] * len(piece), "lying": [lying] * len(piece),
+                                             "closed": closed and not pattern})
+
+    sofa = c["sofa"]
+    sx, sy, seat, back = sofa["x"], sofa["y"], sofa["seat_z"], sofa["back_z"]
+    inner_y = sy[1] - SOFA_BACK_DEPTH
+    rs = pen_radius(spec, "w2", (0.0, sy[1], 0.0))
+    fl = room["z"][0] + lift(rs)
+    for i, x in enumerate(sx):
+        put("furniture", f"sofa/end{i}", "w2", [(x, sy[0], fl), (x, sy[0], seat), (x, inner_y, seat),
+                                                 (x, inner_y, back), (x, sy[1], back), (x, sy[1], fl)])
+    for name, y, z in (("seat", sy[0], seat), ("back", inner_y, back), ("rear", sy[1], back)):
+        put("furniture", f"sofa/{name}", "w2", [(sx[0], y, z), (sx[1], y, z)])
+    table = c["table"]
+    put("furniture", "table/top", "w2", rounded_rect(table["center_xy"], table["size_xy"], table["corner_radius"],
+                                                      table["top_z"]), closed=True)
+    wall_y = room["y"][1]
+    axis_top = c["soffit_z"] - AXIS_GAP
+    for x in spec["panes"]["edges"]:
+        if room["x"][0] < x < room["x"][1]:
+            put("axes", f"axis/{x:+.2f}", "w3", [(x, wall_y, room["z"][0]), (x, wall_y, axis_top)], lying=True,
+                pattern=AXIS, anchor=0.0)
+    z = c["soffit_z"] + NICHE_RISE
+    put("services", "light-line", "w3", [(room["x"][0] + 0.1, wall_y, z), (room["x"][1] - 0.1, wall_y, z)],
+        lying=True, pattern=HIDDEN, anchor=-room["x"][0] - 0.1)
+
+
+def drawing(spec):
+    """{group: [spline]} of the plan; every spline has key, points in metres and radii."""
+    return {g: part["splines"] for g, part in plan(spec)["groups"].items()}
+
+
+def stable_id(key):
+    return zlib.crc32(key.encode()) & 0x7FFFFFFF
+
+
+# ---------------------------------------------------------------- geometry helpers
 
 def onto_room(spec, points, offset):
     """Move points on the room's planes into the room by `offset`, leave inner points alone."""
@@ -503,165 +890,6 @@ def _slice(points, lengths, lo, hi):
     return out
 
 
-def island_frame(c):
-    """Corners and planes of the island that unit 06 builds, from continuity."""
-    isl = c["island"]
-    (x0, x1), (y0, y1), top = isl["x"], isl["y"], isl["top_z"]
-    under = top - SLAB
-    inner = x1 - WATERFALL - JOINT
-    body_x0 = x0 + END_SET
-    width = (inner - body_x0 - (FRONTS - 1) * FRONT_GAP) / FRONTS
-    fronts = [(body_x0 + i * (width + FRONT_GAP), body_x0 + i * (width + FRONT_GAP) + width) for i in range(FRONTS)]
-    return dict(x=(x0, x1), y=(y0, y1), top=top, under=under, stone_in=x1 - WATERFALL, inner=inner,
-                body_x0=body_x0, front_y=y0 + OVERHANG, front_z=(KICK + FRONT_LIFT, under - FRONT_REVEAL),
-                fronts=fronts)
-
-
-def drawing(spec):
-    """Deterministic plan: {group: [line dict]} with points in metres and a tube radius."""
-    c = continuity(spec)
-    room = spec["room"]
-    groups = {g: [] for g in GROUPS}
-
-    def put(group, key, tier, points, radius, closed=False, lying=False, pattern=None, anchor=0.0, reveal=None):
-        if lying:
-            points = onto_room(spec, points, lift(radius))
-        pieces = dashed(points + points[:1] if closed else points, pattern, anchor) if pattern else [points]
-        for i, piece in enumerate(pieces):
-            line = {"key": key if len(pieces) == 1 else f"{key}/{i:03d}", "base": key, "tier": tier,
-                    "radius": radius, "points": piece, "closed": closed and not pattern, "lying": lying}
-            if reveal is not None:
-                line["reveal"] = list(reveal)
-            groups[group].append(line)
-
-    def weight(tier, *paths, lying=False):
-        return pen(spec, tier, [p for path in paths for p in path], lying)
-
-    # Focus: one pen inks the stone edge, up the cheek and along the front, in one plane.
-    isl = island_frame(c)
-    (x0, x1), (y0, y1), top = isl["x"], isl["y"], isl["top"]
-    path, frames = pen_path(spec)
-    put("edge", "island/stone-edge", "w1", path, weight("w1", path), reveal=[reveal_value(f) for f in frames])
-
-    # The island at the second weight: the whole top outline and the cheek as construction
-    # lines the pen inks over, slab underside, waterfall faces, the fronts. Every one of them,
-    # and the dimension, appears SECONDARY_DELAY frames behind the pen: the front edge leads.
-    follow = follow_pen(spec, SECONDARY_DELAY)
-
-    def trail(group, key, tier, points, radius, closed=False, lying=False, dense=True):
-        if dense:  # curves keep their own vertices, close enough for the timing
-            points = along_pen(spec, points + points[:1] if closed else points)
-            points = points[:-1] if closed else points
-        put(group, key, tier, points, radius, closed=closed, lying=lying, reveal=[follow(p) for p in points])
-
-    under, stone_in = isl["under"], isl["stone_in"]
-    outline = [(x1, y0, top), (x1, y1, top), (x0, y1, top), (x0, y0, top)]
-    r2 = weight("w2", outline)
-    # Over the value the slab underside and the top of the fronts drop to the third weight.
-    value = "%d" % round((x1 - x0) * 1000)
-    label_x = x1 - LABEL_FROM_END
-    half = 0.5 * (len(value) * GLYPH_W + (len(value) - 1) * GLYPH_GAP + SLANT) * TEXT_H
-    m0, m1 = label_x - half - LABEL_CLEAR, label_x + half + LABEL_CLEAR
-    trail("furniture", "island/outline", "w2", outline, r2, closed=True)
-    trail("furniture", "island/cheek", "w2", [(x1, y0, lift(r2)), (x1, y0, top)], r2)
-    trail("furniture", "island/slab", "w2", [(stone_in, y0, under), (m1, y0, under)], r2)
-    trail("furniture", "island/slab-end", "w2", [(m0, y0, under), (x0, y0, under), (x0, y1, under)], r2)
-    muted = [(m1, y0, under), (m0, y0, under)]
-    trail("openings", "island/slab-muted", "w3", muted, weight("w3", muted))
-    trail("furniture", "island/waterfall-inner", "w2", [(stone_in, y0, lift(r2)), (stone_in, y0, under)], r2)
-    trail("furniture", "island/waterfall-back", "w2", [(x1, y1, lift(r2)), (x1, y1, top)], r2)
-    foot = [(x1, y0, 0.0), (x1, y1, 0.0)]
-    trail("furniture", "island/waterfall-foot", "w2", foot, weight("w2", foot, lying=True), lying=True)
-    fy, (fz0, fz1), fronts = isl["front_y"], isl["front_z"], isl["fronts"]
-    fl0, fr1 = fronts[0][0], fronts[-1][1]
-    face = [(m0, fy, fz1), (fl0, fy, fz1), (fl0, fy, fz0), (fr1, fy, fz0), (fr1, fy, fz1), (m1, fy, fz1)]
-    trail("furniture", "island/fronts", "w2", face, r2)
-    r3 = weight("w3", face)
-    trail("openings", "island/fronts-muted", "w3", [(m1, fy, fz1), (m0, fy, fz1)], r3)
-
-    # Joints between the fronts, broken under the dimension, and one opening arc of the front
-    # next to the waterfall.
-    for i, (a, b) in enumerate(zip(fronts, fronts[1:])):
-        gx = 0.5 * (a[1] + b[0])
-        trail("openings", f"island/joint{i + 1}", "w3", [(gx, fy, fz0), (gx, fy, min(fz1, DIM_Z - JOINT_CLEAR))], r3)
-    left, hinge = fronts[OPEN_FRONT]
-    leaf = hinge - left
-    swing = arc((hinge, fy, fz0 + ARC_Z * (fz1 - fz0)), leaf, math.pi, 1.5 * math.pi, (1, 0, 0), (0, 1, 0))
-    trail("openings", f"arc/front{OPEN_FRONT + 1}", "w3", swing, weight("w3", swing), dense=False)
-
-    # Sofa and table envelopes at the second weight.
-    sofa = c["sofa"]
-    sx, sy, seat, back = sofa["x"], sofa["y"], sofa["seat_z"], sofa["back_z"]
-    inner_y = sy[1] - SOFA_BACK_DEPTH
-    rs = weight("w2", [(0.0, sy[1], 0.0)])
-    fl = lift(rs)
-    ends = [[(x, sy[0], fl), (x, sy[0], seat), (x, inner_y, seat), (x, inner_y, back), (x, sy[1], back),
-             (x, sy[1], fl)] for x in sx]
-    for i, end in enumerate(ends):
-        put("furniture", f"sofa/end{i}", "w2", end, rs)
-    for name, y, z in (("seat", sy[0], seat), ("back", inner_y, back), ("rear", sy[1], back)):
-        put("furniture", f"sofa/{name}", "w2", [(sx[0], y, z), (sx[1], y, z)], rs)
-    table = c["table"]
-    top_t = rounded_rect(table["center_xy"], table["size_xy"], table["corner_radius"], table["top_z"])
-    put("furniture", "table/top", "w2", top_t, weight("w2", top_t), closed=True)
-
-    # The one dimension, in the plane of the front under the stone. Its right end lies on the
-    # stone cheek, which serves as the extension line; the free end gets a short one.
-    r = dimension(put, weight, "main", (x0, y0, DIM_Z), (x1, y0, DIM_Z), TEXT_H, "w1",
-                  centre_x=label_x, reveal=lambda p: reveal_value(pen_time_at_x(spec, p[0]) + LABEL_DELAY),
-                  trail=trail)
-    trail("dimensions", "main/ext-free-end", "w3", [(x0, y0, under), (x0, y0, DIM_Z - EXTEND)], r)
-
-    # Axes of the facade grid up the far wall, a long dash at the floor line. The floor already
-    # shows them as cut joints of unit 05, which may lay its site objects along them.
-    wall_y = room["y"][1]
-    axis_top = c["soffit_z"] - AXIS_GAP
-    for x in spec["panes"]["edges"]:
-        if room["x"][0] < x < room["x"][1]:
-            path = [(x, wall_y, 0.0), (x, wall_y, axis_top)]
-            put("axes", f"axis/{x:+.2f}", "w3", path, weight("w3", path, lying=True), lying=True,
-                pattern=AXIS, anchor=0.0)
-
-    # Light of the niche: the cove itself hides behind the soffit edge, so the line sits on the
-    # far wall in the strip seen under the soffit, where the real light lands in finish.
-    z = c["soffit_z"] + NICHE_RISE
-    path = [(room["x"][0] + 0.1, wall_y, z), (room["x"][1] - 0.1, wall_y, z)]
-    put("services", "light-line", "w3", path, weight("w3", path, lying=True), lying=True,
-        pattern=HIDDEN, anchor=-room["x"][0] - 0.1)
-    return groups
-
-
-def dimension(put, weight, name, a, b, height, tick_tier, centre_x=None, label_tier="w1", reveal=None,
-              trail=None):
-    """Dimension line a-b with 45° ticks and its value in millimetres, computed from a and b.
-
-    Ticks, line and digits get their own pens; digit strokes are TEXT_STROKE of their height.
-    Digits stand upright in the plane of the line, centred at centre_x or mid-way; with
-    `reveal`, each digit point gets the attribute value at which it appears; with `trail`, the
-    line and ticks are put through it to follow the pen. Returns the pen of the line."""
-    right, up = (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)
-    along = _unit(_sub(b, a))
-    line = [_sub(a, _mul(along, EXTEND)), _add(b, _mul(along, EXTEND))]
-    r = weight("w3", line)
-    draw = trail or put
-    draw("dimensions", f"{name}/line", "w3", line, r)
-    slash = _unit(_add(along, up))
-    ticks = [[_sub(p, _mul(slash, TICK / 2)), _add(p, _mul(slash, TICK / 2))] for p in (a, b)]
-    r_tick = weight(tick_tier, *ticks)
-    for i, tick in enumerate(ticks):
-        draw("dimensions", f"{name}/tick{i}", tick_tier, tick, r_tick)
-    value = "%d" % round(_dist(a, b) * 1000)
-    mid = _mul(_add(a, b), 0.5)
-    if centre_x is not None:
-        mid = (centre_x, mid[1], mid[2])
-    strokes = text(value, _add(mid, _mul(up, LABEL_GAP)), right, up, height)
-    r_text = max(0.5 * TEXT_STROKE * height, weight(label_tier, *[p for p, _ in strokes]))
-    for j, (points, closed) in enumerate(strokes):
-        put("labels", f"{name}/0:{value}/{j:02d}", label_tier, points, r_text, closed=closed,
-            reveal=[reveal(p) for p in points] if reveal else None)
-    return r
-
-
 # ---------------------------------------------------------------- single-stroke digits
 
 GLYPH_W, GLYPH_GAP, SLANT = 0.55, 0.22, math.tan(math.radians(15))  # GOST 2.304 type B proportions
@@ -705,108 +933,7 @@ def text(value, centre, right, up, height):
     return strokes
 
 
-# ---------------------------------------------------------------- tubes
-
-MITRE_LIMIT = -0.3  # split polylines at turns sharper than about 107°
-
-
-def plane_normal(points, hint=None):
-    """Normal of a planar polyline. A straight line uses `hint` or a stable perpendicular."""
-    tangents = [_unit(_sub(b, a)) for a, b in zip(points, points[1:])]
-    normal = None
-    for t0, t1 in zip(tangents, tangents[1:]):
-        c = _cross(t0, t1)
-        if _dot(c, c) > 1e-12:
-            normal = _unit(c)
-            break
-    if normal is None:
-        t = tangents[0]
-        h = hint or ((0.0, 0.0, 1.0) if abs(t[2]) < 0.9 else (0.0, -1.0, 0.0))
-        normal = _unit(_sub(h, _mul(t, _dot(h, t))))
-    if any(abs(_dot(normal, t)) > 1e-6 for t in tangents):
-        raise ValueError("Line is not planar")
-    return normal
-
-
-def _clean(tagged, closed):
-    out = []
-    for p, v in tagged:
-        if not out or _dist(p, out[-1][0]) > 1e-9:
-            out.append((p, v))
-    if closed and len(out) > 2 and _dist(out[0][0], out[-1][0]) < 1e-9:
-        out.pop()
-    return out
-
-
-def _split(tagged):
-    """Break an open polyline where a mitre would spike."""
-    points = [p for p, _ in tagged]
-    parts, current = [], [tagged[0]]
-    for i in range(1, len(points) - 1):
-        current.append(tagged[i])
-        t_in = _unit(_sub(points[i], points[i - 1]))
-        t_out = _unit(_sub(points[i + 1], points[i]))
-        if _dot(t_in, t_out) < MITRE_LIMIT:
-            parts.append(current)
-            current = [tagged[i]]
-    current.append(tagged[-1])
-    return parts + [current]
-
-
-def tube(points, radius, closed=False, sides=SIDES, values=None):
-    """Mitred prism around a planar polyline: (verts, faces), caps on open ends.
-
-    With per-point `values`, returns (verts, faces, per-vertex values taken from each ring)."""
-    tagged = _clean(list(zip(points, values if values is not None else [0.0] * len(points))), closed)
-    pieces = [tagged] if closed else _split(tagged)
-    verts, faces, out = [], [], []
-    for piece in pieces:
-        n = len(piece)
-        if n < 2:
-            continue
-        pts = [p for p, _ in piece]
-        normal = plane_normal(pts + pts[:1] if closed else pts)
-        count = n if closed else n - 1
-        tangents = [_unit(_sub(pts[(i + 1) % n], pts[i])) for i in range(count)]
-        base = len(verts)
-        for i in range(n):
-            if closed:
-                t_in, t_out = tangents[i - 1], tangents[i]
-            else:
-                t_in = tangents[max(i - 1, 0)]
-                t_out = tangents[min(i, count - 1)]
-            e2 = _cross(t_in, normal)
-            mitre = _unit(_add(t_in, t_out))
-            cos_half = _dot(t_in, mitre)
-            for k in range(sides):
-                phi = (k + 0.5) * 2 * math.pi / sides
-                o = _add(_mul(normal, radius * math.cos(phi)), _mul(e2, radius * math.sin(phi)))
-                o = _sub(o, _mul(t_in, _dot(o, mitre) / cos_half))
-                verts.append(_add(pts[i], o))
-                out.append(piece[i][1])
-        for i in range(count):
-            a, b = base + i * sides, base + ((i + 1) % n) * sides
-            for k in range(sides):
-                k1 = (k + 1) % sides
-                faces.append((a + k, a + k1, b + k1, b + k))
-        if not closed:
-            faces.append(tuple(base + k for k in reversed(range(sides))))
-            last = base + (n - 1) * sides
-            faces.append(tuple(last + k for k in range(sides)))
-    return (verts, faces, out) if values is not None else (verts, faces)
-
-
-def mesh_arrays(lines):
-    """Concatenate tubes: verts, faces, tier and stable line id per face, reveal per vertex or None."""
-    verts, faces, tiers, ids, reveal = [], [], [], [], []
-    revealing = any("reveal" in line for line in lines)
-    for line in lines:
-        values = line.get("reveal", [STATIC_REVEAL] * len(line["points"]))
-        v, f, r = tube(line["points"], line["radius"], line["closed"], values=values)
-        base = len(verts)
-        verts.extend(v)
-        reveal.extend(r)
-        faces.extend(tuple(base + i for i in face) for face in f)
-        tiers.extend([TIER_ID[line["tier"]]] * len(f))
-        ids.extend([zlib.crc32(line["base"].encode()) & 0x7FFFFFFF] * len(f))
-    return verts, faces, tiers, ids, (reveal if revealing else None)
+def pen_position(spec, frame):
+    """Where the pen tip is at a source frame: a pure function, the same forward and backward."""
+    p = plan(spec)
+    return route_at(p["route"], progress(p["samples"], frame))[0]
