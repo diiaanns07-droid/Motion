@@ -67,7 +67,9 @@ HIDDEN = (0.16, 0.06)  # dashed
 # its line under the stone, its value between that line and the stone, next to the cheek.
 DIM_Z = 0.70  # dimension line, 0.16 under the slab and over the fronts
 LABEL_GAP = 0.025  # value above its line
-LABEL_FROM_END = 0.48  # centre of the value from the outer face of the stone cheek
+LABEL_FROM_END = 0.40  # centre of the value from the outer face of the stone cheek: in a 390x844
+# cover crop gliding from 43 % toward 58.8 % it stays whole through 110-122 (0.48 left it at 121)
+LABEL_CLEAR = 0.10  # construction lines over the value are muted this far around it
 TEXT_H = 0.09  # digit height: 16 px at 960 across the island, the round-2 0.075 was 13.5
 TEXT_STROKE = 0.10  # stroke width over digit height, GOST 2.304 type B
 JOINT_CLEAR = 0.10  # joints of the fronts stop this far under the dimension line
@@ -88,6 +90,9 @@ REVEAL_ATTR = "10_reveal"
 PEN = {"foot": 67, "corner": 76, "end": 109}  # peaks 68 and 53 px/frame against the scene
 PEN_STEP = 0.5  # frames between attribute samples along a stroke
 LABEL_DELAY = 1.0  # the value appears this many frames after the pen passes over each digit
+SECONDARY_DELAY = 2.0  # the island's construction and its dimension follow the pen by this much
+ALONG_MIN = 0.002  # closest spacing of the pen's samples inserted into construction lines
+STATIC_REVEAL = -1.0  # attribute of lines that never wait for the pen, in a revealed object
 
 INK = (1.0, 0.86, 0.69)  # warm white emission, scene linear
 INK_ALBEDO = (0.80, 0.72, 0.60)
@@ -150,6 +155,71 @@ def pen_position(spec, frame):
             s = smootherstep((frame - f0) / (f1 - f0))
             return tuple(a[k] + (b[k] - a[k]) * s for k in range(3))
     return strokes[-1][1]
+
+
+def pen_time_at_z(spec, z):
+    """Frame at which the pen, rising up the stone cheek, passes height z (bisection, monotone)."""
+    (_, _, f0, f1), = [s for s in pen_strokes(spec) if s[0][0] == s[1][0]]
+    lo, hi = float(f0), float(f1)
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        if pen_position(spec, mid)[2] < z:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def follow_pen(spec, delay):
+    """Reveal value for a point of the island's construction: it appears `delay` frames after
+    the pen passes its place (see pen_time_for), and by the end of the reveal at the latest."""
+    last = REVEAL[1] - REVEAL_SOFT  # whole by the end of the reveal, as the edge is
+
+    def value(p):
+        return reveal_value(min(pen_time_for(spec, p) + delay, last))
+    return value
+
+
+def pen_time_for(spec, p):
+    """Frame at which the pen passes the place of p: points at the cheek's x go by the pen's
+    height on the cheek (its depth lines rise with it), all others by the pen's x along the
+    front edge, clamped to the island."""
+    isl = island_frame(continuity(spec))
+    (x0, x1), top = isl["x"], isl["top"]
+    if p[0] >= x1 - 1e-9:
+        return pen_time_at_z(spec, min(p[2], top))
+    return pen_time_at_x(spec, max(p[0], x0))
+
+
+def along_pen(spec, points):
+    """Insert the pen's own samples into construction segments: its x along the front edge,
+    its height for segments at the cheek, so that the linear attribute between rings keeps
+    to the eased timing within half a frame."""
+    path, _ = pen_path(spec)
+    x1 = path[0][0]
+
+    def spaced(values, keep=None):
+        out = []
+        for v in sorted(values):
+            if keep is not None and abs(v - keep) <= ALONG_MIN:
+                continue
+            if not out or v - out[-1] > ALONG_MIN:
+                out.append(v)
+        return sorted(out + ([keep] if keep is not None else []))
+    xs = spaced((p[0] for p in path), keep=x1)  # the cheek's x: where the timing turns the corner
+    zs = spaced(p[2] for p in path if p[0] >= x1 - 1e-9)
+    out = [points[0]]
+    for a, b in zip(points, points[1:]):
+        k = 0 if abs(b[0] - a[0]) > 1e-9 else (2 if min(a[0], b[0]) >= x1 - 1e-9 else None)
+        if k is not None and abs(b[k] - a[k]) > 1e-9:
+            lo, hi = min(a[k], b[k]), max(a[k], b[k])
+            cuts = [v for v in (xs if k == 0 else zs) if lo + ALONG_MIN < v < hi - ALONG_MIN]
+            cuts.sort(reverse=b[k] < a[k])
+            for v in cuts:
+                t = (v - a[k]) / (b[k] - a[k])
+                out.append(tuple(a[j] + (b[j] - a[j]) * t for j in range(3)))
+        out.append(b)
+    return out
 
 
 def pen_time_at_x(spec, x):
@@ -280,8 +350,7 @@ def _ink_nodes(mat, weight, strength):
     links.new(glow.outputs[0], add.inputs[1])
     shader = add.outputs[0]
     placed = [(out, (320, 0)), (add, (120, 0)), (diffuse, (-120, 140)), (glow, (-120, -60))]
-    if weight == GROUP_INK["edge"]:
-        shader = _reveal_nodes(nodes, links, shader, placed)
+    shader = _reveal_nodes(nodes, links, shader, placed)  # every weight: construction follows the pen
     links.new(shader, out.inputs["Surface"])
     for node, location in placed:
         node.location = location
@@ -294,7 +363,8 @@ def _ink_nodes(mat, weight, strength):
 def _reveal_nodes(nodes, links, shader, placed):
     """Transparent until the keyed pen (object colour) passes the point's reveal attribute.
 
-    A mesh without the attribute reads 0 and an object without keys has colour 1, so it stays drawn."""
+    A mesh without the attribute reads 0 and an object without keys has colour 1, so it stays
+    drawn; inside a keyed object, lines that never wait carry STATIC_REVEAL."""
     attr = nodes.new("ShaderNodeAttribute")
     attr.attribute_name = REVEAL_ATTR
     info = nodes.new("ShaderNodeObjectInfo")
@@ -474,31 +544,50 @@ def drawing(spec):
     put("edge", "island/stone-edge", "w1", path, weight("w1", path), reveal=[reveal_value(f) for f in frames])
 
     # The island at the second weight: the whole top outline and the cheek as construction
-    # lines the pen inks over, slab underside, waterfall faces, the fronts.
-    under, stone_in, inner = isl["under"], isl["stone_in"], isl["inner"]
+    # lines the pen inks over, slab underside, waterfall faces, the fronts. Every one of them,
+    # and the dimension, appears SECONDARY_DELAY frames behind the pen: the front edge leads.
+    follow = follow_pen(spec, SECONDARY_DELAY)
+
+    def trail(group, key, tier, points, radius, closed=False, lying=False, dense=True):
+        if dense:  # curves keep their own vertices, close enough for the timing
+            points = along_pen(spec, points + points[:1] if closed else points)
+            points = points[:-1] if closed else points
+        put(group, key, tier, points, radius, closed=closed, lying=lying, reveal=[follow(p) for p in points])
+
+    under, stone_in = isl["under"], isl["stone_in"]
     outline = [(x1, y0, top), (x1, y1, top), (x0, y1, top), (x0, y0, top)]
     r2 = weight("w2", outline)
-    put("furniture", "island/outline", "w2", outline, r2, closed=True)
-    put("furniture", "island/cheek", "w2", [(x1, y0, lift(r2)), (x1, y0, top)], r2)
-    put("furniture", "island/slab", "w2", [(stone_in, y0, under), (x0, y0, under), (x0, y1, under)], r2)
-    put("furniture", "island/waterfall-inner", "w2", [(stone_in, y0, lift(r2)), (stone_in, y0, under)], r2)
-    put("furniture", "island/waterfall-back", "w2", [(x1, y1, lift(r2)), (x1, y1, top)], r2)
+    # Over the value the slab underside and the top of the fronts drop to the third weight.
+    value = "%d" % round((x1 - x0) * 1000)
+    label_x = x1 - LABEL_FROM_END
+    half = 0.5 * (len(value) * GLYPH_W + (len(value) - 1) * GLYPH_GAP + SLANT) * TEXT_H
+    m0, m1 = label_x - half - LABEL_CLEAR, label_x + half + LABEL_CLEAR
+    trail("furniture", "island/outline", "w2", outline, r2, closed=True)
+    trail("furniture", "island/cheek", "w2", [(x1, y0, lift(r2)), (x1, y0, top)], r2)
+    trail("furniture", "island/slab", "w2", [(stone_in, y0, under), (m1, y0, under)], r2)
+    trail("furniture", "island/slab-end", "w2", [(m0, y0, under), (x0, y0, under), (x0, y1, under)], r2)
+    muted = [(m1, y0, under), (m0, y0, under)]
+    trail("openings", "island/slab-muted", "w3", muted, weight("w3", muted))
+    trail("furniture", "island/waterfall-inner", "w2", [(stone_in, y0, lift(r2)), (stone_in, y0, under)], r2)
+    trail("furniture", "island/waterfall-back", "w2", [(x1, y1, lift(r2)), (x1, y1, top)], r2)
     foot = [(x1, y0, 0.0), (x1, y1, 0.0)]
-    put("furniture", "island/waterfall-foot", "w2", foot, weight("w2", foot, lying=True), lying=True)
+    trail("furniture", "island/waterfall-foot", "w2", foot, weight("w2", foot, lying=True), lying=True)
     fy, (fz0, fz1), fronts = isl["front_y"], isl["front_z"], isl["fronts"]
-    face = [(fronts[0][0], fy, fz0), (fronts[-1][1], fy, fz0), (fronts[-1][1], fy, fz1), (fronts[0][0], fy, fz1)]
-    put("furniture", "island/fronts", "w2", face, r2, closed=True)
+    fl0, fr1 = fronts[0][0], fronts[-1][1]
+    face = [(m0, fy, fz1), (fl0, fy, fz1), (fl0, fy, fz0), (fr1, fy, fz0), (fr1, fy, fz1), (m1, fy, fz1)]
+    trail("furniture", "island/fronts", "w2", face, r2)
+    r3 = weight("w3", face)
+    trail("openings", "island/fronts-muted", "w3", [(m1, fy, fz1), (m0, fy, fz1)], r3)
 
     # Joints between the fronts, broken under the dimension, and one opening arc of the front
     # next to the waterfall.
-    r3 = weight("w3", face)
     for i, (a, b) in enumerate(zip(fronts, fronts[1:])):
         gx = 0.5 * (a[1] + b[0])
-        put("openings", f"island/joint{i + 1}", "w3", [(gx, fy, fz0), (gx, fy, min(fz1, DIM_Z - JOINT_CLEAR))], r3)
+        trail("openings", f"island/joint{i + 1}", "w3", [(gx, fy, fz0), (gx, fy, min(fz1, DIM_Z - JOINT_CLEAR))], r3)
     left, hinge = fronts[OPEN_FRONT]
     leaf = hinge - left
     swing = arc((hinge, fy, fz0 + ARC_Z * (fz1 - fz0)), leaf, math.pi, 1.5 * math.pi, (1, 0, 0), (0, 1, 0))
-    put("openings", f"arc/front{OPEN_FRONT + 1}", "w3", swing, weight("w3", swing))
+    trail("openings", f"arc/front{OPEN_FRONT + 1}", "w3", swing, weight("w3", swing), dense=False)
 
     # Sofa and table envelopes at the second weight.
     sofa = c["sofa"]
@@ -519,9 +608,9 @@ def drawing(spec):
     # The one dimension, in the plane of the front under the stone. Its right end lies on the
     # stone cheek, which serves as the extension line; the free end gets a short one.
     r = dimension(put, weight, "main", (x0, y0, DIM_Z), (x1, y0, DIM_Z), TEXT_H, "w1",
-                  centre_x=x1 - LABEL_FROM_END,
-                  reveal=lambda p: reveal_value(pen_time_at_x(spec, p[0]) + LABEL_DELAY))
-    put("dimensions", "main/ext-free-end", "w3", [(x0, y0, under), (x0, y0, DIM_Z - EXTEND)], r)
+                  centre_x=label_x, reveal=lambda p: reveal_value(pen_time_at_x(spec, p[0]) + LABEL_DELAY),
+                  trail=trail)
+    trail("dimensions", "main/ext-free-end", "w3", [(x0, y0, under), (x0, y0, DIM_Z - EXTEND)], r)
 
     # Axes of the facade grid up the far wall, a long dash at the floor line. The floor already
     # shows them as cut joints of unit 05, which may lay its site objects along them.
@@ -542,23 +631,25 @@ def drawing(spec):
     return groups
 
 
-def dimension(put, weight, name, a, b, height, tick_tier, centre_x=None, label_tier="w1", reveal=None):
+def dimension(put, weight, name, a, b, height, tick_tier, centre_x=None, label_tier="w1", reveal=None,
+              trail=None):
     """Dimension line a-b with 45° ticks and its value in millimetres, computed from a and b.
 
     Ticks, line and digits get their own pens; digit strokes are TEXT_STROKE of their height.
     Digits stand upright in the plane of the line, centred at centre_x or mid-way; with
-    `reveal`, each digit point gets the attribute value at which it appears. Returns the pen
-    of the line."""
+    `reveal`, each digit point gets the attribute value at which it appears; with `trail`, the
+    line and ticks are put through it to follow the pen. Returns the pen of the line."""
     right, up = (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)
     along = _unit(_sub(b, a))
     line = [_sub(a, _mul(along, EXTEND)), _add(b, _mul(along, EXTEND))]
     r = weight("w3", line)
-    put("dimensions", f"{name}/line", "w3", line, r)
+    draw = trail or put
+    draw("dimensions", f"{name}/line", "w3", line, r)
     slash = _unit(_add(along, up))
     ticks = [[_sub(p, _mul(slash, TICK / 2)), _add(p, _mul(slash, TICK / 2))] for p in (a, b)]
     r_tick = weight(tick_tier, *ticks)
     for i, tick in enumerate(ticks):
-        put("dimensions", f"{name}/tick{i}", tick_tier, tick, r_tick)
+        draw("dimensions", f"{name}/tick{i}", tick_tier, tick, r_tick)
     value = "%d" % round(_dist(a, b) * 1000)
     mid = _mul(_add(a, b), 0.5)
     if centre_x is not None:
@@ -710,7 +801,7 @@ def mesh_arrays(lines):
     verts, faces, tiers, ids, reveal = [], [], [], [], []
     revealing = any("reveal" in line for line in lines)
     for line in lines:
-        values = line.get("reveal", [0.0] * len(line["points"]))
+        values = line.get("reveal", [STATIC_REVEAL] * len(line["points"]))
         v, f, r = tube(line["points"], line["radius"], line["closed"], values=values)
         base = len(verts)
         verts.extend(v)

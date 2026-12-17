@@ -565,7 +565,8 @@ def snapshot(frame):
     """Everything the drawing shows at a frame that can change: keyed pen, drawn edge and digits."""
     alpha = U.reveal_alpha(frame)
     digits = tuple(U.revealed(alpha, v) for _, v in label_points(True)["2600"])
-    return alpha, tuple(U.revealed(alpha, v) for _, v in edge_samples()), U.pen_position(SPEC, frame), digits
+    built = tuple(U.revealed(alpha, v) for _, v, _ in construction())
+    return alpha, tuple(U.revealed(alpha, v) for _, v in edge_samples()), U.pen_position(SPEC, frame), digits, built
 
 
 def segment_hits_box(a, b, box, margin):
@@ -576,9 +577,77 @@ def segment_hits_box(a, b, box, margin):
     return False
 
 
+@functools.lru_cache(maxsize=None)
+def construction():
+    """Samples of the island's construction and dimension: (point, reveal value, pen frame)."""
+    out = []
+    for group in ("furniture", "openings", "dimensions"):
+        for line in PLAN[group]:
+            if not line["key"].startswith(("island/", "arc/", "main/")):
+                continue
+            pts = line["points"] + (line["points"][:1] if line["closed"] else [])
+            vals = line["reveal"] + (line["reveal"][:1] if line["closed"] else [])
+            for a, b, va, vb in zip(pts, pts[1:], vals, vals[1:]):
+                n = max(1, math.ceil(math.dist(a, b) / 0.02))
+                for i in range(n + 1):
+                    q = tuple(a[k] + (b[k] - a[k]) * i / n for k in range(3))
+                    out.append((q, va + (vb - va) * i / n, U.pen_time_for(SPEC, q)))
+    return tuple(out)
+
+
+def stone_edge():
+    """The front edge of the stone as the agreed sizes give it (continuity and the 06 build-up)."""
+    isl = C["island"]
+    (x0, x1), y0, top = isl["x"], isl["y"][0], isl["top_z"]
+    return [(x1 + (x0 - x1) * i / 260, y0, top) for i in range(261)]
+
+
+def edge_deviation(frame):
+    """Largest screen distance in px of the drawn, visible front edge from the agreed stone edge line."""
+    a, b = stone_edge()[0], stone_edge()[-1]
+    (ua, va, _), (ub, vb, _) = project(frame, a), project(frame, b)
+    nx, ny = -(vb - va), ub - ua
+    norm = math.hypot(nx, ny)
+    top = C["island"]["top_z"]
+    devs = [abs((project(frame, p)[0] - ua) * nx + (project(frame, p)[1] - va) * ny) / norm
+            for p, v in edge_samples() if p[2] == top and U.revealed(U.reveal_alpha(frame), v) == 1.0 and inside(frame, p)]
+    return max(devs) if devs else None
+
+
+def along_length(points, values, n=400):
+    """n samples spaced evenly by length along a polyline, with linearly interpolated values."""
+    lengths = [math.dist(a, b) for a, b in zip(points, points[1:])]
+    total, out, seg, start = sum(lengths), [], 0, 0.0
+    for i in range(n):
+        s = total * (i + 0.5) / n
+        while start + lengths[seg] < s:
+            start += lengths[seg]
+            seg += 1
+        t = (s - start) / lengths[seg]
+        a, b = points[seg], points[seg + 1]
+        out.append((tuple(a[k] + (b[k] - a[k]) * t for k in range(3)), values[seg] + (values[seg + 1] - values[seg]) * t))
+    return out
+
+
+def dimension_share(frame):
+    """Share of the dimension line's length drawn and seen in the drawing pane."""
+    line = next(ln for ln in PLAN["dimensions"] if ln["key"] == "main/line")
+    samples_ = along_length(line["points"], line["reveal"])
+    alpha = U.reveal_alpha(frame)
+    return sum(U.revealed(alpha, v) == 1.0 and inside(frame, q) for q, v in samples_) / len(samples_)
+
+
+def phone_window(frame, model):
+    """Image share seen in a 390x844 cover crop: object-position x glides from 43 % (1) to 58.8 % (288)."""
+    t = (frame - 1) / (SPEC["frames"] - 1)
+    p = 0.43 + 0.158 * (t if model == "linear" else t * t * (3 - 2 * t))
+    return 0.74 * p, 0.74 * p + 0.26
+
+
 PLAN = U.drawing(SPEC)
 ALL = [line for lines in PLAN.values() for line in lines]
 FRAMES = drawing_frames()
+ACCEPT_FRAMES = (105, 115, 128, 140, 144, 145, 150)
 
 
 # ---------------------------------------------------------------- material
@@ -607,7 +676,7 @@ class MaterialTests(unittest.TestCase):
                 base = ["ShaderNodeAddShader", "ShaderNodeBsdfDiffuse", "ShaderNodeEmission", "ShaderNodeOutputMaterial"]
                 gate = ["ShaderNodeAttribute", "ShaderNodeBsdfTransparent", "ShaderNodeMath", "ShaderNodeMath",
                         "ShaderNodeMixShader", "ShaderNodeObjectInfo"]
-                self.assertEqual(kinds, sorted(base + (gate if mat.name.endswith("w1") else [])), mat.name)
+                self.assertEqual(kinds, sorted(base + gate), mat.name)  # round 4: construction follows the pen too
                 self.assertTrue(output_of(mat).inputs["Surface"].is_linked)
                 self.assertEqual(mat.cycles.emission_sampling, "NONE")
                 glow = next(n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeEmission")
@@ -693,8 +762,9 @@ class StageGate(unittest.TestCase):
             self.assertTrue(mesh.validated and mesh.updated)
             for name in ("10_tier", "10_line"):
                 self.assertEqual(len(mesh.attributes[name].values), len(mesh.faces))
-            self.assertEqual(U.REVEAL_ATTR in mesh.attributes, group in ("edge", "labels"))  # round 3: digits too
-            self.assertEqual(bool(obj.keys), group in ("edge", "labels"))
+            revealed = group in ("edge", "labels", "furniture", "dimensions", "openings")  # round 4: construction
+            self.assertEqual(U.REVEAL_ATTR in mesh.attributes, revealed)
+            self.assertEqual(bool(obj.keys), revealed)
             self.assertTrue(obj.visible_camera and obj.visible_transmission)
             self.assertFalse(obj.visible_diffuse or obj.visible_glossy or obj.visible_shadow, "no shadow on concrete")
         edge = objects[0].data.attributes[U.REVEAL_ATTR]
@@ -761,7 +831,9 @@ class Plan(unittest.TestCase):
         corner = pts.index((x1, y0, top))
         self.assertTrue(all(p[0] == x1 for p in pts[:corner + 1]) and all(p[2] == top for p in pts[corner:]))
         outline = next(line for line in PLAN["furniture"] if line["key"] == "island/outline")
-        self.assertEqual(outline["points"], [(x1, y0, top), (x1, y1, top), (x0, y1, top), (x0, y0, top)])
+        corners = [(x1, y0, top), (x1, y1, top), (x0, y1, top), (x0, y0, top)]
+        self.assertEqual([p for p in outline["points"] if p in corners], corners)  # round 4: pen samples between
+        self.assertTrue(all(p[2] == top and (p[0] in (x0, x1) or p[1] in (y0, y1)) for p in outline["points"]))
         self.assertTrue(outline["closed"])
         frame = U.island_frame(C)
         widths = [b - a for a, b in frame["fronts"]]
@@ -871,7 +943,7 @@ class Plan(unittest.TestCase):
         line = next(ln for ln in PLAN["dimensions"] if ln["key"] == "main/line")
         self.assertEqual({p[1] for p in line["points"]} | {p[2] for p in line["points"]}, {y0, U.DIM_Z})
         tick = next(ln for ln in PLAN["dimensions"] if ln["key"] == "main/tick1")
-        centre = tuple(0.5 * (a + b) for a, b in zip(*tick["points"]))
+        centre = tuple(0.5 * (a + b) for a, b in zip(tick["points"][0], tick["points"][-1]))
         self.assertAlmostEqual(math.dist(centre, (x1, y0, U.DIM_Z)), 0.0, places=9)  # on the stone cheek
         self.assertGreaterEqual(2 * PLAN["labels"][0]["radius"], U.TEXT_STROKE * U.TEXT_H - 1e-12)
 
@@ -951,9 +1023,10 @@ class Reveal(unittest.TestCase):
             alpha = edge.evaluated(3, f)
             for value in (0.0, 0.1, 0.3, 0.5, 0.75, 1.0 - 1 / 44, (f - 66) / 44):
                 self.assertAlmostEqual(evaluate_gate(mats["10_ink_w1"], alpha, value), U.revealed(alpha, value))
-        static = self.objects["furniture"]
-        self.assertEqual(evaluate_gate(mats["10_ink_w1"], static.color[3], 0.0), 1.0)  # no attribute, no keys
-        self.assertEqual(evaluate_gate(mats["10_ink_w2"], 0.0, 1.0), 1.0)
+        axes = self.objects["axes"]
+        self.assertEqual(evaluate_gate(mats["10_ink_w3"], axes.color[3], 0.0), 1.0)  # no attribute, no keys
+        for name in ("10_ink_w1", "10_ink_w2", "10_ink_w3"):  # static lines inside a keyed object
+            self.assertEqual(evaluate_gate(mats[name], 0.0, U.STATIC_REVEAL), 1.0)
 
     def test_one_pen_one_edge_at_a_time(self):
         """Replaces the round-2 check of two parallel pens seen 95 % of the time: round 3 asks
@@ -1017,6 +1090,24 @@ class Reveal(unittest.TestCase):
         for f in (81, 82):
             self.assertTrue(all(U.revealed(U.reveal_alpha(f), v) == 1.0 and inside(f, p) for p, v in cheek), f)
             self.assertGreater(U.pen_position(SPEC, f)[0], x1 - 0.25, f)
+
+    def test_construction_follows_the_pen(self):
+        """Round 4: the island's construction and its dimension never show before the pen has
+        passed their place; round 3 showed up to 2540 px of it ahead of the pen (frame 80)."""
+        for f in range(60, 112):
+            alpha = U.reveal_alpha(f)
+            ahead = [q for q, v, t in construction() if t > f and U.revealed(alpha, v) > 0.0]
+            self.assertEqual(ahead, [], f)
+        for q, v, t in construction()[::25]:
+            appear = U.REVEAL[0] + v * (U.REVEAL[1] - U.REVEAL[0])
+            self.assertAlmostEqual(appear, min(t + U.SECONDARY_DELAY, U.REVEAL[1] - U.REVEAL_SOFT), delta=0.6)
+        self.assertEqual(min(U.revealed(1.0, v) for _, v, _ in construction()), 1.0, "all built by 110")
+
+    def test_95_to_155_both_ways(self):
+        forward = [snapshot(f) for f in range(95, 156)]
+        backward = [snapshot(f) for f in range(155, 94, -1)][::-1]
+        self.assertEqual(forward, backward)
+        self.assertEqual(len({s[:2] for s in forward[15:]}), 1, "nothing moves after 110")
 
 
 # ---------------------------------------------------------------- framing
@@ -1151,6 +1242,51 @@ class Framing(unittest.TestCase):
             if any(inside(f, p) for p in pts):
                 self.assertTrue(all(0 <= u < W and 0 <= v < H for u, v, _ in uv), f"value cut by the frame at {f}")
 
+    def test_front_edge_meets_the_stone_face(self):
+        """Against the agreed sizes only: the furniture mesh of unit 06 is not part of this branch."""
+        for f in ACCEPT_FRAMES:
+            self.assertLess(edge_deviation(f), 1e-6, f)
+        seam = [f for f in range(120, 170) if edge_deviation(f) is not None
+                and any(status(f, p, "finish") == "visible" for p in stone_edge())]
+        self.assertTrue(seam and seam[0] >= 150, seam)  # the drawn edge runs into the stone across post 0
+        for f in seam:
+            self.assertLess(edge_deviation(f), 1e-6, f)
+
+    def test_acceptance_dimension_and_value(self):
+        shares = [dimension_share(f) for f in ACCEPT_FRAMES]
+        self.assertEqual(shares[1], 1.0)  # 115
+        self.assertTrue(all(a >= b - 1e-9 for a, b in zip(shares[1:], shares[2:])), shares)  # post 0 takes it
+        self.assertTrue(min(shares) > 0.55, shares)
+        pairs = label_points(True)["2600"]
+        for f in ACCEPT_FRAMES:
+            state, height, stroke = label_state(f, pairs)
+            self.assertEqual(state, "full", f)
+            self.assertGreaterEqual(height, 28.0, f)
+
+    def test_value_whole_in_the_phone_crop(self):
+        pts = label_points()["2600"]
+        for model in ("linear", "smooth"):
+            for f in range(110, 123):
+                lo, hi = phone_window(f, model)
+                self.assertTrue(all(lo <= project(f, p)[0] / W <= hi for p in pts), (model, f))
+        at115 = [project(115, p)[0] for p in pts]
+        self.assertTrue(780 < min(at115) and max(at115) < 920, at115)  # where round 3 had it, within 30 px
+
+    def test_strokes_over_the_value_are_muted(self):
+        frame, isl = U.island_frame(C), C["island"]
+        pts = label_points()["2600"]
+        lx0, lx1 = min(p[0] for p in pts), max(p[0] for p in pts)
+        z0, z1, y0, fy = U.DIM_Z, frame["under"] + 0.01, isl["y"][0], frame["front_y"]
+        for line in PLAN["furniture"] + PLAN["dimensions"]:
+            if line["key"] == "main/line":
+                continue
+            for p in line["points"]:
+                over = lx0 - U.LABEL_CLEAR < p[0] < lx1 + U.LABEL_CLEAR and z0 < p[2] < z1 and y0 <= p[1] <= fy
+                self.assertFalse(over, (line["key"], p))
+        muted = [ln for ln in PLAN["openings"] if ln["key"].endswith("-muted")]
+        self.assertEqual(len(muted), 2)
+        self.assertTrue(all(ln["tier"] == "w3" for ln in muted) and U.GROUP_INK["openings"] == "w3")
+
     def test_lines_clear_of_05_site(self):
         for line in ALL:
             pts = line["points"] + (line["points"][:1] if line["closed"] else [])
@@ -1246,7 +1382,25 @@ def report():
                  for f in range(1, 289) for ln in PLAN["services"] for p in ln["points"][::4])
     print(f"light line on the far wall at z={U.continuity(SPEC)['soffit_z'] + U.NICHE_RISE:.2f}: "
           f"lowest clearance under the soffit edge {margin * 1000:.0f} mm over 288 frames")
-    print("review frames", sorted({FRAMES[0], FRAMES[-1], *CHECK_FRAMES, 66, 76, 110}))
+    print("\nround 4 acceptance (agreed sizes only, no furniture mesh): dimension line seen, value, edge vs stone face")
+    pairs = label_points(True)["2600"]
+    for f in ACCEPT_FRAMES:
+        state, height, _ = label_state(f, pairs)
+        print(f"  {f:3d}: dimension line {dimension_share(f):6.1%} | value {state} {height:4.1f} / {height / 2:4.1f} px"
+              f" | front edge off the stone face {edge_deviation(f):.3f} px | {'+'.join(spans(f))}")
+    seam = [f for f in range(120, 170) if edge_deviation(f) is not None
+            and any(status(f, p, "finish") == "visible" for p in stone_edge())]
+    print(f"  drawn edge and stone edge on both sides of post 0: frames {seam[0]}-{seam[-1]}, worst deviation "
+          f"{max(edge_deviation(f) for f in seam):.3f} px")
+    busy = [f for f in range(60, 112) if any(t > f and U.revealed(U.reveal_alpha(f), v) > 0 for _, v, t in construction())]
+    print(f"  frames with construction seen before the pen: {len(busy)}")
+    pts = label_points()["2600"]
+    for model in ("linear", "smooth"):
+        whole = [f for f in range(95, 141) if all(phone_window(f, model)[0] <= project(f, q)[0] / W <= phone_window(f, model)[1] for q in pts)]
+        print(f"  390x844 crop, object-position {model} 43 % -> 58.8 %: value whole on frames {whole[0]}-{whole[-1]}")
+    verts = sum(len(U.mesh_arrays(lines)[0]) for lines in PLAN.values())
+    print(f"  mesh: {verts} vertices")
+    print("review frames", sorted({FRAMES[0], FRAMES[-1], *CHECK_FRAMES, *ACCEPT_FRAMES, 66, 76, 110, 160}))
 
 
 if __name__ == "__main__":
