@@ -99,6 +99,27 @@ def energy(x):
     return sum(map(operator.mul, x, x))
 
 
+def speaker(x):
+    """A small single speaker, for checking only: 4th-order Butterworth band 180 Hz..8 kHz."""
+    for kind, fc in (("hp", 180.0), ("lp", 8000.0)):
+        for q in (0.5411961, 1.3065630):
+            w = 2.0 * math.pi * fc / RATE
+            alpha, c = math.sin(w) / (2.0 * q), math.cos(w)
+            a0 = 1.0 + alpha
+            if kind == "lp":
+                b = ((1 - c) / 2, 1 - c, (1 - c) / 2)
+            else:
+                b = ((1 + c) / 2, -(1 + c), (1 + c) / 2)
+            x = meter.biquad(x, b[0] / a0, b[1] / a0, b[2] / a0, -2 * c / a0, (1 - alpha) / a0)
+    return x
+
+
+def window_db(x, a, b):
+    """Mean square of a mono signal over samples a..b, in dBFS."""
+    v = energy(x[a:b]) / max(1, b - a)
+    return 10.0 * math.log10(v) if v > 0 else -math.inf
+
+
 def fade_gain(i, length):
     return 0.5 - 0.5 * math.cos(math.pi * i / length) if i < length else 1.0
 
@@ -642,6 +663,98 @@ class Extended(unittest.TestCase):
         for plane in SPEC["continuity"]["glass_y"]:
             frame = sound.bisect(lambda f: extension.camera_at(f)[0][1] - plane, 289.0, 432.0)
             self.assertTrue(342 < frame < 343, (plane, frame))
+
+
+class Showing(unittest.TestCase):
+    """Round 4: the pause the viewer chooses, then the chime through one small speaker.
+
+    The player stops the long file at the hold and resumes it at sample 230400 after any
+    pause; here that pause is digital silence of 0, 2 or 15 s. One small speaker is the mono
+    sum through a 180 Hz..8 kHz band. These checks guard the master against regressions."""
+
+    W = round(0.05 * RATE)
+
+    @classmethod
+    def setUpClass(cls):
+        _, cls.second = produced_extended()
+        _, _, _, cls.ch = sound.read_wav(cls.second)
+        cls.final, cls.info = rendered_extended()
+        cls.j = cls.info["junction_sample"]
+        cls.chime = cls.info["extended"]["chime_absolute"]
+
+    def scenario(self, pause, chain):
+        """Last second of phrase 1, the pause, the first 1.5 s of phrase 2, through a chain."""
+        gap = [0.0] * round(pause * RATE)
+        mono = [0.5 * (a + b) for a, b in zip(*self.ch)]
+        x = mono[self.j - RATE:self.j] + gap + mono[self.j:self.j + round(1.5 * RATE)]
+        return speaker(x) if chain == "small" else x, RATE + len(gap)
+
+    def test_chime_heard_in_mono_and_on_a_small_speaker_after_any_pause(self):
+        for pause in (0.0, 2.0, 15.0):
+            for chain in ("mono", "small"):
+                x, start = self.scenario(pause, chain)
+                onset = start + self.chime - self.j
+                rise = window_db(x, onset, onset + self.W) - window_db(x, onset - self.W, onset)
+                self.assertGreater(rise, 6.0, (pause, chain, rise))
+                loudest = max(range(start, len(x) - self.W, 480), key=lambda k: energy(x[k:k + self.W]))
+                self.assertLess(abs(loudest - onset), self.W, (pause, chain))
+
+    def test_pause_stays_silent_and_the_junction_quiet_in_mono(self):
+        for pause in (0.0, 2.0, 15.0):
+            for chain in ("mono", "small"):
+                x, start = self.scenario(pause, chain)
+                self.assertLess(window_db(x, RATE - self.W, RATE), -65.0, (pause, chain))      # end of phrase 1
+                self.assertLess(window_db(x, start, start + self.W), -45.0, (pause, chain))    # start of phrase 2
+                if pause and chain == "mono":
+                    self.assertEqual(max(map(abs, x[RATE:start])), 0.0)                       # nothing in the pause
+        for c in self.ch:
+            self.assertEqual((c[self.j - 1], c[self.j]), (0.0, 0.0))
+
+    def test_chime_survives_the_mono_sum(self):
+        left, right = (c[self.chime:self.chime + self.W] for c in self.final["chime"])
+        stereo = 0.5 * (energy(left) + energy(right))
+        mono = energy([0.5 * (a + b) for a, b in zip(left, right)])
+        self.assertGreater(10.0 * math.log10(mono / stereo), -1.5)
+
+    def test_string_decays_smoothly_on_a_small_speaker(self):
+        strike = sound.frame_sample(self.info["markers"]["string attack"])
+        mono = speaker([0.5 * (a + b) for a, b in zip(*self.ch)][:self.j])
+        levels = [window_db(mono, strike + round(t * RATE), strike + round(t * RATE) + self.W) for t in (0.0, 0.5, 1.0)]
+        self.assertTrue(levels[0] > levels[1] > levels[2], levels)
+        others = None
+        for name, pair in self.final.items():
+            if name in ("string", "chime", "resonance"):
+                continue
+            part = [0.5 * (a + b) for a, b in zip(*pair)][:self.j]
+            others = part if others is None else [a + b for a, b in zip(others, part)]
+        string = speaker([0.5 * (a + b) for a, b in zip(*self.final["string"])][:self.j])
+        others = speaker(others)
+        a, b = strike + round(0.3 * RATE), strike + round(0.5 * RATE)
+        self.assertGreater(window_db(string, a, b) - window_db(others, a, b), 3.0)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_aac_round_trip_keeps_the_chime_and_the_silence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            coded, back = Path(tmp) / "coded.m4a", Path(tmp) / "back.wav"
+            for args in (["-i", str(self.second), "-c:a", "aac", "-b:a", "96k", str(coded)],
+                         ["-i", str(coded), "-c:a", "pcm_s16le", str(back)]):
+                subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args], check=True)
+            _, _, _, dec = sound.read_wav(back)
+        self.assertGreaterEqual(len(dec[0]), 345600)
+        src = [0.5 * (a + b) for a, b in zip(*self.ch)]
+        out = [0.5 * (a + b) for a, b in zip(*dec)]
+        ref = src[self.chime - 2400:self.chime + 2400]
+        delay = max(range(-2048, 2049), key=lambda d: sum(map(operator.mul, ref, out[self.chime - 2400 + d:self.chime + 2400 + d])))
+        self.assertLessEqual(abs(delay), 2048)
+        aligned = out[delay:delay + 345600] if delay >= 0 else [0.0] * -delay + out[:345600 + delay]
+        small = speaker(aligned)
+        rise = window_db(small, self.chime, self.chime + self.W) - window_db(small, self.chime - self.W, self.chime)
+        self.assertGreater(rise, 6.0)
+        self.assertLess(window_db(aligned, self.j - self.W, self.j), -60.0)
+        self.assertLess(window_db(aligned, self.j, self.j + self.W), -40.0)
+        pair = [c[delay:delay + 345600] if delay >= 0 else [0.0] * -delay + c[:345600 + delay] for c in dec]
+        self.assertLessEqual(meter.db(meter.true_peak(pair)), -1.0)
+        self.assertTrue(-18.0 <= meter.loudness(pair) <= -16.0)
 
 
 class Source(unittest.TestCase):
