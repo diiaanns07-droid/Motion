@@ -822,11 +822,27 @@ def _build_car(ctx, p, mats):
     return root
 
 
+def _roads():
+    """roads.py of this unit (round 5), loaded by file path like the unit itself."""
+    import importlib.util
+    from pathlib import Path
+    loader = importlib.util.spec_from_file_location("unit04_roads", Path(__file__).with_name("roads.py"))
+    module = importlib.util.module_from_spec(loader)
+    loader.loader.exec_module(module)
+    return module
+
+
 def build(ctx, overrides=None):
-    """Street, lanterns and the keyed car. Identical in every stage by construction."""
+    """Street, lanterns and the keyed car. Identical in every stage by construction.
+
+    With ctx["district"] (round 5, city shots) the room street is not built: the district roads
+    come from roads.build_roads() in the district's own x-east, y-north system, for the widths in
+    the optional ctx["road_widths"]. No car is added there. Without a district nothing changes."""
     spec = ctx["spec"]
     if ctx["stage"] not in spec["panes"]["states"]:
         raise ValueError(f"unknown stage {ctx['stage']!r}")
+    if ctx.get("district") is not None:
+        return _roads().build_roads(ctx, ctx["district"], ctx.get("road_widths"))
     p = settings(overrides, spec)
     render = ctx["scene"].render
     scene_fps = render.fps / render.fps_base

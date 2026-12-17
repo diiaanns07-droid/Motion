@@ -580,3 +580,11 @@ blender -b --factory-startup --disable-autoexec --python-exit-code 1 -P core/pro
 ```sh
 blender -b --factory-startup --disable-autoexec --python-exit-code 1 -P core/proof.py -- --device CPU --units 4 --frames 115 144 173 190 199 207 250 279 --width 960 --samples 10 --out build/round4-04
 ```
+
+---
+
+# Round 5 · шаг 1: минимальная версия (заменяется итоговым разделом ниже)
+
+`roads.py`: `road_mesh(data, widths, bounds=None)` и `build_roads(ctx, data, widths)`. Полосы из осевых, источники ширин, неизвестные ширины без геометрии, запрет проезжей части на footway и pedestrian, приоритет слоёв без наложений. Без `district` сборка прежняя (sha256 дампа совпадает с раундом 4).
+
+Воспроизводимый дефект шага 1 (`test_oblique_stem_stays_on_its_side`, помечен expectedFailure): примыкание шириной 10 м под 30° к дороге 7 м заканчивается квадратным торцом. Оно заходит за ось основной дороги на 25,37 м², проезжая часть выходит за её дальнюю кромку на 0,796 м² (до y = −4,33 м при кромке −3,5).

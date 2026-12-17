@@ -1701,7 +1701,9 @@ class Build(unittest.TestCase):
                 calls.add(node.func.id)
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 consts.add(node.value)
-        self.assertEqual(imports, {"math", "bpy_extras"})
+        # round 5: build.py loads its sibling roads.py by file path (importlib, pathlib); test_roads.py
+        # checks that this is the only use of both
+        self.assertEqual(imports, {"math", "bpy_extras", "importlib", "pathlib"})
         self.assertFalse(attrs & {"ops", "context", "frame_set", "frame_current", "world", "handlers", "camera",
                                   "view_settings", "display_settings", "sequencer_colorspace_settings",
                                   "compositing_node_group", "use_nodes_compositor"})
