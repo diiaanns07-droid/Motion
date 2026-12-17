@@ -19,15 +19,29 @@ volume in finish and home with soft light instead of a higher exposure.
 * ``08_lamp_glow`` dim source inside the floor-lamp diffuser of 06 (home);
 * ``08_relief_side`` soft side light along the relief of 06 (home);
 * ``08_fabric_soft`` soft warm light on the sofa fabric (home);
-* ``08_tree_key`` light on the front of the crown (home); since round 5 it lights the
-  tree only and leaves no image in the gold ball;
+* ``08_tree_cold`` broad soft cold light on the crown from the window side (home);
+* ``08_tree_warm`` warmer narrow return toward the crown centre (home);
+* ``08_tree_floor`` warm return over the tree corner: a soft pool on the floor in
+  front of the tree, the surface that sets the median of the ball reflection (home);
 * ``08_tree_rim`` back light from the curtain side separating the branches (home);
 * ``08_ball_rim`` round 5: narrow strip seen only by mirror rays, a grazing reflection
-  along the outer rim of the gold ball, away from the relief (home).
+  along the outer rim of the gold ball, away from the relief on its front. It
+  replaces the round-4 ``08_ball_glint``, whose point fell on the relief and whose
+  diffuse light swelled on the tree; its power is keyed per frame so the rim glint
+  keeps one level on screen from the hold to the full close-up (home);
+* ``08_ball_warm`` round 5: warm panel seen only by mirror rays; its soft-box falloff
+  lays a warm gradient on the lower left of the ball, brighter toward the rim, inside
+  the rim glint and outside the relief (home);
+* ``08_needle_tips`` round 5: static cool disk where the round-4 glint stood, glossy
+  off: it keeps that glint's light on the nearest needles, cooler than the tree and
+  without the pulse (home).
 
 Round 5 splits each lamp's work with Cycles ray visibility: mirror rays only
-(diffuse off), tree and room only (glossy off). glint.py places the strip by the law
-of reflection from the real camera of every frame.
+(diffuse, volume, camera and transmission off) or matte light only (glossy off).
+Light groups follow the split: 08_mirror (what the ball mirrors from this unit),
+08_tree (light on the tree), 08_warm (the room), 08_fill (the evening outside).
+glint.py places the strip and the warm panel by the law of reflection from the camera
+of every frame.
 
 ``build(ctx)`` creates only these lights and the pendant fixtures, links them to
 ``ctx["collection"]`` and never touches the camera, world, exposure, colour
@@ -76,13 +90,44 @@ EVENING = dict(rgb=(0.49, 0.69, 1.0), kelvin=11300.0, energy=228.0, location=(0.
 # far wall, the relief and the veneer scallop keep their own light.
 WARM_RETURN = dict(kelvin=2700.0, energy=63.0, location=(0.0, 1.30, 2.30), target=(0.0, 3.20, 0.0),
                    width=3.0, height=1.0, spread=70.0)
-FABRIC = dict(kelvin=2700.0, energy=18.0, location=(0.90, 1.55, 1.75), target=(0.90, 3.60, 0.37),
+FABRIC = dict(kelvin=2700.0, energy=17.0, location=(0.90, 1.55, 1.75), target=(0.90, 3.60, 0.37),
               width=1.6, height=0.9, spread=50.0)
-# The review probe used the harness lamp(), an area light: Cycles gives an area
-# 0.25 * P / A of radiance (on-axis intensity 0.25 * P) and a spot P / (4 * pi), so
-# its 83 W and 74 W equal spots of about 83 * pi and 74 * pi watts on the crown.
-TREE_KEY = dict(kelvin=3000.0, energy=260.0, location=(2.08, 1.54, 2.57), target=(3.65, 2.75, 1.35),
-                radius=0.08, cone=50.0, blend=0.8)
+# Round 4: the crown is filled by two soft disks instead of the round-3 key spot,
+# whose reflection competed with the ball glint. Broad soft light near the line of
+# sight reaches the gaps the camera sees. The gold ball mirrors the ceiling, the
+# floor in front of the tree, the window and the curtain; the floor sets the median
+# of its 14 px circle at frame 279, so a soft warm pool there lifts the ball without
+# a reflected panel. The review's 51 W and 44 W were starting values for its probe;
+# with the floor pool, the rim and the glint these powers give the crown level.
+TREE_COLD = dict(kelvin=8000.0, energy=14.0, location=(4.35, 1.40, 2.11), target=(3.70, 2.69, 1.16),
+                 diameter=1.22, spread=180.0)
+TREE_WARM = dict(kelvin=2700.0, energy=8.0, location=(2.72, 1.67, 2.05), target=(3.65, 2.75, 1.18),
+                 diameter=0.40, spread=180.0)
+TREE_FLOOR = dict(kelvin=2700.0, energy=36.0, location=(3.50, 1.30, 2.40), target=(3.40, 1.60, 0.0),
+                  width=1.6, height=1.0, spread=90.0)
+# Round 5 · the close-up of the gold ball. The integrator's relief sits on the front of
+# the ball: no lamp may be mirrored into the central 55 % of the disc or the upper third
+# of the body (glint.py, law of reflection). glint.optimise() places a narrow strip so its
+# mirror image runs along the left rim (rho 0.86-0.98) in every frame 279-432 ("A left
+# rim" of three candidates). It is seen by mirror rays only, so its keys never move the
+# room. Radiance is P / (pi * A) times the spread profile (both measured in Blender 5.2.5).
+# Keys: (frame, W) at 60 fps, smoothstep between them, flat at each key and constant
+# outside, like the round-4 glint; they hold the glint level on screen while the camera
+# closes in (a sub-pixel line at the hold, a resolved line at 432). Rendered in the local
+# check (closeup_render.py, AgX -1.05): grey peak about 125 at 288 for 0.23 W and 195 at
+# 432 for 0.065 W, linear in power and far from the AgX clip at scene value 12, hence
+# 0.50 W at the hold and 0.14 W from the glass on.
+BALL_RIM = dict(kelvin=3000.0, location=(2.722, 2.795, 1.156), direction=(0.831, -0.509, 0.225),
+                x_hint=(0.263, 0.002, -0.965), size=(0.773, 0.025), spread=81.4,
+                keys=((269, 0.10), (288, 0.50), (342, 0.14)))
+# Warm curvature gradient: glint.warm_pose(phi=212, rho=0.72, distance=0.9, size=(1.0, 0.45),
+# spread=60, tilt=-16). Mirrored at rho 0.65-0.80, phi 188-236 on the 432 disc, never in
+# the protected zones; peak radiance toward the ball 3.0 W/(m2 sr) (grey about 144 at 2.0).
+BALL_WARM = dict(kelvin=2700.0, energy=0.40, location=(2.616, 2.135, 0.841), direction=(0.848, -0.022, 0.529),
+                 x_hint=(0.53, 0.032, -0.847), size=(1.0, 0.45), spread=60.0)
+# The round-4 glint lit the crown around the ball too (8.9 W of 3000 K at 279): the same
+# place keeps that light, static and cooler, with the same luminous power, glossy off.
+NEEDLE_TIPS = dict(kelvin=6500.0, energy=5.3, location=(3.90, 1.55, 2.07), diameter=0.14, spread=180.0)
 SITE = dict(kelvin=2700.0, energy=130.0, cone=60.0, blend=0.9, radius=0.012,
             bulb_radius=0.03, bulb_strength=5.5, socket=(0.018, 0.055),
             cord_radius=0.0035, mount=(0.035, 0.02))
@@ -98,14 +143,6 @@ RELIEF_SIDE = dict(kelvin=2700.0, energy=120.0, location=(4.30, 5.00, 1.75), yaw
                    width=0.80, height=1.60, spread=60.0)
 TREE_RIM = dict(kelvin=3000.0, energy=330.0, location=(4.61, 3.61, 2.53),
                 target=(3.95, 2.70, 1.20), radius=0.12, cone=50.0, blend=0.85)   # right half of the crown
-# Round 5 · the close-up of the gold ball. The integrator's relief sits on the front of
-# the ball: no lamp may be mirrored into the central 55 % of the disc or the upper third
-# of the body. glint.optimise() places a narrow strip so that its mirror image runs along
-# the left rim (rho 0.86-0.98) in every frame 279-432 (candidate "A left rim"). Radiance
-# P / (pi * A) times the spread profile, both measured in Blender 5.2.5.
-BALL_RIM = dict(kelvin=3000.0, energy=0.065, location=(2.722, 2.795, 1.156),
-                direction=(0.831, -0.509, 0.225), x_hint=(0.263, 0.002, -0.965),
-                size=(0.773, 0.025), spread=81.4)
 MATERIALS = {
     "site_black": dict(base=(0.02, 0.02, 0.022), roughness=0.55),
     "site_bulb": dict(base=(0.9, 0.85, 0.75), roughness=0.2, kelvin=SITE["kelvin"],
@@ -235,14 +272,16 @@ def continuity(spec=None):
 def make_light(name, stages, kind, kelvin, energy, location, group, role, motivation,
                direction=None, target=None, x_hint=(1.0, 0.0, 0.0), size=None, spread=180.0,
                radius=None, cone=None, blend=None, glossy=True, shadow=True, transmission=False,
-               rgb=None, diffuse=True):
+               rgb=None, shape="RECTANGLE", keys=None, diffuse=True):
     """One light description. Angles in degrees; stored in radians like Blender.
 
     ``rgb`` overrides the Planckian colour (the evening sky is off the locus);
-    ``kelvin`` then records its correlated colour temperature. ``diffuse`` and
-    ``glossy`` are the Cycles ray visibilities that split what a lamp does: a lamp
-    with diffuse=False lights nothing and is only seen in mirrors; glossy=False
-    lights matte surfaces without a reflected image.
+    ``kelvin`` then records its correlated colour temperature. An area light may be a
+    ``DISK`` (size = (diameter, diameter)). ``keys`` are (frame, watts) pairs of an
+    animated power; ``energy`` then holds the power at the hold frame. ``diffuse`` and
+    ``glossy`` are the Cycles ray visibilities that split a lamp's work: diffuse=False
+    lights nothing and is only seen in mirrors; glossy=False lights matte surfaces
+    without a mirror image.
     """
     if target is not None:
         direction = _norm(tuple(t - s for s, t in zip(location, target)))
@@ -252,13 +291,33 @@ def make_light(name, stages, kind, kelvin, energy, location, group, role, motiva
                 direction=direction, x_hint=tuple(x_hint), quaternion=quaternion(direction, x_hint),
                 group=group, role=role, motivation=motivation, visible_glossy=glossy, use_shadow=shadow,
                 visible_transmission=transmission, visible_diffuse=diffuse)
+    if keys:
+        item["keys"] = tuple((int(f), float(w)) for f, w in sorted(keys))
     if kind == "AREA":
-        item.update(size=tuple(size), spread=math.radians(spread))
+        item.update(size=tuple(size), spread=math.radians(spread), shape=shape)
     else:
         item.update(radius=radius)
         if kind == "SPOT":
             item.update(spot_size=math.radians(cone), spot_blend=blend)
     return item
+
+
+def smoothstep(t):
+    t = min(max(t, 0.0), 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def energy_at(item, frame):
+    """Power of a light at a frame of the 60 fps timeline (1-432); static lights return energy."""
+    keys = item.get("keys")
+    if not keys:
+        return item["energy"]
+    if frame <= keys[0][0]:
+        return keys[0][1]
+    for (f0, w0), (f1, w1) in zip(keys, keys[1:]):
+        if frame <= f1:
+            return w0 + (w1 - w0) * smoothstep((frame - f0) / (f1 - f0))
+    return keys[-1][1]
 
 
 def light_configs(spec=None):
@@ -350,24 +409,48 @@ def light_configs(spec=None):
         target=FABRIC["target"], size=(FABRIC["width"], FABRIC["height"]), spread=FABRIC["spread"],
         glossy=False))
 
+    for key, name, role, motivation in (
+            (TREE_COLD, "08_tree_cold", "broad soft cold light on the crown",
+             "evening light from the right pane of the facade"),
+            (TREE_WARM, "08_tree_warm", "warmer narrow return toward the crown centre",
+             "the room's warm light coming back onto the branches")):
+        d = key["diameter"]
+        lights.append(make_light(
+            name, ("home",), "AREA", key["kelvin"], key["energy"], key["location"], "08_tree", role, motivation,
+            target=key["target"], size=(d, d), spread=key["spread"], glossy=False, shape="DISK"))
+
     lights.append(make_light(
-        "08_tree_key", ("home",), "SPOT", TREE_KEY["kelvin"], TREE_KEY["energy"], TREE_KEY["location"],
-        "08_warm", "light on the front of the crown", "ceiling spot toward the tree; not seen by mirror "
-        "rays, its image fell on the relief of the gold ball", target=TREE_KEY["target"],
-        radius=TREE_KEY["radius"], cone=TREE_KEY["cone"], blend=TREE_KEY["blend"], glossy=False))
+        "08_tree_floor", ("home",), "AREA", TREE_FLOOR["kelvin"], TREE_FLOOR["energy"], TREE_FLOOR["location"],
+        "08_tree", "warm return over the tree corner", "the room's warm light pooling on the floor and the "
+        "presents in front of the tree", target=TREE_FLOOR["target"], size=(TREE_FLOOR["width"], TREE_FLOOR["height"]),
+        spread=TREE_FLOOR["spread"], glossy=False))
+
+    d = NEEDLE_TIPS["diameter"]
+    lights.append(make_light(
+        "08_needle_tips", ("home",), "AREA", NEEDLE_TIPS["kelvin"], NEEDLE_TIPS["energy"], NEEDLE_TIPS["location"],
+        "08_tree", "cool light on the tips of the nearest needles", "the evening from the right pane reaching "
+        "the branches around the ball; static, so the room never pulses", target=tuple(c["hero"]["center"]),
+        size=(d, d), spread=NEEDLE_TIPS["spread"], glossy=False, shape="DISK"))
+
+    hold = dict(BALL_RIM["keys"]).get(288, BALL_RIM["keys"][-1][1])
+    lights.append(make_light(
+        "08_ball_rim", ("home",), "AREA", BALL_RIM["kelvin"], hold, BALL_RIM["location"], "08_mirror",
+        "narrow grazing reflection along the outer rim of the gold ball",
+        "strip softbox seen only by mirror rays; lights nothing in the room",
+        direction=BALL_RIM["direction"], x_hint=BALL_RIM["x_hint"], size=BALL_RIM["size"],
+        spread=BALL_RIM["spread"], keys=BALL_RIM["keys"], diffuse=False))
+    lights.append(make_light(
+        "08_ball_warm", ("home",), "AREA", BALL_WARM["kelvin"], BALL_WARM["energy"], BALL_WARM["location"],
+        "08_mirror", "warm gradient along the curvature of the gold ball",
+        "warm soft box seen only by mirror rays, tilted so the reflection brightens toward the rim",
+        direction=BALL_WARM["direction"], x_hint=BALL_WARM["x_hint"], size=BALL_WARM["size"],
+        spread=BALL_WARM["spread"], diffuse=False))
 
     lights.append(make_light(
         "08_tree_rim", ("home",), "SPOT", TREE_RIM["kelvin"], TREE_RIM["energy"],
-        TREE_RIM["location"], "08_warm", "back light on the branches",
+        TREE_RIM["location"], "08_tree", "back light on the branches",
         "light from the curtain side separating branches from the wall", target=TREE_RIM["target"],
         radius=TREE_RIM["radius"], cone=TREE_RIM["cone"], blend=TREE_RIM["blend"], glossy=False))
-
-    lights.append(make_light(
-        "08_ball_rim", ("home",), "AREA", BALL_RIM["kelvin"], BALL_RIM["energy"], BALL_RIM["location"],
-        "08_mirror", "narrow grazing reflection along the outer rim of the gold ball",
-        "strip softbox seen only by mirror rays; lights nothing in the room",
-        direction=BALL_RIM["direction"], x_hint=BALL_RIM["x_hint"], size=BALL_RIM["size"],
-        spread=BALL_RIM["spread"], diffuse=False))
     return lights
 
 
@@ -488,7 +571,7 @@ def build(ctx):
     stage = ctx["stage"]
     spec = ctx.get("spec")
     collection = ctx["collection"]
-    report = dict(stage=stage, objects=[], skipped=[], exposure=ctx.get("exposure"))
+    report = dict(stage=stage, objects=[], skipped=[], exposure=ctx.get("exposure"), animated=[])
     create_lights(bpy, collection, plan(stage, spec), report)
     for part in fixtures(stage, spec):
         mesh = bpy.data.meshes.new(part["name"])
@@ -512,8 +595,9 @@ def build(ctx):
 
 def create_lights(bpy, collection, items, report):
     """Light objects for plan items, linked to ``collection``. build() uses it for its own
-    plan; the local render check (closeup_render.py) uses it to compare plans through the
-    same code path. Returns the objects in plan order."""
+    plan; the local render check (closeup_render.py) compares plans through the same
+    code path. Returns the objects in plan order."""
+    report.setdefault("animated", [])
     made = []
     for item in items:
         light = bpy.data.lights.new(item["name"], item["type"])
@@ -521,7 +605,7 @@ def create_lights(bpy, collection, items, report):
         light.color = item["color"]
         light.use_shadow = item["use_shadow"]
         if item["type"] == "AREA":
-            light.shape = "RECTANGLE"
+            light.shape = item.get("shape", "RECTANGLE")
             light.size, light.size_y = item["size"]
             _optional(light, "spread", item["spread"], report["skipped"])
         else:
@@ -532,6 +616,18 @@ def create_lights(bpy, collection, items, report):
                 light.shadow_soft_size = item["radius"]
             else:
                 _optional(light, "radius", item["radius"], report["skipped"])
+        if item.get("keys"):
+            # One key per frame: exact power on every rendered frame, whatever the
+            # interpolation preferences; constant outside the keyed span.
+            if hasattr(light, "keyframe_insert"):
+                first, last = item["keys"][0][0], item["keys"][-1][0]
+                for frame in range(first, last + 1):
+                    light.energy = energy_at(item, frame)
+                    light.keyframe_insert(data_path="energy", frame=frame)
+                light.energy = item["energy"]
+                report["animated"].append(item["name"])
+            else:
+                report["skipped"].append("energy keys")
         obj = bpy.data.objects.new(item["name"], light)
         collection.objects.link(obj)
         obj.location = item["location"]

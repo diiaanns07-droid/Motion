@@ -554,7 +554,7 @@ def trajectory(item, frames=FRAMES):
     return out
 
 
-def report(plan_names=("r3", "r5")):
+def report(plan_names=("r3", "r4", "r5")):
     lines = ["## Round 5 · mirror images of the lamps on the gold ball (calculated, law of reflection)",
              f"Zones: core rho <= {CORE}, upper third y_n >= {UPPER:.3f}, rim band {BAND[0]}-{BAND[1]} below it. "
              "Solid angles in millisteradians as seen from the specular points; 'protected' is the lit share "
@@ -590,5 +590,132 @@ def report(plan_names=("r3", "r5")):
     return "\n".join(lines)
 
 
-if __name__ == "__main__":
+# ---------------------------------------------------------------- scoring a rendered PNG
+
+def disc_pixels(frame, width=None, height=None):
+    """[(px, py, rho, y_n)] for every pixel centre inside the ball, by the angular disc of Disc."""
+    width, height = width or check.WIDTH, height or check.HEIGHT
+    disc = Disc(frame)
+    k = width / check.WIDTH
+    cx, cy = disc.centre_px[0] * k, disc.centre_px[1] * k
+    reach = disc.radius_px * k * 1.08 + 2
+    eye, forward, right, up, shift, lens = check.camera_any(frame)
+    s = check.CAM["sensor"] / lens
+    out = []
+    for py in range(max(0, int(cy - reach)), min(height, int(cy + reach) + 1)):
+        for px in range(max(0, int(cx - reach)), min(width, int(cx + reach) + 1)):
+            u, v = (px + 0.5) / width, (py + 0.5) / height
+            d = unit(tuple(f + s * ((u - 0.5 + shift) * r + (0.5 - v) * w * height / width)
+                           for f, r, w in zip(forward, right, up)))
+            a = math.acos(max(-1.0, min(1.0, dot(d, disc.w))))
+            rho = a / disc.alpha
+            if rho > 1.0:
+                continue
+            t = sub(d, scale(disc.w, dot(d, disc.w)))
+            n = math.sqrt(dot(t, t))
+            yn = rho * dot(t, disc.ey) / n if n > 1e-15 else 0.0
+            out.append((px, py, rho, yn))
+    return out
+
+
+def score_png(path, frame):
+    """Round-5 measures of a rendered frame (8-bit PNG, any 16:9 size): centre and upper
+    medians, clipped share in the ball mask and in the protected zones, brightest rim-band
+    pixels (the glint) and their centroid. Grey uses the ITU-R 601 weights of --score."""
+    width, height, rows = check.read_png(path)
+    pix = disc_pixels(frame, width, height)
+    grey = {(px, py): check.grey(rows[py][px]) for px, py, _, _ in pix}
+    ball = [grey[(px, py)] for px, py, _, _ in pix]
+    core = [grey[(px, py)] for px, py, rho, yn in pix if rho <= CORE]
+    upper = [grey[(px, py)] for px, py, rho, yn in pix if yn >= UPPER]
+    prot = [grey[(px, py)] for px, py, rho, yn in pix if rho <= CORE or yn >= UPPER]
+    band = [(px, py, rho, yn) for px, py, rho, yn in pix if BAND[0] <= rho <= 1.0 and yn < UPPER]
+    med = lambda v: sorted(v)[len(v) // 2] if v else None
+    out = dict(frame=frame, ball_px=len(ball), centre_median=med(core), upper_median=med(upper),
+               ball_median=med(ball), ball_clipped=sum(g >= 250 for g in ball) / max(1, len(ball)),
+               protected_clipped=sum(g >= 250 for g in prot) / max(1, len(prot)),
+               peak=max(ball) if ball else None)
+    if band:
+        values = sorted(grey[(px, py)] for px, py, _, _ in band)
+        top = values[int(0.97 * (len(values) - 1))]
+        hot = [(px, py, rho, yn) for px, py, rho, yn in band if grey[(px, py)] >= max(top, 1)]
+        if hot:
+            out["glint_px"] = (sum(h[0] + 0.5 for h in hot) / len(hot), sum(h[1] + 0.5 for h in hot) / len(hot))
+            out["glint_rho"] = sum(h[2] for h in hot) / len(hot)
+            out["glint_peak"] = max(grey[(h[0], h[1])] for h in hot)
+    return out
+
+
+def round5_commands(out="build/round5-08", seed=None):
+    """Commands for the coordinator's assembly (core/proof.py of main), then the scores."""
+    seed = SPEC.get("seed", 1729) if seed is None else seed
+    base = ("blender -b --factory-startup --disable-autoexec --python-exit-code 1 -P core/proof.py -- "
+            "--device CPU --units 5 6 7 8 9 --width 960 --samples 8")
+    expr = f'"import bpy; bpy.context.scene.cycles.seed = {seed}"'
+    render = "blender -b --factory-startup --disable-autoexec --python-exit-code 1"
+    late = (342, 343, 352, 372, 384, 408, 432)
+    return [
+        f"{base} --frames 279 288 --out {out} --save --skip-render",
+        f"{base} --closeup --frames {' '.join(map(str, late))} --out {out} --save --skip-render",
+        f"{render} {out}/home.blend --python-expr {expr} -o //seed{seed}/#### -F PNG -f 279 -f 288",
+        f"{render} {out}/closeup.blend --python-expr {expr} -o //seed{seed}/#### -F PNG " +
+        " ".join(f"-f {f}" for f in late),
+        f"python units/08-light/glint.py --score " + " ".join(f"{out}/seed{seed}/{f:04d}.png" for f in FRAMES),
+    ]
+
+
+def main(argv):
+    if argv[:1] == ["--score"]:
+        for path in argv[1:]:
+            digits = "".join(ch for ch in Path(path).stem if ch.isdigit())
+            res = score_png(path, int(digits))
+            print(path + ": " + ", ".join(f"{k} {v:.3f}" if isinstance(v, float) else f"{k} {v}"
+                                          for k, v in res.items()))
+        return 0
+    if argv[:1] == ["--commands"]:
+        print("\n".join(round5_commands()))
+        return 0
     print(report())
+    print("")
+    print("## Round 5 · predicted rim glint centre per frame (calculated, 960x540)")
+    rim = {i["name"]: i for i in light.plan("home", SPEC)}["08_ball_rim"]
+    for f, px, py, rho, phi in trajectory(rim):
+        print(f"- {f}: ({px:.1f}, {py:.1f}) px, rho {rho:.3f}, phi {phi:.0f}°, power {light.energy_at(rim, f):.3f} W")
+    print("")
+    print("## Round 5 · commands for the assembly")
+    for c in round5_commands():
+        print(f"- `{c}`")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+
+
+# ---------------------------------------------------------------- the warm curvature gradient
+
+def warm_pose(phi=210.0, rho=0.72, distance=0.9, size=(0.45, 0.45), spread=50.0, tilt=-12.0, frame=RIM_FRAME):
+    """Centre, emission direction and long axis of a warm panel mirrored at (rho, phi).
+
+    The panel faces the ball, then turns by ``tilt`` degrees about its rim-wise axis; with
+    a soft-box spread the edge mirrored nearer the rim faces the ball more squarely, so the
+    reflection brightens toward the rim: a gradient that follows the curvature."""
+    xn, yn = rho * math.cos(math.radians(phi)), rho * math.sin(math.radians(phi))
+    centre, direction, axis = rim_pose(frame, xn, yn, distance)
+    radial = cross(direction, axis)
+    a = math.radians(tilt)
+    turned = unit(add(scale(direction, math.cos(a)), scale(radial, math.sin(a))))
+    axis = unit(sub(axis, scale(turned, dot(axis, turned))))
+    return centre, turned, axis
+
+
+def gradient(fp, split=None):
+    """Mean emission of the inner and outer halves of a footprint (by rho), lit patches only."""
+    rows = [r for r in fp["rows"] if not r[7] and r[6] > 0]
+    if not rows:
+        return None
+    rhos = sorted(r[2] for r in rows)
+    split = split if split is not None else rhos[len(rhos) // 2]
+    inner = [r[6] for r in rows if r[2] < split]
+    outer = [r[6] for r in rows if r[2] >= split]
+    return (sum(inner) / len(inner) if inner else 0.0, sum(outer) / len(outer) if outer else 0.0)
