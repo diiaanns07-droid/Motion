@@ -329,9 +329,9 @@ export function sceneDepth(shot, u, v) {
 
 // ---------------------------------------------------------------- проекционная сетка
 
-/** Сетка: дальний план, земля и грани. Каждая вершина — настоящая точка относительно камеры,
- *  её текстурная координата — проекция исходной позой. Поэтому при нулевой позе сетка
- *  возвращает исходные пиксели, а при сдвиге каждая грань остаётся плоской. */
+/** Сетка: дальний план, земля и грани. Каждая вершина — настоящая точка относительно камеры.
+ *  Сетка решает видимость и даёт глубину; uv вершин (проекция исходной позой) нужны только
+ *  проверкам, шейдер считает точку фото по пикселю (sourceAt). */
 function buildMesh(scene, b, refW, refH) {
   const positions = [];
   const uvs = [];
@@ -715,7 +715,7 @@ export function projectView(point, state) {
   return [(q[0] - state.L) * state.scale, (q[1] - state.T) * state.scale, q[2]];
 }
 
-/** Униформы шейдера: общая формула для GPU и проверок на процессоре. */
+/** Униформы шейдеров: общая формула для GPU и проверок на процессоре. */
 export function viewUniforms(shot, st) {
   const b = shot.basis;
   return {
@@ -727,7 +727,22 @@ export function viewUniforms(shot, st) {
     roll: b.roll,
     window: [st.L, st.T, st.Wv, st.Hv],
     depth: [(GL_FAR + GL_NEAR) / (GL_FAR - GL_NEAR), (-2 * GL_FAR * GL_NEAR) / (GL_FAR - GL_NEAR)],
+    canvas: [st.width, st.height],
+    frame: [shot.refW, shot.refH],
+    zoom: st.z,
+    shift: b.focal * st.tx,
   };
+}
+
+/** Точка фотографии для пикселя холста (x, y от верхнего левого угла, центр пикселя) и обратной
+ *  глубины видимой поверхности inv = 1/d — зеркало фрагментного шейдера. Камера сдвинута вдоль R
+ *  на tx и увеличена в z раз вокруг главной точки, поэтому
+ *  u₀ = 640 + (u′ − 640)/z + f·tx/d,  v₀ = horizon + (v′ − horizon)/z + roll·f·tx/d. */
+export function sourceAt(x, y, inv, g) {
+  const u = g.window[0] + (x * g.window[2]) / g.canvas[0];
+  const v = g.window[1] + (y * g.window[3]) / g.canvas[1];
+  const parallax = g.shift * inv;
+  return [U0 + (u - U0) / g.zoom + parallax, g.horizon + (v - g.horizon) / g.zoom + g.roll * parallax];
 }
 
 /** Клип-координаты вершины (положение относительно камеры) — зеркало вершинного шейдера. */
@@ -758,7 +773,6 @@ uniform float uEye;
 uniform float uCenter;
 uniform vec4 uWindow;
 uniform vec2 uDepth;
-varying vec3 vTex;
 void main() {
   vec2 rel = position.xy - uOrigin;
   float d = dot(rel, uForward);
@@ -766,22 +780,31 @@ void main() {
   float lift = (uEye - position.z) + uRoll * side;
   float x = (2.0 * (uCenter - uWindow.x) / uWindow.z - 1.0) * d + 2.0 * uFocal * side / uWindow.z;
   float y = (1.0 - 2.0 * (uHorizon - uWindow.y) / uWindow.w) * d - 2.0 * uFocal * lift / uWindow.w;
-  float base = dot(position.xy, uForward);
-  vTex = vec3(uv * base, base);
   gl_Position = vec4(x, y, uDepth.x * d + uDepth.y, d);
 }
 `;
 
-// Проективное текстурирование: uv — проекция исходной позой, она нелинейна по точке грани.
-// Поэтому интерполируются uv·d₀ и d₀ (глубина в исходной позе), а деление идёт во фрагменте:
-// так координата точна внутри любой плоской грани при любой позе, без «плывущей» текстуры.
-// Фотография уже отображаемая: без декодирования, тонмаппинга и перекодирования цвет проходит
-// бит в бит.
+// Точка фотографии считается из положения пикселя, а не интерполируется: сетка решает, какая
+// поверхность видна, и даёт её обратную глубину gl_FragCoord.w = 1/d. Для сдвига вдоль R и zoom
+// вокруг главной точки формула точна для любой точки любой грани, поэтому текстура не «плывёт»,
+// а в нулевой позе каждый пиксель попадает ровно в центр своего текселя — бит в бит на любом GPU.
+// Фотография уже отображаемая: без декодирования, тонмаппинга и перекодирования.
 export const FRAGMENT_SHADER = /* glsl */ `
 uniform sampler2D uMap;
-varying vec3 vTex;
+uniform vec4 uWindow;
+uniform vec2 uCanvas;
+uniform vec2 uFrame;
+uniform float uZoom;
+uniform float uShift;
+uniform float uHorizon;
+uniform float uRoll;
+uniform float uCenter;
 void main() {
-  gl_FragColor = vec4(texture2D(uMap, vTex.xy / vTex.z).rgb, 1.0);
+  float u = uWindow.x + gl_FragCoord.x * uWindow.z / uCanvas.x;
+  float v = uWindow.y + (uCanvas.y - gl_FragCoord.y) * uWindow.w / uCanvas.y;
+  float parallax = uShift * gl_FragCoord.w;
+  vec2 src = vec2(uCenter + (u - uCenter) / uZoom + parallax, uHorizon + (v - uHorizon) / uZoom + uRoll * parallax);
+  gl_FragColor = vec4(texture2D(uMap, src / uFrame).rgb, 1.0);
 }
 `;
 
@@ -835,7 +858,6 @@ function createGL(THREE, canvas, { antialias, clearColor, preserveDrawingBuffer 
   function add(shot) {
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.BufferAttribute(shot.mesh.positions, 3));
-    geometry.setAttribute("uv", new THREE.BufferAttribute(shot.mesh.uvs, 2));
     geometry.setIndex(new THREE.BufferAttribute(shot.mesh.indices, 1));
     const map = texture(shot.image);
     const material = new THREE.ShaderMaterial({
@@ -850,6 +872,10 @@ function createGL(THREE, canvas, { antialias, clearColor, preserveDrawingBuffer 
         uCenter: { value: U0 },
         uWindow: { value: [0, 0, shot.refW, shot.refH] },
         uDepth: { value: [1, 0] },
+        uCanvas: { value: [shot.refW, shot.refH] },
+        uFrame: { value: [shot.refW, shot.refH] },
+        uZoom: { value: 1 },
+        uShift: { value: 0 },
         uMap: { value: map },
       },
       vertexShader: VERTEX_SHADER,
@@ -893,6 +919,9 @@ function createGL(THREE, canvas, { antialias, clearColor, preserveDrawingBuffer 
       u.uFocal.value = g.focal;
       u.uWindow.value = g.window;
       u.uDepth.value = g.depth;
+      u.uCanvas.value = g.canvas;
+      u.uZoom.value = g.zoom;
+      u.uShift.value = g.shift;
       if (!scissor) {
         renderer.setScissorTest(false);
         renderer.render(scene, camera);

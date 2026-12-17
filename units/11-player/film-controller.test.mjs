@@ -59,10 +59,12 @@ class FakeVideo extends EventTarget {
   }
   addEventListener(type, fn, o) { this.listeners += 1; super.addEventListener(type, fn, o); }
   removeEventListener(type, fn, o) { this.listeners -= 1; super.removeEventListener(type, fn, o); }
-  finishSeek() {
+  /** paintFirst: кадр уходит композитору раньше события seeked — так ведёт себя Chrome. */
+  finishSeek({ paintFirst = false } = {}) {
     if (!this.seeking) return false;
     this.seeking = false;
     this.decoded = Math.floor(this.time * this.fps + 1e-6);
+    if (paintFirst) this.paint();
     this.dispatchEvent(new Event("seeked"));
     return true;
   }
@@ -236,7 +238,7 @@ test("дефект: поздний seeked — старый планировщи�
   v1.lateSeeked();
   assert.deepEqual(reports.map((e) => [e.type, e.token]), [["presented", 1]], "поздний seeked не подтверждает 200");
   assert.equal(v1.shown + 1, 100);
-  assert.equal(s.stats.stale, 1, "поздний seeked учтён как устаревший");
+  assert.equal(s.stats.stale, 2, "отброшены поздний seeked и показ прежнего кадра 100");
   v1.finishSeek();
   v1.paint();
   assert.deepEqual(reports.map((e) => [e.type, e.token, e.mediaFrame + 1]), [["presented", 1, 300], ["presented", 3, 200]]);
@@ -583,4 +585,46 @@ test("модуль контроллера автономен: нет сети, D
   for (const bad of ["fetch(", "XMLHttpRequest", "document.", "window.", "requestAnimationFrame", "import(", "localStorage", "WebSocket"]) {
     assert.equal(src.includes(bad), false, bad);
   }
+});
+
+test("Chrome: кадр показан раньше seeked — подтверждение без зависания и без лишних таймеров", async () => {
+  const R = rig();
+  const p = R.ctl.request(14, { direct: true });
+  R.film.finishSeek({ paintFirst: true });
+  assert.equal(R.ctl.view.still, null, "обратный вызов кадра взведён с момента seek: показ не пропущен");
+  const r = await p;
+  assert.equal(r.ok, true);
+  assert.equal(R.film.shown + 1, 289);
+  assert.equal(R.timers.pending, 0);
+  // Серия переходов в том же порядке событий.
+  for (const t of [5, 15.5, 6.25, 14]) {
+    const q = R.ctl.request(t, { direct: t === 14 });
+    R.film.finishSeek({ paintFirst: true });
+    assert.equal(R.ctl.view.frame, filmAt(t).frame, `t=${t}`);
+    assert.equal((await q).ok, true, `t=${t}`);
+  }
+  assert.equal(R.violations, 0);
+});
+
+test("чужой seek между требованиями: кадр не подтверждается по устаревшему знанию о показанном", () => {
+  const R = rig();
+  R.ctl.request(6);
+  R.film.finishSeek();
+  R.film.paint();
+  const known = R.film.shown;
+  // Видео сдвинул кто-то другой (например, прежний плеер на том же элементе), адаптер этого не видел.
+  R.film.currentTime = 7.5;
+  R.film.finishSeek();
+  R.film.paint();
+  assert.notEqual(R.film.shown, known);
+  R.ctl.request(14, { direct: true });
+  R.ctl.request(6); // назад к кадру, который адаптер считал показанным
+  R.film.finishSeek(); // seek к 289 закончился, сразу уходит seek к 6 с
+  R.film.finishSeek(); // seeked для 6 с пришёл раньше показа
+  assert.equal(R.violations, 0, "до показа кадр 6 с не объявлен");
+  assert.equal(R.ctl.view.still, "14", "до показа экран закрыт стоп-кадром");
+  R.film.paint();
+  assert.equal(R.ctl.view.frame, filmAt(6).frame);
+  assert.equal(R.film.shown + 1, filmAt(6).sourceFrame);
+  assert.equal(R.violations, 0);
 });

@@ -86,63 +86,47 @@ export function videoSurface(video, { fps = 60, useVideoFrameCallback = true } =
   };
 
   function confirm(k, via) {
-    clearWatch();
     shown = k;
     const t = target;
-    if (!t || t.k !== k) return;
+    if (!t || t.k !== k || t.done) return;
+    t.done = true;
+    clearWatch();
     stats.confirmed += 1;
     if (report) report({ type: "presented", token: t.token, mediaFrame: k, via });
   }
 
+  // Обратный вызов кадра взведён всё время, пока цель не подтверждена: Chrome отдаёт кадр
+  // композитору раньше события seeked, и вызов, поставленный после seeked, этот кадр пропустит.
+  const arm = () => {
+    if (rvfc && !handle) handle = video.requestVideoFrameCallback(onFrame);
+  };
+
   function issue() {
-    cancelFrame();
     const t = target;
     flight = { k: t.k };
-    shown = -1; // декодер покажет новый кадр, которого мы можем не увидеть: прежнее знание сбрасывается
+    shown = -1; // декодер покажет новый кадр: прежнее знание сбрасывается
     stats.seeks += 1;
     stats.inFlight = 1;
     stats.maxInFlight = Math.max(stats.maxInFlight, 1);
+    arm();
     // Повтор слегка сдвигает время внутри того же кадра, чтобы декодер начал заново.
     const nudge = t.attempts ? ((t.attempts % 2 ? 1 : -1) * 0.25) / rate : 0;
     video.currentTime = seekTime(t.k) + nudge;
     armWatch();
   }
 
-  function awaitPaint(landed) {
-    if (landed === shown) {
-      confirm(landed, "same-frame"); // кадр уже на экране: нового кадра не будет
-      return;
-    }
-    if (rvfc) {
-      handle = video.requestVideoFrameCallback(onFrame);
-      armWatch();
-      return;
-    }
-    if (video.readyState >= 2) confirm(landed, "seeked");
-    else armWatch();
-  }
-
   function onFrame(now, meta) {
     handle = 0;
     const k = indexAtPts(meta && Number.isFinite(meta.mediaTime) ? meta.mediaTime : video.currentTime);
-    if (!target) {
-      shown = k;
-      return;
-    }
+    shown = k;
+    if (!target || target.done) return;
     if (k === target.k) {
       confirm(k, "rvfc");
       return;
     }
-    // Кадр, показанный до нашего seek: подтверждением он не считается.
-    shown = k;
+    // Кадр прежнего seek: подтверждением он не считается, ждём следующий.
     stats.stale += 1;
-    if (flight || video.seeking) return;
-    if (indexAtTime(video.currentTime) === target.k) {
-      handle = video.requestVideoFrameCallback(onFrame);
-      armWatch();
-    } else {
-      issue();
-    }
+    arm();
   }
 
   function onSeeked() {
@@ -154,18 +138,30 @@ export function videoSurface(video, { fps = 60, useVideoFrameCallback = true } =
     const landed = indexAtTime(video.currentTime);
     flight = null;
     stats.inFlight = 0;
-    clearWatch();
-    if (!target) return;
+    if (!target || target.done) {
+      clearWatch();
+      return;
+    }
     if (landed !== target.k) {
       issue(); // за время seek цель сменилась: побеждает последняя
       return;
     }
-    awaitPaint(landed);
+    if (shown === landed) {
+      confirm(landed, "rvfc"); // кадр уже показан до события seeked
+      return;
+    }
+    if (!rvfc) {
+      if (video.readyState >= 2) confirm(landed, "seeked");
+      else armWatch();
+      return;
+    }
+    arm();
+    armWatch();
   }
 
   function onStall() {
     watch = null;
-    if (!target || !env) return;
+    if (!target || target.done || !env) return;
     stats.stalls += 1;
     if (target.attempts < env.retries) {
       // Ни seeked, ни нужного кадра: тот же кадр запрашивается заново, счёт ведётся на цель.
@@ -202,9 +198,9 @@ export function videoSurface(video, { fps = 60, useVideoFrameCallback = true } =
       target = { token: req.token, k, attempts: 0 };
       if (flight) {
         stats.coalesced += 1; // seek в работе: по seeked возьмём последнюю цель
+        arm();
         return;
       }
-      cancelFrame();
       clearWatch();
       if (!video.paused) shown = -1;
       if (!video.seeking && shown === k && indexAtTime(video.currentTime) === k) {

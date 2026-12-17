@@ -5,12 +5,16 @@
 // тест глубины, билинейная выборка), и сравнивается с этой фотографией.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import {
   EYE_HEIGHT, FILM, filmAt, projectPoint, facadeDepth, sceneDepth, cityShot, planShot, shotState,
-  projectView, viewUniforms, clipOf, createCityView, VERTEX_SHADER, FRAGMENT_SHADER,
+  projectView, viewUniforms, sourceAt, clipOf, createCityView, VERTEX_SHADER, FRAGMENT_SHADER,
 } from "./city-view.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -107,11 +111,12 @@ export function photo(district, camera, width = 320, height = 180) {
 // ---------------------------------------------------------------- программная растеризация
 
 /** Растеризация сетки так, как это делает GPU: клип-координаты из clipOf (зеркало вершинного
- *  шейдера), центры пикселей, перспективно-корректная интерполяция varying vTex = (uv·d₀, d₀) и
- *  деление во фрагменте, ближайшая глубина, билинейная выборка с центрами текселей. Пустые
- *  пиксели помечаются — это «фон на краю». affine = true воспроизводит прежнюю ошибку: uv
- *  интерполируются как есть, без деления. */
-export function rasterize(mesh, uniforms, width, height, image, { affine = false } = {}) {
+ *  шейдера), центры пикселей, ближайшая глубина, gl_FragCoord.w = 1/d линейно по экрану, точка фото
+ *  из sourceAt (зеркало фрагментного шейдера), билинейная выборка с центрами текселей. Пустые
+ *  пиксели помечаются — это «фон на краю». Для сравнения «до»: affine = true — uv вершин
+ *  перспективно-корректно без деления на d₀ (первая версия), projective = true — (uv·d₀, d₀)
+ *  с делением (вторая версия; на GPU её точность упирается в интерполяцию varying). */
+export function rasterize(mesh, uniforms, width, height, image, { affine = false, projective = false } = {}) {
   const n = mesh.positions.length / 3;
   const sx = new Float64Array(n);
   const sy = new Float64Array(n);
@@ -154,12 +159,18 @@ export function rasterize(mesh, uniforms, width, height, image, { affine = false
         const p = y * width + x;
         if (d >= depth[p]) continue;
         depth[p] = d;
-        const ka = w0 / sw[a];
-        const kb = w1 / sw[b];
-        const kc = w2 / sw[c];
-        const q = ka * tq[a] + kb * tq[b] + kc * tq[c];
-        U[p] = (ka * mesh.uvs[2 * a] * tq[a] + kb * mesh.uvs[2 * b] * tq[b] + kc * mesh.uvs[2 * c] * tq[c]) / q;
-        V[p] = (ka * mesh.uvs[2 * a + 1] * tq[a] + kb * mesh.uvs[2 * b + 1] * tq[b] + kc * mesh.uvs[2 * c + 1] * tq[c]) / q;
+        if (affine || projective) {
+          const ka = w0 / sw[a];
+          const kb = w1 / sw[b];
+          const kc = w2 / sw[c];
+          const q = ka * tq[a] + kb * tq[b] + kc * tq[c];
+          U[p] = (ka * mesh.uvs[2 * a] * tq[a] + kb * mesh.uvs[2 * b] * tq[b] + kc * mesh.uvs[2 * c] * tq[c]) / q;
+          V[p] = (ka * mesh.uvs[2 * a + 1] * tq[a] + kb * mesh.uvs[2 * b + 1] * tq[b] + kc * mesh.uvs[2 * c + 1] * tq[c]) / q;
+        } else {
+          const src = sourceAt(px, py, iw, uniforms);
+          U[p] = src[0] / uniforms.frame[0];
+          V[p] = src[1] / uniforms.frame[1];
+        }
         tri[p] = t / 3;
       }
     }
@@ -391,9 +402,12 @@ test("модуль ракурса автономен: нет сети, DOM и ц
   for (const bad of ["fetch(", "XMLHttpRequest", "document.", "window.", "requestAnimationFrame", "setAnimationLoop", "import(", "localStorage", "WebSocket", "http:", "https:"]) {
     assert.equal(src.includes(bad), false, bad);
   }
-  assert.ok(FRAGMENT_SHADER.includes("texture2D(uMap, vTex.xy / vTex.z).rgb, 1.0)"), "проективная выборка без перекраски");
-  assert.ok(VERTEX_SHADER.includes("vTex = vec3(uv * base, base)"), "uv·d₀ и d₀");
+  assert.ok(FRAGMENT_SHADER.includes("gl_FragColor = vec4(texture2D(uMap, src / uFrame).rgb, 1.0);"), "выборка без перекраски");
+  assert.ok(FRAGMENT_SHADER.includes("float parallax = uShift * gl_FragCoord.w;"), "параллакс через 1/d видимой поверхности");
   assert.ok(VERTEX_SHADER.includes("gl_Position = vec4(x, y, uDepth.x * d + uDepth.y, d)"), "w = d");
+  for (const name of ["position", "normal", "uv", "modelViewMatrix", "cameraPosition"]) {
+    assert.ok(!new RegExp(`uniform\\s+\\w+\\s+${name}\\s*;`).test(VERTEX_SHADER + FRAGMENT_SHADER), `зарезервированное имя ${name}`);
+  }
 });
 
 // ================================================================ движение ракурса
@@ -1041,4 +1055,373 @@ test("createCityView: контроллер и ракурс вместе — по
   assert.equal(view.info.t, 20);
   ctl.dispose();
   view.dispose();
+});
+
+// ================================================================ Chromium (MOTION_BROWSER=1)
+// Настоящий Three.js не входит в репозиторий и не скачивается тестом: путь к локальной копии
+// three.module.js (рядом three.core.js) передаётся через MOTION_THREE. Сеть страницы закрыта:
+// любой запрос не к 127.0.0.1 прерывается и считается.
+
+const BROWSER = process.env.MOTION_BROWSER === "1";
+const THREE_PATH = process.env.MOTION_THREE || "";
+const BROWSER_SKIP = !BROWSER ? "включается MOTION_BROWSER=1 MOTION_THREE=<путь к three.module.js>"
+  : !THREE_PATH || !existsSync(THREE_PATH) ? "нет локальной копии Three.js: MOTION_THREE=<путь к three.module.js>" : false;
+
+/** Кадр тестового видео 160×90: номер кадра источника 9 битами в блоках 16×16. */
+function markerFrame(n) {
+  const W = 160;
+  const H = 90;
+  const buf = Buffer.alloc(W * H * 3, 40);
+  for (let b = 0; b < 9; b += 1) {
+    const on = (n >> (8 - b)) & 1;
+    for (let y = 8; y < 24; y += 1) for (let x = 0; x < 16; x += 1) buf.fill(on ? 255 : 0, ((y * W) + 4 + b * 17 + x) * 3, ((y * W) + 4 + b * 17 + x) * 3 + 3);
+  }
+  return buf;
+}
+
+function makeMarkerVideo(dir, name, frames) {
+  const out = path.join(dir, name);
+  const run = spawnSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb24",
+    "-s", "160x90", "-r", "60", "-i", "pipe:0", "-c:v", "libx264", "-crf", "12", "-preset", "fast", "-g", "8", "-bf", "0",
+    "-pix_fmt", "yuv420p", "-movflags", "+faststart", out], {
+    input: Buffer.concat(Array.from({ length: frames }, (_, i) => markerFrame(i + 1))),
+    maxBuffer: 1 << 28,
+  });
+  return run.status === 0 ? out : null;
+}
+
+const PAGE = `<!doctype html><html><head><meta charset="utf-8">
+<style>html,body{margin:0;height:100%;background:#202020;overflow:hidden}canvas,video{position:fixed;inset:0;width:100vw;height:100vh}</style>
+</head><body><canvas id="city"></canvas><video id="film" muted playsinline preload="auto" src="/film.mp4"></video>
+<video id="room" muted playsinline preload="auto" src="/room.mp4"></video>
+<script type="module">
+import * as THREE from "/three/three.module.js";
+import { createCityView, filmAt } from "/unit/city-view.mjs";
+import { createFilmController, videoSurface, viewSurface } from "/unit/film-controller.mjs";
+const errors = [];
+addEventListener("error", (e) => errors.push(String(e.message)));
+const within = (promise, ms, label) => Promise.race([promise, new Promise((_, no) => setTimeout(() => no(new Error("нет события: " + label)), ms))]);
+const tick = (ms = 0) => new Promise((res) => setTimeout(res, ms));
+const photos = await Promise.all([0, 1].map(async (i) => new Uint8Array(await (await fetch("/photo/" + i)).arrayBuffer())));
+const geometry = await (await fetch("/district.json")).json();
+let canvas = document.getElementById("city");
+let view = null;
+let last = null;
+const asImage = (bytes, source) => {
+  const img = { width: 1280, height: 720, data: bytes };
+  if (source !== "canvas") return img;
+  const c = document.createElement("canvas");
+  c.width = 1280; c.height = 720;
+  c.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer), 1280, 720), 0, 0);
+  return c;
+};
+window.harness = {
+  errors,
+  three: THREE.REVISION,
+  setup(opts = {}) {
+    if (view) view.dispose();
+    const fresh = document.createElement("canvas");
+    fresh.id = "city";
+    canvas.replaceWith(fresh);
+    canvas = fresh;
+    view = createCityView({ canvas, THREE, geometry, images: photos.map((b) => asImage(b, opts.source)), clearColor: 0xff00ff,
+      antialias: opts.antialias !== false, reducedMotion: Boolean(opts.reducedMotion), match: opts.match || null });
+    const r = view.resize(innerWidth, innerHeight, devicePixelRatio);
+    return { mode: view.info.mode, width: canvas.width, height: canvas.height, r };
+  },
+  frame(t, compare = false) {
+    const t0 = performance.now();
+    const r = view.seek(t);
+    const t1 = performance.now();
+    const gl = canvas.getContext("webgl2");
+    const w = canvas.width, h = canvas.height;
+    const px = new Uint8Array(w * h * 4);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    const t2 = performance.now();
+    let magenta = 0, diff = 0, wrong = 0;
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const o = ((h - 1 - y) * w + x) * 4;
+        if (px[o] === 255 && px[o + 1] === 0 && px[o + 2] === 255) magenta += 1;
+        if (compare) {
+          const q = (y * 1280 + x) * 4, cam = r.camera || 0;
+          let e = 0;
+          for (let c = 0; c < 3; c += 1) e = Math.max(e, Math.abs(px[o + c] - photos[cam][q + c]));
+          diff = Math.max(diff, e);
+          if (e) wrong += 1;
+        }
+      }
+    }
+    last = { px, w, h };
+    return { ok: r.ok, rendered: r.rendered, reason: r.reason || null, camera: r.camera, zoom: r.zoom, lateral: r.lateral, magenta, diff, wrong, seekMs: t1 - t0, syncMs: t2 - t0 };
+  },
+  pixels() {
+    const { px, w, h } = last;
+    const rows = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y += 1) rows.set(px.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4);
+    let s = "";
+    for (let i = 0; i < rows.length; i += 32768) s += String.fromCharCode.apply(null, rows.subarray(i, i + 32768));
+    return { w, h, b64: btoa(s) };
+  },
+  async loseRestore(t) {
+    const gl = canvas.getContext("webgl2");
+    const ext = gl.getExtension("WEBGL_lose_context");
+    const events = [];
+    view.subscribe((e) => events.push(e.type));
+    view.seek(t);
+    const lostSeen = new Promise((res) => canvas.addEventListener("webglcontextlost", res, { once: true }));
+    ext.loseContext();
+    await within(lostSeen, 5000, "webglcontextlost");
+    const during = view.seek(t);
+    // restoreContext разрешён только после завершения рассылки события потери.
+    await tick(50);
+    const restored = new Promise((res) => canvas.addEventListener("webglcontextrestored", () => setTimeout(res, 0), { once: true }));
+    ext.restoreContext();
+    await within(restored, 5000, "webglcontextrestored");
+    const after = this.frame(t, true);
+    return { events, during: [during.ok, during.reason], after };
+  },
+  async controller(seed) {
+    const film = document.getElementById("film"), room = document.getElementById("room");
+    for (const v of [film, room]) if (v.readyState < 2) await within(new Promise((res) => v.addEventListener("loadeddata", res, { once: true })), 20000, "loadeddata");
+    const probe = document.createElement("canvas");
+    probe.width = 160; probe.height = 90;
+    const pc = probe.getContext("2d", { willReadFrequently: true });
+    const decode = (v) => {
+      pc.drawImage(v, 0, 0, 160, 90);
+      const d = pc.getImageData(0, 0, 160, 90).data;
+      let n = 0;
+      for (let b = 0; b < 9; b += 1) n = n * 2 + (d[(16 * 160 + 4 + b * 17 + 8) * 4] > 128 ? 1 : 0);
+      return n;
+    };
+    let active = 0, maxActive = 0;
+    document.addEventListener("seeking", () => { active += 1; maxActive = Math.max(maxActive, active); }, true);
+    document.addEventListener("seeked", () => { active = Math.max(0, active - 1); }, true);
+    const shows = [];
+    const trail = [];
+    let bad = 0;
+    let stillSince = null;
+    const stillTimes = [];
+    const ctl = createFilmController({
+      surfaces: { film: videoSurface(film), room: videoSurface(room), city: viewSurface(view) },
+      onView: (v) => {
+        trail.push(v.still);
+        film.style.visibility = v.surface === "film" && !v.still ? "visible" : "hidden";
+        room.style.visibility = v.surface === "room" && !v.still ? "visible" : "hidden";
+        canvas.style.visibility = v.surface === "city" && !v.still ? "visible" : "hidden";
+        if (v.still && stillSince === null) stillSince = performance.now();
+        if (!v.still && stillSince !== null) { stillTimes.push(performance.now() - stillSince); stillSince = null; }
+        if (!v.still && (v.surface === "film" || v.surface === "room")) {
+          const got = decode(v.surface === "film" ? film : room);
+          const want = filmAt(v.t).sourceFrame;
+          if (got !== want) bad += 1;
+          shows.push([Number(v.t.toFixed(4)), v.surface, got, want]);
+        }
+      },
+    });
+    let s = seed >>> 0;
+    const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+    const promises = [];
+    const targets = [];
+    for (let i = 0; i < 40; i += 1) {
+      const k = rnd();
+      const t = k < 0.15 ? 14 : k < 0.25 ? 16.4 : k < 0.3 ? 8.8 : rnd() * 22;
+      targets.push(t);
+      promises.push(ctl.request(t, { direct: t === 14 || t === 16.4 }));
+      if (rnd() < 0.5) await new Promise((res) => setTimeout(res, rnd() * 40));
+    }
+    const results = await Promise.all(promises);
+    // Прямые переходы из другого места фильма: стоп-кадр сразу, снят только на нужном кадре.
+    const direct = [];
+    for (const [from, t] of [[6, 14], [10.5, 16.4], [5, 14], [7.75, 14]]) {
+      await ctl.request(from);
+      trail.length = 0;
+      const t0 = performance.now();
+      const r = await ctl.request(t, { direct: true });
+      const frame = ctl.view.surface === "film" ? decode(film) : null;
+      direct.push({ from, t, ok: r.ok, ms: performance.now() - t0, stills: trail.slice(), frame });
+    }
+    const final = ctl.view;
+    const stats = ctl.stats;
+    ctl.dispose();
+    return { bad, shows: shows.length, sample: shows.slice(-5), maxActive, last: results.at(-1), lastTarget: targets.at(-1), final, direct,
+      reasons: results.reduce((m, r) => ({ ...m, [r.ok ? "ok" : r.reason]: (m[r.ok ? "ok" : r.reason] || 0) + 1 }), {}),
+      maxOpen: stats.maxOpen, inflight: [stats.surfaces.film.maxInFlight, stats.surfaces.room.maxInFlight], stale: stats.surfaces.film.stale + stats.surfaces.room.stale,
+      stillMs: stillTimes.length ? [Math.min(...stillTimes), Math.max(...stillTimes)] : null };
+  },
+};
+window.ready = true;
+</script></body></html>`;
+
+test("браузер: реальный Three.js в Chromium без сети — 4 экрана, бит в бит, без фона, GPU = процессор, потеря контекста", { skip: BROWSER_SKIP, timeout: 900_000 }, async (t) => {
+  let playwright;
+  try {
+    playwright = createRequire(import.meta.url)("playwright");
+  } catch (e) {
+    t.skip(`Playwright недоступен: ${e.message}`);
+    return;
+  }
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "motion11-"));
+  const film = makeMarkerVideo(tmp, "film.mp4", 432);
+  const room = makeMarkerVideo(tmp, "room.mp4", 312);
+  const photos = [photo(DISTRICT, 0, 1280, 720), photo(DISTRICT, 1, 1280, 720)];
+  const threeDir = path.dirname(THREE_PATH);
+  const files = {
+    "/page.html": ["text/html", Buffer.from(PAGE)],
+    "/district.json": ["application/json", Buffer.from(JSON.stringify(DISTRICT))],
+    "/photo/0": ["application/octet-stream", Buffer.from(photos[0].data)],
+    "/photo/1": ["application/octet-stream", Buffer.from(photos[1].data)],
+    "/unit/city-view.mjs": ["text/javascript", readFileSync(path.join(HERE, "city-view.mjs"))],
+    "/unit/film-controller.mjs": ["text/javascript", readFileSync(path.join(HERE, "film-controller.mjs"))],
+    "/three/three.module.js": ["text/javascript", readFileSync(THREE_PATH)],
+    "/three/three.core.js": ["text/javascript", readFileSync(path.join(threeDir, "three.core.js"))],
+  };
+  if (film) files["/film.mp4"] = ["video/mp4", readFileSync(film)];
+  if (room) files["/room.mp4"] = ["video/mp4", readFileSync(room)];
+  const server = http.createServer((req, res) => {
+    const file = files[new URL(req.url, "http://x").pathname];
+    if (!file) { res.writeHead(404); res.end(); return; }
+    const [type, body] = file;
+    const range = /bytes=(\d+)-(\d*)/.exec(req.headers.range || "");
+    if (range) {
+      const a = Number(range[1]);
+      const b = range[2] ? Number(range[2]) : body.length - 1;
+      res.writeHead(206, { "Content-Type": type, "Content-Range": `bytes ${a}-${b}/${body.length}`, "Accept-Ranges": "bytes", "Content-Length": b - a + 1 });
+      res.end(body.subarray(a, b + 1));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": type, "Content-Length": body.length, "Accept-Ranges": "bytes" });
+    res.end(body);
+  });
+  await new Promise((res) => server.listen(0, "127.0.0.1", res));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const browser = await playwright.chromium.launch();
+  const lines = [];
+  let blocked = 0;
+  const trace = (m) => { if (process.env.MOTION_TRACE) process.stderr.write(`[браузер] ${m}\n`); };
+  try {
+    const open = async (viewport, deviceScaleFactor = 1) => {
+      const context = await browser.newContext({ viewport, deviceScaleFactor });
+      await context.route("**/*", (route) => {
+        if (new URL(route.request().url()).hostname === "127.0.0.1") route.continue();
+        else { blocked += 1; route.abort(); }
+      });
+      const page = await context.newPage();
+      const consoleErrors = [];
+      page.on("console", (m) => { if (m.type() === "error" || m.type() === "warning") consoleErrors.push(m.text()); });
+      page.on("pageerror", (e) => consoleErrors.push(String(e)));
+      await page.goto(`${base}/page.html`);
+      await page.waitForFunction(() => window.ready === true, null, { timeout: 60_000 });
+      return { context, page, consoleErrors };
+    };
+
+    // 1. Нулевая поза в размере фото: бит в бит, для DataTexture и для холста как источника.
+    trace("нулевая поза");
+    {
+      const { context, page, consoleErrors } = await open({ width: 1280, height: 720 });
+      const rev = await page.evaluate(() => window.harness.three);
+      for (const source of ["raw", "canvas"]) {
+        for (const antialias of [true, false]) {
+          const s = await page.evaluate((o) => window.harness.setup(o), { source, antialias });
+          assert.equal(s.mode, "webgl");
+          for (const tt of [0, 22]) {
+            const r = await page.evaluate((x) => window.harness.frame(x, true), tt);
+            assert.equal(r.rendered, true);
+            assert.deepEqual([r.diff, r.wrong, r.magenta], [0, 0, 0], `${source} aa=${antialias} t=${tt}`);
+          }
+        }
+      }
+      // Потеря контекста: отказ во время потери, после восстановления — снова бит в бит.
+      trace("потеря контекста");
+      await page.evaluate(() => window.harness.setup({}));
+      const lr = await page.evaluate(() => window.harness.loseRestore(0));
+      assert.deepEqual(lr.events, ["lost", "restored"]);
+      assert.deepEqual(lr.during, [false, "context-lost"]);
+      assert.deepEqual([lr.after.diff, lr.after.magenta], [0, 0]);
+      assert.deepEqual(consoleErrors.filter((m) => !/GPU stall|ReadPixels|WebGL: CONTEXT_LOST_WEBGL/.test(m)), []);
+      lines.push(`Three.js r${rev}: нулевая поза 1280×720 бит в бит (DataTexture и canvas, с MSAA и без); потеря и восстановление контекста — снова бит в бит`);
+      await context.close();
+    }
+
+    // 2. Четыре экрана: нет цвета очистки ни на одном кадре, кадр GPU равен растеризации на процессоре.
+    for (const [w, h] of VIEWPORTS) {
+      trace(`экран ${w}×${h}`);
+      const { context, page, consoleErrors } = await open({ width: w, height: h });
+      const s = await page.evaluate((o) => window.harness.setup(o), { antialias: false, match: { street: MATCH } });
+      const times = [];
+      let magenta = 0;
+      for (let f = 1; f <= 1320; f += 12) {
+        const r = await page.evaluate((x) => window.harness.frame(x), (f - 1) / 60);
+        magenta += r.magenta;
+        if (r.rendered) times.push(r.syncMs);
+      }
+      assert.equal(magenta, 0, `${w}×${h}: виден фон`);
+      const compare = [];
+      for (const tt of [4 - 1 / 60, 16.4]) {
+        const r = await page.evaluate((x) => window.harness.frame(x), tt);
+        const { b64 } = await page.evaluate(() => window.harness.pixels());
+        const gpu = Buffer.from(b64, "base64");
+        const shot = r.camera === 0 ? SHOT_CITY : SHOT_STREET;
+        const plan = planShot(shot, { width: s.width, height: s.height, match: shot.name === "street" ? MATCH : null });
+        const st = shotState(shot, plan, filmAt(tt).progress);
+        const cpu = rasterize(shot.mesh, viewUniforms(shot, st), s.width, s.height, photos[r.camera]);
+        let over2 = 0;
+        let worst = 0;
+        let sum = 0;
+        for (let i = 0; i < gpu.length; i += 4) {
+          let e = 0;
+          for (let c = 0; c < 3; c += 1) e = Math.max(e, Math.abs(gpu[i + c] - cpu.color[i + c]));
+          worst = Math.max(worst, e);
+          sum += e;
+          if (e > 2) over2 += 1;
+        }
+        const share = over2 / (gpu.length / 4);
+        compare.push(`${shot.name} ${(100 * share).toFixed(3)}% > 2 уровней, среднее ${(sum / (gpu.length / 4)).toFixed(3)}, максимум ${worst}`);
+        assert.ok(share < 0.005, `${w}×${h} ${shot.name}: доля расхождений ${share}`);
+      }
+      times.sort((a, b) => a - b);
+      lines.push(`${w}×${h} (холст ${s.width}×${s.height}): фон 0 px на ${Math.ceil(1320 / 12)} кадрах; seek+readPixels медиана ${times[times.length >> 1].toFixed(1)} мс, максимум ${times.at(-1).toFixed(1)} мс; GPU и процессор: ${compare.join("; ")}`);
+      assert.deepEqual(consoleErrors, []);
+      await context.close();
+    }
+
+    // 3. Плотность пикселей 2: холст 780×1688, тот же отказ от фона.
+    {
+      const { context, page } = await open({ width: 390, height: 844 }, 3);
+      const s = await page.evaluate((o) => window.harness.setup(o), {});
+      assert.deepEqual([s.width, s.height], [780, 1688], "dpr ограничен двумя");
+      for (const tt of [0, 3.99, 16.4, 21.99]) assert.equal((await page.evaluate((x) => window.harness.frame(x), tt)).magenta, 0);
+      lines.push("390×844 при dpr 3: холст 780×1688 (предел 2), фона нет");
+      await context.close();
+    }
+
+    // 4. Контроллер на настоящих <video>: стоп-кадр снимается только при нужном кадре на экране.
+    if (film && room) {
+      trace("контроллер на <video>");
+      const { context, page } = await open({ width: 768, height: 1024 });
+      await page.evaluate(() => window.harness.setup({}));
+      const c = await page.evaluate((seed) => window.harness.controller(seed), 1729);
+      trace(`контроллер: ${JSON.stringify(c)}`);
+      assert.equal(c.bad, 0, `неверный кадр без стоп-кадра: ${JSON.stringify(c.sample)}`);
+      assert.ok(c.shows > 5);
+      assert.ok(c.maxActive <= 2, `seek в работе: ${c.maxActive}`);
+      assert.deepEqual(c.inflight, [1, 1]);
+      assert.equal(c.maxOpen, 1);
+      assert.equal(c.final.still, null);
+      assert.ok(c.direct.every((d) => d.ok));
+      assert.deepEqual(c.direct.map((d) => [d.t, d.stills, d.frame]), [[14, ["14", null], 289], [16.4, ["16.4", null], null], [14, ["14", null], 289], [14, ["14", null], 289]],
+        "стоп-кадр показан сразу и снят один раз — когда на экране нужный кадр");
+      lines.push(`контроллер, 40 команд и 4 прямых перехода: неверных показов ${c.bad} из ${c.shows}; seek в работе на видео ≤ 1 (по событиям документа на два видео ${c.maxActive}); незакрытых ${c.maxOpen}; устаревших событий отброшено ${c.stale}; итоги ${JSON.stringify(c.reasons)}; прямые переходы ${c.direct.map((d) => `${d.from}→${d.t} за ${d.ms.toFixed(0)} мс`).join(", ")}; стоп-кадр держался ${c.stillMs ? c.stillMs.map((x) => x.toFixed(0)).join("…") : "—"} мс`);
+      await context.close();
+    } else {
+      lines.push("контроллер на <video> не проверен: ffmpeg недоступен");
+    }
+    assert.equal(blocked, 0, "страница не обращалась наружу");
+    lines.push(`внешних запросов: ${blocked}`);
+  } finally {
+    await browser.close();
+    server.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+  for (const line of lines) t.diagnostic(line);
 });
