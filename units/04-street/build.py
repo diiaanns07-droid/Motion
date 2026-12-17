@@ -783,15 +783,43 @@ def _build_lanterns(ctx, p, mats):
         _object(ctx, f"{PREFIX}lamp_light_{i:02d}", light, centre)
 
 
-def _build_car(ctx, p, mats):
+def _car_materials(bpy, p, library):
+    """The car's own materials for a district route (round 5); the old film keeps _materials()."""
+    mats = {}
+    if p["headlamp_style"] == "wrap":
+        mats["strip"] = _emission(bpy, PREFIX + "headlamp_strip", kelvin_rgb(p["headlamp_kelvin"]),
+                                  p["strip_radiance"])
+    return mats | {
+        "paint": _principled(bpy, PREFIX + "car_paint", (0.025, 0.03, 0.038), 0.32, 0.5, 1.0)[0],
+        "tyre": _principled(bpy, PREFIX + "tyre", (0.018, 0.018, 0.018), 0.85)[0],
+        "headlamp": _emission(bpy, PREFIX + "headlamp", kelvin_rgb(p["headlamp_kelvin"]), p["headlamp_radiance"]),
+        "taillamp": _emission(bpy, PREFIX + "taillamp", (1.0, 0.03, 0.02), p["tail_radiance"]),
+        "aluminum": library["aluminum"],
+        "glass": library["glass"],
+    }
+
+
+def _build_car(ctx, p, mats, keys=None):
+    """The one car. Without keys it drives the old film's straight line (two linear keys on the
+    root and on each wheel). keys (round 5, district route) holds per-frame (frame, value) lists
+    for "location", "rotation_euler" and every wheel tag, plus custom "props" for the root."""
     bpy, spec = ctx["bpy"], ctx["spec"]
     first, last = 1, spec["frames"]
-    root = _object(ctx, PREFIX + "car", None, car_origin(first, p, spec), (0.0, 0.0, car_heading(p)))
+    if keys is None:
+        root = _object(ctx, PREFIX + "car", None, car_origin(first, p, spec), (0.0, 0.0, car_heading(p)))
+    else:
+        root = _object(ctx, PREFIX + "car", None, keys["location"][0][1], keys["rotation_euler"][0][1])
     root.empty_display_type = "ARROWS"
     root.empty_display_size = 1.0
     root[PREFIX + "speed_kmh"] = float(p["speed_kmh"])
-    root[PREFIX + "road_z"] = float(p["road_z"])
-    _key_linear(root, "location", [(f, car_origin(f, p, spec)) for f in (first, last)])
+    if keys is None:
+        root[PREFIX + "road_z"] = float(p["road_z"])
+        _key_linear(root, "location", [(f, car_origin(f, p, spec)) for f in (first, last)])
+    else:
+        for key, value in keys["props"].items():
+            root[PREFIX + key] = value
+        _key_linear(root, "location", keys["location"])
+        _key_linear(root, "rotation_euler", keys["rotation_euler"])
 
     _object(ctx, PREFIX + "car_body", _mesh(bpy, PREFIX + "car_body", car_body(), [mats["paint"], mats["glass"]]),
             parent=root)
@@ -799,7 +827,8 @@ def _build_car(ctx, p, mats):
     tyre = _mesh(bpy, PREFIX + "wheel", rim, [mats["tyre"], mats["aluminum"]], side_faces(rim, 1))
     for tag, loc in zip(WHEEL_NAMES, WHEEL_LOCAL):
         w = _object(ctx, f"{PREFIX}wheel_{tag}", tyre, loc, parent=root)
-        _key_linear(w, "rotation_euler", [(f, wheel_angle(f, p, spec)) for f in (first, last)], index=1)
+        turns = [(f, wheel_angle(f, p, spec)) for f in (first, last)] if keys is None else keys[tag]
+        _key_linear(w, "rotation_euler", turns, index=1)
 
     wrap = p["headlamp_style"] == "wrap"
     lens = None if wrap else _mesh(bpy, PREFIX + "headlamp", box((0.0, 0.0, 0.0), HEADLAMP_HALF), [mats["headlamp"]])
@@ -837,12 +866,13 @@ def build(ctx, overrides=None):
 
     With ctx["district"] (round 5, city shots) the room street is not built: the district roads
     come from roads.build_roads() in the district's own x-east, y-north system, for the widths in
-    the optional ctx["road_widths"]. No car is added there. Without a district nothing changes."""
+    the optional ctx["road_widths"]. A car is added only along an explicit ctx["car_route"]; there
+    is no random traffic. Without a district nothing changes."""
     spec = ctx["spec"]
     if ctx["stage"] not in spec["panes"]["states"]:
         raise ValueError(f"unknown stage {ctx['stage']!r}")
     if ctx.get("district") is not None:
-        return _roads().build_roads(ctx, ctx["district"], ctx.get("road_widths"))
+        return _roads().build_roads(ctx, ctx["district"], ctx.get("road_widths"), ctx.get("car_route"), overrides)
     p = settings(overrides, spec)
     render = ctx["scene"].render
     scene_fps = render.fps / render.fps_base

@@ -460,6 +460,260 @@ class Junctions(unittest.TestCase):
                 self.assertTrue(math.isfinite(x) and math.isfinite(y) and math.isfinite(z))
 
 
+STREET = street(7.0)
+HILL = district(
+    ("approach", "residential", [at(-50, 0, 0.0), at(0, 0, 0.0)]),
+    ("hill", "residential", [at(0, 0, 0.0), at(10, 0, 0.0), at(20, 5, 0.0), at(40, 15, 2.0), at(50, 20, 2.0),
+                             at(70, 20, 2.0)]),
+    ("walk", "footway", [at(-20, -12), at(-20, 12)]),
+    structures=[("b1", [at(-40, 7), at(-25, 7), at(-25, 15), at(-40, 15)], 12.0, "block", "estimate")])
+HILL_W = {"approach": STREET, "hill": STREET, "walk": {"path": [1.5, "measured"], "snow": [0.4, "estimate"]}}
+ROUTE = {"roads": ["approach", "hill"], "start_m": 40.0}
+SPEC432 = dict(TS.SPEC2, continuity=dict(TS.CONTINUITY, marks={"hold": 288, "closeup_last": 432}))
+SLOPE = (20.0, 40.0)                                   # x range of the sloped segment, rising 2.0 m
+
+
+def to_polyline(p, pts):
+    best = math.inf
+    for a, b in zip(pts, pts[1:]):
+        d = [b[i] - a[i] for i in range(3)]
+        l2 = sum(c * c for c in d)
+        t = max(0.0, min(1.0, sum((p[i] - a[i]) * d[i] for i in range(3)) / l2))
+        best = min(best, math.dist(p, [a[i] + t * d[i] for i in range(3)]))
+    return best
+
+
+def s_of(frame, start=40.0, kmh=20.0):
+    return start + kmh / 3.6 * (frame - 1) / 60
+
+
+class Route(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.path = R.route_path(HILL, HILL_W, ROUTE)
+        cls.car = R.car_shape()
+
+    def on_slope(self, s):
+        pose = R.car_pose(self.path, s)
+        return all(SLOPE[0] + 0.01 < p[0] - X0 < SLOPE[1] - 0.01 for p in (pose["rear"], pose["front"]))
+
+    def test_axles_ride_the_given_centerline(self):
+        """No fitted arc: both axle midpoints stay on the input polylines and the route keeps
+        exactly the input vertices."""
+        given = [tuple(p) for p in HILL["roads"][0][2] + HILL["roads"][1][2]]
+        for p in self.path.pts:
+            self.assertIn(tuple(p), given)
+        end = R.room(self.path)
+        for k in range(200):
+            pose = R.car_pose(self.path, end * k / 199)
+            for p in (pose["rear"], pose["front"]):
+                self.assertLess(to_polyline(p, self.path.pts), 1e-9)
+            self.assertAlmostEqual(math.dist(pose["rear"], pose["front"]), self.car["wheelbase"], places=9)
+
+    def test_reversed_vertices_drive_the_same_route(self):
+        flipped = district(*[(rid, kind, list(reversed(pts))) for rid, kind, pts in HILL["roads"]])
+        path = R.route_path(flipped, HILL_W, ROUTE)
+        self.assertEqual(path.pts, self.path.pts)
+        back = R.route_path(HILL, HILL_W, {"roads": ["hill", "approach"]})
+        self.assertEqual(back.pts, self.path.pts[::-1])
+        self.assertAlmostEqual(back.length, self.path.length, places=9)
+
+    def test_route_break_is_refused(self):
+        gap = district(MAIN, ("beyond", "residential", [at(43, 0), at(80, 0)]))
+        widths = {"main": STREET, "beyond": STREET}
+        with self.assertRaisesRegex(ValueError, r"route break between main and beyond: 3\.00 m apart"):
+            R.route_path(gap, widths, ["main", "beyond"])
+        with self.assertRaisesRegex(ValueError, "route break"):
+            run({"district": gap, "road_widths": widths, "car_route": ["main", "beyond"]})
+
+    def test_route_refuses_foot_unknown_and_narrow_roads(self):
+        for road, widths, message in (
+                (("w", "footway", [at(0, 0), at(0, 30)]), {"w": {"path": [2.0, "measured"]}}, "no carriageway on a footway"),
+                (("p", "pedestrian", [at(0, 0), at(0, 30)]), {"p": STREET}, "no carriageway on a pedestrian"),
+                (("u", "service", [at(0, 0), at(0, 30)]), {}, "carriageway width unknown"),
+                (("n", "service", [at(0, 0), at(0, 30)]), {"n": street(2.0)}, "the car needs 2.30 m")):
+            with self.assertRaisesRegex(ValueError, message):
+                R.route_path(district(MAIN, road), dict(widths, main=STREET), ["main", road[0]])
+
+    def test_wheels_roll_the_distance_along_the_slope(self):
+        a, b = 75.0, 82.0
+        self.assertTrue(self.on_slope(a) and self.on_slope(b))
+        rolled = R.wheel_travel(self.path, a, b)
+        grade = 2.0 / math.hypot(20, 10)
+        for tag, metres in rolled.items():
+            self.assertAlmostEqual(metres, b - a, places=9, msg=tag)             # 3D arc length
+            self.assertGreater(abs(metres - (b - a) / math.sqrt(1 + grade * grade)), 0.019, tag)
+
+    def test_contact_patch_sits_on_the_tilted_road(self):
+        pose = R.car_pose(self.path, 75.0)
+        self.assertTrue(self.on_slope(75.0))
+        grade = 2.0 / math.hypot(20, 10)
+        self.assertAlmostEqual(pose["pitch"], math.atan(grade), places=12)
+        for tag, contact in pose["contacts"].items():
+            wheel = pose["wheels"][tag]
+            road_z = (2 * (contact[0] - X0 - 20) + (contact[1] - Y0 - 5)) / 25     # the slope's plane
+            self.assertAlmostEqual(contact[2], road_z, places=9, msg=tag)
+            self.assertAlmostEqual(math.dist(wheel, contact), self.car["radius"], places=9)
+            drift = math.hypot(wheel[0] - contact[0], wheel[1] - contact[1])   # not straight down
+            self.assertAlmostEqual(drift, self.car["radius"] * math.sin(math.atan(grade)), places=9)
+
+    def test_headlamp_glint_uses_the_tilted_road(self):
+        pose = R.car_pose(self.path, 75.0)
+        lamp = pose["lamps"][0]
+        eye = (X0 + 37.667, Y0 + 7.126, 3.098)               # someone 6 m beside the slope, 1.6 m up
+        glint = R.road_glint(self.path, lamp, eye, 3.5)
+        self.assertIsNotNone(glint)
+        grade = 2.0 / math.hypot(20, 10)
+        n = R._rotation(math.atan2(10, 20), math.atan(grade))
+        normal = (n[0][2], n[1][2], n[2][2])                 # body up on the slope = road normal
+        to_lamp = [lamp[i] - glint[i] for i in range(3)]
+        to_eye = [eye[i] - glint[i] for i in range(3)]
+        cos_in = sum(a * b for a, b in zip(to_lamp, normal)) / math.dist(lamp, glint)
+        cos_out = sum(a * b for a, b in zip(to_eye, normal)) / math.dist(eye, glint)
+        self.assertAlmostEqual(cos_in, cos_out, places=9)
+        mirror = [to_lamp[i] / math.dist(lamp, glint) + to_eye[i] / math.dist(eye, glint) for i in range(3)]
+        self.assertAlmostEqual(abs(sum(m * c for m, c in zip(mirror, normal))) / math.hypot(*mirror), 1.0, places=9)
+        level = R.Route([(lamp[0] - 30, lamp[1], glint[2]), (lamp[0] + 30, lamp[1], glint[2])], ["flat"], ["flat"])
+        flat = R.road_glint(level, lamp, eye, 30.0)
+        self.assertGreater(math.dist(glint, flat), 0.05)
+
+    def test_narrow_angle_route_is_flagged_not_smoothed(self):
+        """A 150 degree turn on the polyline as given: the chord between the axles swings the body
+        round on the spot. That needs more steering than a car has, so the stretch is reported as
+        impassable; the path itself is not rounded off."""
+        turn = math.radians(150)
+        bend = ("bend", "residential", [at(-40, 0), at(0, 0), at(40 * math.cos(turn), 40 * math.sin(turn))])
+        result = R.road_mesh(district(bend), {"bend": STREET}, route={"roads": ["bend"], "start_m": 20.0},
+                             spec=SPEC432)
+        report = result["report"]["route"]
+        self.assertGreater(report["max_steer_deg"], R.MAX_STEER_DEG)
+        (lo, hi), = report["steer_beyond_lock_m"]
+        self.assertTrue(40.0 - 2.7 - 0.5 < lo < hi < 40.0 + 0.5, (lo, hi))
+        with self.assertRaisesRegex(ValueError, "reverses on itself"):
+            R.route_path(district(("u", "residential", [at(0, 0), at(30, 0), at(0, 0.01)])), {"u": STREET}, ["u"])
+        gentle = R.road_mesh(HILL, HILL_W, route=ROUTE, spec=SPEC432)["report"]["route"]
+        self.assertEqual(gentle["steer_beyond_lock_m"], [])
+        self.assertLess(gentle["max_steer_deg"], R.MAX_STEER_DEG)
+        self.assertLess(gentle["front_axle_off_route_m"], 1e-9)
+        self.assertEqual(R.overlap_area(result["pieces"]), 0.0)
+        self.assertGreater(report["front_axle_off_route_m"], 0.5)          # it cuts wide, it is not hidden
+        frames, rows, _ = R.drive(result["route"], SPEC432, 20.0, {"start_m": 20.0})
+        self.assertAlmostEqual(rows[-1]["yaw"] - rows[0]["yaw"], turn, places=6)
+        for r in rows:
+            self.assertLess(to_polyline(r["pose"]["rear"], result["route"].pts), 1e-9)
+        # no jump: the heading changes at a bounded rate however finely the bend is sampled
+        path, prev, rate = result["route"], None, 0.0
+        for k in range(6001):
+            yaw = R.car_pose(path, 35.0 + k * 1e-3)["yaw"]
+            if prev is not None:
+                rate = max(rate, abs((yaw - prev + math.pi) % (2 * math.pi) - math.pi) / 1e-3)
+            prev = yaw
+        self.assertLess(rate, 3.0)                                            # rad per metre driven
+        self.assertLess(max(abs(b["yaw"] - a["yaw"]) for a, b in zip(rows, rows[1:])), 0.3)
+
+    def test_tracks_are_cut_into_the_carriageway(self):
+        plain = R.road_mesh(HILL, HILL_W)
+        tracked = R.road_mesh(HILL, HILL_W, route=ROUTE)
+        tracks = pieces_of(tracked, "tracks")
+        self.assertTrue(tracks)
+        self.assertLess(R.overlap_area(tracked["pieces"]), 1e-9)
+        self.assertAlmostEqual(area(pieces_of(tracked, "carriageway")) + area(tracks),
+                               area(pieces_of(plain, "carriageway")), places=6)
+        self.assertAlmostEqual(tracked["report"]["junctions"]["surface_step_m"], 0.0, places=9)
+        for s in (5.0, 41.3, 61.0, 72.0, 95.0, 118.0):
+            for tag, c in R.car_pose(tracked["route"], s)["contacts"].items():
+                self.assertTrue(cover(tracked, c[0], c[1], {"tracks"}), (s, tag))
+
+    def test_structure_clearance_and_blocked_carriageway(self):
+        report = R.road_mesh(HILL, HILL_W)["report"]
+        self.assertAlmostEqual(report["structure_clearance_m"]["approach"], 2.0, places=9)
+        self.assertEqual(report["structure_contacts"], [])
+        blocked = dict(HILL, structures=HILL["structures"] + [["b2", [at(60, 18), at(64, 18), at(64, 30), at(60, 30)],
+                                                                 None, "kiosk", "measured"]])
+        report = R.road_mesh(blocked, HILL_W)["report"]
+        self.assertIn(("hill", "carriageway runs into b2"), report["impassable"])
+        self.assertEqual(report["structure_clearance_m"]["hill"], 0.0)
+
+    def test_flat_footway_over_a_sloped_road_is_reported(self):
+        cross = dict(HILL, roads=HILL["roads"] + [["step", "footway", [at(30, -5), at(30, 30)]]])
+        widths = dict(HILL_W, step={"path": [1.5, "measured"], "snow": [0.4, "estimate"]})
+        self.assertGreater(R.road_mesh(cross, widths)["report"]["junctions"]["surface_step_m"], 0.1)
+
+    def test_frames_in_any_order_and_a_repeat_agree(self):
+        """Built keys evaluated at 1, 144, 287, 73, 144 against the stateless pose and wheel
+        travel at s = start + v (f - 1) / 60 with the spec's own speed; the repeated 144 is equal."""
+        ctx = run({"district": HILL, "road_widths": HILL_W, "car_route": ROUTE}, spec=SPEC432)
+        obs = TS.objects(ctx)
+        self.assertEqual([n for n in obs if n == "04_car"], ["04_car"])
+        car, kmh = obs["04_car"], TS.CONTINUITY["street"]["speed_kmh"]
+        self.assertEqual(car["04_speed_kmh"], kmh)
+        animated = sorted(n for n, o in obs.items() if TS.all_fcurves(o))
+        self.assertEqual(animated, ["04_car"] + [f"04_wheel_{w}" for w in U.WHEEL_NAMES])
+
+        def state(f):
+            loc = tuple(TS.channel(car, "location", i, f) for i in range(3))
+            rot = tuple(TS.channel(car, "rotation_euler", i, f) for i in range(3))
+            return loc, rot, tuple(TS.channel(obs[f"04_wheel_{w}"], "rotation_euler", 1, f) for w in U.WHEEL_NAMES)
+
+        seen = [(f, state(f)) for f in (1, 144, 287, 73, 144)]
+        self.assertEqual(seen[1][1], seen[4][1])
+        for f, (loc, rot, wheels) in seen:
+            pose = R.car_pose(self.path, s_of(f, kmh=kmh))
+            self.assertLess(math.dist(loc, pose["origin"]), 1e-9, f)
+            self.assertAlmostEqual(math.cos(rot[2]), math.cos(pose["yaw"]), places=12)
+            self.assertAlmostEqual(math.sin(rot[2]), math.sin(pose["yaw"]), places=12)
+            self.assertAlmostEqual(-rot[1], pose["pitch"], places=12)
+            rolled = R.wheel_travel(self.path, 40.0, s_of(f, kmh=kmh))
+            for w, angle in zip(U.WHEEL_NAMES, wheels):
+                self.assertEqual(angle, rolled[w] / self.car["radius"], (f, w))
+        forward = [state(f) for f in range(1, 433)]
+        backward = [state(f) for f in range(432, 0, -1)][::-1]
+        self.assertEqual(forward, backward)
+        half = state(100.5)
+        self.assertLess(math.dist(half[0], [(a + b) / 2 for a, b in zip(state(100)[0], state(101)[0])]), 1e-12)
+        self.assertEqual(ctx["result"]["route"]["frames"], [1, 432])
+
+    def test_keys_match_the_pose_on_the_slope_and_across_south(self):
+        """The keyed root and wheels, read back through Blender's own Euler XYZ order, put every
+        wheel centre and headlamp where the stateless pose does: up the slope (pitch sign) and on a
+        westbound bend whose heading crosses +-180 degrees (unwrapped keys, also between frames)."""
+        west = district(("west", "residential", [at(60, 0), at(0, 0), at(-30, -6), at(-70, -10)]))
+        cases = ((HILL, HILL_W, ROUTE, (340, 350.5, 380, 431.25, 432)),
+                 (west, {"west": STREET}, {"roads": ["west"], "start_m": 50.0}, (60, 90, 100.5, 101, 120, 150)))
+        for data, widths, route, frames in cases:
+            ctx = run({"district": data, "road_widths": widths, "car_route": route}, spec=SPEC432)
+            obs = TS.objects(ctx)
+            path = R.route_path(data, widths, route)
+            yaw = [TS.channel(obs["04_car"], "rotation_euler", 2, f) for f in range(1, 433)]
+            self.assertLess(max(abs(b - a) for a, b in zip(yaw, yaw[1:])), 0.05)
+            for f in frames:
+                pose = R.car_pose(path, s_of(f, start=route["start_m"]))
+                for tag in U.WHEEL_NAMES:
+                    where = TS.apply(TS.world_matrix(obs[f"04_wheel_{tag}"], f), (0.0, 0.0, 0.0))
+                    tol = 1e-9 if f == int(f) else 2e-3          # between keys: linear, not the arc
+                    self.assertLess(math.dist(where, pose["wheels"][tag]), tol, (f, tag))
+                for side, lamp in zip("LR", pose["lamps"]):
+                    where = TS.apply(TS.world_matrix(obs[f"04_headlamp_{side}"], f), (0.0, 0.0, 0.0))
+                    self.assertLess(math.dist(where, lamp), 1e-9 if f == int(f) else 2e-3, (f, side))
+        self.assertGreater(abs(yaw[-1] - yaw[0]), 0.1)        # the west case did cross south of 180
+
+    def test_report_compares_lengths_and_sections(self):
+        report = R.road_mesh(HILL, HILL_W, route=ROUTE, spec=SPEC432)["report"]
+        route = report["route"]
+        plan = 50 + 10 + math.hypot(10, 5) + math.hypot(20, 10) + math.hypot(10, 5) + 20
+        self.assertAlmostEqual(route["plan_length_m"], plan, places=9)
+        self.assertAlmostEqual(route["length_m"] - plan, math.hypot(math.hypot(20, 10), 2.0) - math.hypot(20, 10),
+                               places=9)
+        self.assertEqual(route["body_off_carriageway_m"], [])
+        self.assertAlmostEqual(route["max_grade"], 2.0 / math.hypot(20, 10), places=12)
+        self.assertAlmostEqual(route["driven_to_m"], 40.0 + 20 / 3.6 * 431 / 60, places=9)
+        self.assertIsNone(route["holds_from_frame"])
+        # a rigid car across a change of grade: one axle's wheels sink R (1 - cos 5.1 deg) = 1.3 mm
+        grade = math.atan(2.0 / math.hypot(20, 10))
+        self.assertLessEqual(route["max_contact_gap_m"], 0.32 * (1 - math.cos(grade)) + 1e-9)
+        self.assertEqual(sorted(report["impassable"]), [("walk", "no carriageway on a footway")])
+
+
 class Build(unittest.TestCase):
     def test_without_district_the_old_film_is_unchanged(self):
         for stage in TS.STATES:
@@ -493,7 +747,7 @@ class Build(unittest.TestCase):
         """build.py and roads.py import nothing that reaches the network, the shell or other units;
         importlib only loads a sibling .py of this folder by its file name."""
         allowed = {"build.py": {"math", "bpy_extras", "importlib", "pathlib"},
-                   "roads.py": {"json", "math", "importlib", "pathlib"}}
+                   "roads.py": {"bisect", "json", "math", "importlib", "pathlib"}}
         for name, modules in allowed.items():
             tree = TS.ast.parse((HERE / name).read_text(encoding="utf8"))
             imports, attrs, calls, loads = set(), set(), set(), []
