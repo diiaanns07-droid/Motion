@@ -1272,12 +1272,253 @@ def trail_part(tmap, part, threshold=0.03):
 
 def with_round2_road(fn):
     """Evaluate fn with the round-2 road: dry asphalt roughness 0.24, no puddle or packed ruts."""
-    saved = U.ROAD["roughness"]["dry"]
-    U.ROAD["roughness"]["dry"] = ROUND2_ROAD["dry"]
-    try:
-        return fn(lambda ctx: (lambda x, y: U.road_fields(y, 0.5, 0.5, U.settings(ctx.get("overrides"), ctx["spec"]))))
-    finally:
-        U.ROAD["roughness"]["dry"] = saved
+    return fn(lambda ctx: (lambda x, y: round3_road_fields(y, 0.5, 0.5, U.settings(ctx.get("overrides"), ctx["spec"]),
+                                                            dry=ROUND2_ROAD["dry"])))
+
+
+def round3_fields(ctx):
+    p = U.settings(ctx.get("overrides"), ctx["spec"])
+    return lambda x, y: round3_road_fields(y, 0.5, 0.5, p, x)
+
+
+# --------------------------------------------------------------- round 4 measuring
+# Round 4 asks for one readable trail under the proof settings of core/proof.py: 10 samples,
+# denoiser, glossy bounces 3, sample_clamp_indirect 3.0. The street is seen only in the glass,
+# so every road sample is an indirect one (the glass is bounce 0); Cycles picks the glass
+# reflection with probability about 0.074 at full weight, so a road sample brighter than the
+# clamp loses the excess. ROUND3_ROAD keeps the round-3 road (1b680ff), operation for
+# operation, as the "before" of the round-4 comparisons.
+
+ROUND3_ROAD = {
+    "albedo": {"dry": 0.042, "rut": 0.020, "snow": 0.55, "grain": 0.02, "water": 0.015, "rim": 0.12, "packed": 0.45},
+    "roughness": {"dry": 0.16, "rut": 0.06, "snow": 0.85, "grain": 0.08, "water": 0.02, "rim": 0.60, "packed": 0.90},
+    "puddle": {"x": 2.3, "y": -16.9, "ax": 1.3, "ay": 0.7, "rim": 0.12, "soft": 0.03, "jitter": 0.12},
+    "packed": {"x0": 3.7, "x1": 6.7, "soft": 0.3, "jitter": 0.4},
+}
+CLAMP_INDIRECT = 3.0        # core/proof.py; Cycles compares the sum of R, G and B with it
+LIGHT_SHARE = 0.3           # assumed share of light-tree picks at the road landing on the near headlamp
+SPEC_PICK = 0.96            # share of BSDF samples that take the road's specular lobe
+ACCEPT4 = (115, 144, 173, 190, 199, 207, 250, 279)
+VISIBLE = 0.005             # clamped estimate, linear: about 1/7 of the clamped lamp image in the glass
+TERRACE = (-8.0, 0.0)       # y and z of the terrace edge, the first structure under the reflected rays
+
+
+def round3_road_fields(y, edge_noise, grain_noise, p, x=None, dry=None):
+    """The round-3 road: wet asphalt 0.16 (dry overrides it; 0.24 is the round-2 road), ruts
+    0.06, a puddle (water 0.02) with a rough rim and packed-snow ruts. Rut and slush geometry
+    are the same in round 4 and are read from build.ROAD."""
+    r, g = ROUND3_ROAD, U.ROAD
+    rough = dict(r["roughness"], dry=dry) if dry is not None else r["roughness"]
+    road_lo, road_hi = p["road_y"]
+    lane = (road_hi - road_lo) / 4
+    u = math.fmod(y - road_lo, lane)
+    d = abs(abs(u - lane / 2) - U.WHEEL_LOCAL[0][1]) + edge_noise * g["rut_wobble"] - g["rut_wobble"] / 2
+    wet = 1.0 - U._ease((d - g["rut_core"]) / (g["rut_edge"] - g["rut_core"]))
+    curb = min(y - road_lo, road_hi - y)
+    margin = edge_noise * g["snow_jitter"] + g["snow_margin"] - g["snow_jitter"] / 2
+    snow = 1.0 - U._ease((curb - margin) / (2 * g["snow_soft"]) + 0.5)
+    water = rim = inside = 0.0
+    if x is not None:
+        pud, st = r["puddle"], r["packed"]
+        dx = (x - pud["x"]) * (1.0 / pud["ax"])
+        dy = (y - pud["y"]) * (1.0 / pud["ay"])
+        q = math.sqrt(dx * dx + dy * dy) + (grain_noise * pud["jitter"] + -pud["jitter"] / 2)
+        s = 1.0 / (2 * pud["soft"])
+        water = 1.0 - U._ease(q * s + (0.5 - s))
+        rim_q = 1.0 + pud["rim"] / min(pud["ax"], pud["ay"])
+        rim = (1.0 - U._ease(q * s + (0.5 - rim_q * s))) - water
+        jit = edge_noise * st["jitter"] + -st["jitter"] / 2
+        s2 = 1.0 / (2 * st["soft"])
+        inside = ((1.0 - U._ease((jit - x) * s2 + (st["x0"] * s2 + 0.5)))
+                  * (1.0 - U._ease((x - jit) * s2 + (0.5 - st["x1"] * s2))))
+    packed = wet * inside
+
+    def layered(c):
+        v = wet * (c["rut"] - c["dry"]) + c["dry"]
+        v = snow * (c["snow"] - c["dry"]) + v
+        for mask, key in ((packed, "packed"), (water, "water"), (rim, "rim")):
+            v = mask * (c[key] - v) + v
+        return (grain_noise * c["grain"] + v) + -c["grain"] / 2
+
+    return dict(wet=wet, snow=snow, packed=packed, water=water, rim=rim, albedo=layered(r["albedo"]),
+                roughness=min(1.0, max(0.0, layered(rough))))
+
+
+def clamp_level(p):
+    """sample_clamp_indirect in luminance units for the headlamp colour."""
+    rgb = U.kelvin_rgb(p["headlamp_kelvin"])
+    return CLAMP_INDIRECT / sum(rgb) * luminance(rgb)
+
+
+def lamp_patches(ctx, frame, spacing=0.03):
+    """Near diffuser and strip in ~3 cm patches, car space: faces turned up and patches the
+    body hides from the frame's road image point are left out."""
+    p = U.settings(ctx.get("overrides"), ctx["spec"])
+    to_world, to_car = car_frame(ctx, frame)
+    cx, cy, cz, _ = contract.pose(frame)
+    glint = to_world(U.headlamp_local(p)[0])
+    img = (glint[0], glint[1], 2 * p["road_z"] - glint[2])
+    s = (cz - p["road_z"]) / (cz - img[2])
+    target = to_car((cx + s * (img[0] - cx), -cy + s * (img[1] + cy), p["road_z"]))
+    out = []
+    for part in emitters(ctx, spacing):
+        if part["name"] in ("headlamp_L", "headlamp_strip_L"):
+            out += [(q, n, a, part["lum"]) for q, n, a in part["samples"] if n[2] <= 0.5 and not blocked(q, target)]
+    return out
+
+
+def trail_estimate(ctx, frame, fields=None, step=0.05, band=(-0.8, 0.4), y_span=(-23.6, -12.0),
+                   light_share=LIGHT_SHARE, spacing=0.03):
+    """Calculated image of the near headlamp in the wet road, seen in the pane, two ways:
+    'clamped' as the proof render estimates it (per road hit one light sample and one GGX
+    sample, power-heuristic MIS, each clamped at sample_clamp_indirect, the glass reflection
+    taken with probability 0.074) and 'physical' (same lobes, no clamp). Each patch's lobe is
+    widened by the aggregate bump and by the patch's own angular size. Road points follow the
+    screen column of the lamp (band in metres along X); values are linear after glass and
+    -1.05 EV, averaged per 960x540 pixel; pixels behind an opaque profile are dropped.
+    Returns (clamped, physical) maps. Not a render."""
+    p = U.settings(ctx.get("overrides"), ctx["spec"])
+    fields = fields or (lambda x, y: U.road_fields(y, 0.5, 0.5, p, x))
+    to_world, _ = car_frame(ctx, frame)
+    cx, cy, cz, _ = contract.pose(frame)
+    ex, ey, ez = cx, -cy, cz
+    zr = p["road_z"]
+    lamp = to_world(U.headlamp_local(p)[0])
+    patches = [(to_world(q), n, a, lum) for q, n, a, lum in lamp_patches(ctx, frame, spacing)]
+    yc = clamp_level(p)
+    f0 = ((U.ROAD["ior"] - 1) / (U.ROAD["ior"] + 1)) ** 2
+    sums = {}
+    for j in range(round((y_span[1] - y_span[0]) / step) + 1):
+        y = y_span[0] + j * step
+        xc = ex + (lamp[0] - ex) * (y - ey) / (lamp[1] - ey)
+        for i in range(round((band[1] - band[0]) / step) + 1):
+            x = xc + band[0] + i * step
+            u, v = uv(frame, (x, y, zr))
+            if not (0 <= u <= 1 and 0 <= v <= 1) or post_band(frame, u) is not None:
+                continue
+            fl = fields(x, y)
+            alpha2 = fl["roughness"] ** 4
+            sig2 = (BUMP_SIGMA * (1 - fl.get("water", 0.0))) ** 2
+            wo = _unit((ex - x, ey - y, ez - zr))
+            seen, total = [], 0.0
+            for (qx, qy, qz), n, area, lum in patches:
+                dx, dy, dz = qx - x, qy - y, qz - zr
+                dist2 = dx * dx + dy * dy + dz * dz
+                dist = math.sqrt(dist2)
+                wi = (dx / dist, dy / dist, dz / dist)
+                cos_e = -(wi[0] * n[0] + wi[1] * n[1] + wi[2] * n[2])
+                if cos_e > 0 and wi[2] > 0:
+                    seen.append((wi, area * cos_e / dist2, lum, lum * area * cos_e))
+                    total += lum * area * cos_e
+            terms, physical, hits = [], 0.0, 0.0
+            for wi, om, lum, imp in seen:
+                a2 = alpha2 + sig2 + om / math.pi
+                h = _unit((wi[0] + wo[0], wi[1] + wo[1], wi[2] + wo[2]))
+                dterm = a2 / (math.pi * (h[2] * h[2] * (a2 - 1) + 1) ** 2)
+                fres = f0 + (1 - f0) * (1 - max(0.0, wo[0] * h[0] + wo[1] * h[1] + wo[2] * h[2])) ** 5
+                g1i = 2 / (1 + math.sqrt(1 + a2 * (1 - wi[2] ** 2) / wi[2] ** 2))
+                g1o = 2 / (1 + math.sqrt(1 + a2 * (1 - wo[2] ** 2) / wo[2] ** 2))
+                brdf_cos = dterm * fres * g1i * g1o / (4 * wo[2])
+                contrib = brdf_cos * lum * om
+                pick = light_share * imp / total
+                p_light, p_bsdf = pick / om, SPEC_PICK * g1o * dterm / (4 * wo[2])
+                w_light = p_light ** 2 / (p_light ** 2 + p_bsdf ** 2)
+                terms.append((contrib, pick, w_light, p_bsdf * om, brdf_cos / p_bsdf * lum * (1 - w_light)))
+                physical += contrib
+                hits += p_bsdf * om
+            norm = max(1.0, hits)                   # a GGX sample lands on one patch at most
+            clamped = sum(pick * min(c / pick * wl, yc) + hit / norm * min(vb, yc) for c, pick, wl, hit, vb in terms)
+            cell = sums.setdefault((int(u * W), int(v * H)), [0.0, 0.0, 0])
+            cell[0] += clamped
+            cell[1] += physical
+            cell[2] += 1
+    k = GLASS_RT * EXPOSURE
+    return ({key: c[0] / c[2] * k for key, c in sums.items()}, {key: c[1] / c[2] * k for key, c in sums.items()})
+
+
+def smooth3(pix):
+    """3x3 mean over computed pixels: about the scale at which the proof denoiser keeps detail."""
+    out = {}
+    for x, y in {(a + i, b + j) for a, b in pix for i in (-1, 0, 1) for j in (-1, 0, 1)}:
+        vals = [pix[(x + i, y + j)] for i in (-1, 0, 1) for j in (-1, 0, 1) if (x + i, y + j) in pix]
+        out[(x, y)] = sum(vals) / len(vals)
+    return out
+
+
+def trail_shape(pix, lamp_row, threshold=VISIBLE):
+    """Smoothed map -> first/last lit row, length, breaks (dark rows inside), and for the top,
+    middle and bottom third: width above threshold, width at half the row's peak, row peak."""
+    rows = {}
+    for (x, y), v in smooth3(pix).items():
+        rows.setdefault(y, {})[x] = v
+    lit = sorted(y for y, r in rows.items() if max(r.values()) >= threshold)
+    if not lit:
+        return dict(length=0, breaks=[], top=None, bottom=None)
+    breaks, run = [], 0
+    for y in range(lit[0], lit[-1] + 1):
+        if y in rows and max(rows[y].values()) >= threshold:
+            if run:
+                breaks.append(run)
+            run = 0
+        else:
+            run += 1
+
+    def span(y, level):
+        xs = [x for x, v in rows[y].items() if v >= level]
+        return max(xs) - min(xs) + 1 if xs else 0
+
+    peak = {y: max(rows[y].values()) for y in lit}
+    third = max(1, len(lit) // 3)
+    parts = (lit[:third], lit[third:-third] or lit, lit[-third:])
+
+    def mean(vals):
+        return sum(vals) / len(vals)
+
+    lit_px = [(x, y, v) for y in lit for x, v in rows[y].items() if v >= threshold]
+    return dict(length=lit[-1] - lit[0] + 1, top=lit[0], bottom=lit[-1], gap=lit[0] - lamp_row, breaks=breaks,
+                width=[mean([span(y, threshold) for y in ys]) for ys in parts],
+                fwhm=[mean([span(y, peak[y] / 2) for y in ys]) for ys in parts],
+                level=[mean([peak[y] for y in ys]) for ys in parts], peak=max(peak.values()),
+                area=len(lit_px), x=sum(x * v for x, _, v in lit_px) / sum(v for _, _, v in lit_px))
+
+
+ESTIMATES = {}
+
+
+def estimate4(frame, road="round 4", **kw):
+    """Cached trail_estimate on the final build: road 'round 4' (build.py) or 'round 3'."""
+    key = (frame, road, tuple(sorted(kw.items())))
+    if key not in ESTIMATES:
+        fields = round3_fields(FINAL) if road == "round 3" else kw.pop("fields", None)
+        ESTIMATES[key] = trail_estimate(FINAL, frame, fields, **kw)
+    return ESTIMATES[key]
+
+
+def lamp_row(frame):
+    return uv(frame, U.headlamps(frame, U.settings(None, SPEC2), SPEC2)[0])[1] * H
+
+
+def light_path(frame, camera=None):
+    """lamp -> road -> glass -> lens for the near headlamp: road point (mirror condition),
+    glass crossing, height over the terrace edge, image pixels of lamp and road point."""
+    p = U.settings(None, SPEC2)
+    eye = camera or contract.pose(frame)[:3]
+    lamp = U.headlamps(frame, p, SPEC2)[0]
+    img = (lamp[0], lamp[1], 2 * p["road_z"] - lamp[2])
+    m = (eye[0], -eye[1], eye[2])                        # camera mirrored in the glass
+    s = (m[2] - p["road_z"]) / (m[2] - img[2])
+    road = (m[0] + s * (img[0] - m[0]), m[1] + s * (img[1] - m[1]), p["road_z"])
+    t = -road[1] / (m[1] - road[1])                      # road point -> mirrored camera meets y=0
+    glass = (road[0] + t * (m[0] - road[0]), road[2] + t * (m[2] - road[2]))
+    t8 = (TERRACE[0] - road[1]) / (m[1] - road[1])
+    over = road[2] + t8 * (m[2] - road[2]) - TERRACE[1]
+    edges = SPEC["panes"]["edges"]
+    half = SPEC["panes"]["post_width"] / 2
+    post = next((e for e in edges[1:-1] if abs(glass[0] - e) < half), None)
+    return dict(lamp=lamp, road=road, glass=glass, over_terrace=over, post=post,
+                dry=U.road_fields(road[1], 0.5, 0.5, p, road[0])["dry"],
+                lamp_px=(uv(frame, lamp)[0] * W, uv(frame, lamp)[1] * H),
+                road_px=(uv(frame, road)[0] * W, uv(frame, road)[1] * H))
 
 
 # ---------------------------------------------------------------------------- tests
@@ -1601,9 +1842,13 @@ class Round2(unittest.TestCase):
         kinds = {n.bl_idname for n in mat.node_tree.nodes}
         self.assertIn("ShaderNodeNewGeometry", kinds, "world position: stable metres")
         self.assertNotIn("ShaderNodeTexCoord", kinds)
-        # round 3: the road also depends on x (puddle, packed stretch); sweep both
-        for x in (-8.0, 1.6, 2.3, 3.55, 3.9, 6.6, 9.0):
-            for y in (p["road_y"][0] + 0.05 * i for i in range(0, 281, 2)):
+        # round 3: the road also depends on x; round 4: across the film gradient and through
+        # every dry spot, centre and ragged edge
+        sweeps = [(x, [p["road_y"][0] + 0.05 * i for i in range(0, 281, 2)]) for x in (-8.0, 2.3, 6.6)]
+        for sx, sy, ax, ay in U.ROAD["dry_spots"]:
+            sweeps += [(sx + k * ax, [sy + ay * j / 6 for j in range(-9, 10)]) for k in (0.0, 0.8, 1.1)]
+        for x, ys in sweeps:
+            for y in ys:
                 for edge, grain in ((0.0, 0.0), (0.35, 1.0), (0.5, 0.5), (1.0, 0.0)):
                     env = {"position": (x, y, p["road_z"]), "noise": {"04 edge noise": edge, "04 grain noise": grain}}
                     ref = U.road_fields(y, edge, grain, p, x)
@@ -1756,35 +2001,46 @@ class Round3(unittest.TestCase):
                     self.assertLess(math.dist(a[0], b[0]) + math.dist(a[1], b[1]), 1e-12)
 
     def test_road_water_rim_packed(self):
+        """Round-3 requirement, replaced in round 4 (NOTES, Round 4): the near-mirror puddle and
+        the packed-snow ruts are gone from build.py. They stay in round3_road_fields as the
+        "before" of the round-4 comparisons and are checked here, so that baseline is still
+        the round-3 road."""
         p = U.settings(None, SPEC2)
-        pud, st = U.ROAD["puddle"], U.ROAD["packed"]
-        centre = U.road_fields(pud["y"], 0.5, 0.5, p, pud["x"])
+        self.assertFalse({"puddle", "packed"} & set(U.ROAD), "round 4 removed them")
+        pud, st = ROUND3_ROAD["puddle"], ROUND3_ROAD["packed"]
+        centre = round3_road_fields(pud["y"], 0.5, 0.5, p, pud["x"])
         self.assertEqual(centre["water"], 1.0)
-        self.assertAlmostEqual(centre["roughness"], U.ROAD["roughness"]["water"], 12)
-        edge = U.road_fields(pud["y"], 0.5, 0.5, p, pud["x"] + pud["ax"] * (1 + pud["rim"] / pud["ay"] / 2))
+        self.assertAlmostEqual(centre["roughness"], ROUND3_ROAD["roughness"]["water"], 12)
+        edge = round3_road_fields(pud["y"], 0.5, 0.5, p, pud["x"] + pud["ax"] * (1 + pud["rim"] / pud["ay"] / 2))
         self.assertGreater(edge["rim"], 0.5, "rough slush rim around the water")
         self.assertGreater(edge["roughness"], 0.5)
-        k = U.ROAD["roughness"]
+        k = ROUND3_ROAD["roughness"]
         self.assertTrue(k["water"] < k["rut"] < k["dry"] < k["rim"] < k["packed"])
         rut = p["road_y"][0] + 3.5 * 2 + 1.75 - U.WHEEL_LOCAL[0][1]         # lane 3 inner rut
-        inside = U.road_fields(rut, 0.5, 0.5, p, (st["x0"] + st["x1"]) / 2)
-        outside = U.road_fields(rut, 0.5, 0.5, p, st["x1"] + 2.0)
+        inside = round3_road_fields(rut, 0.5, 0.5, p, (st["x0"] + st["x1"]) / 2)
+        outside = round3_road_fields(rut, 0.5, 0.5, p, st["x1"] + 2.0)
         self.assertGreater(inside["packed"], 0.99)
         self.assertGreater(inside["roughness"], 0.85, "matte packed snow in the rut")
         self.assertLess(outside["roughness"], 0.1, "wet rut beyond the stretch")
-        between = U.road_fields(rut + 0.78, 0.5, 0.5, p, (st["x0"] + st["x1"]) / 2)
+        between = round3_road_fields(rut + 0.78, 0.5, 0.5, p, (st["x0"] + st["x1"]) / 2)
         self.assertEqual(between["packed"], 0.0, "only the ruts are packed")
-        self.assertEqual(U.road_fields(-12.2, 0.5, 0.5, p, 2.3)["snow"], 1.0, "front snow edge kept")
+        self.assertEqual(round3_road_fields(-12.2, 0.5, 0.5, p, 2.3)["snow"], 1.0, "front snow edge kept")
+        self.assertEqual(U.road_fields(-12.2, 0.5, 0.5, p, 2.3)["snow"], 1.0, "and still there in round 4")
+        # round 4 has no standing water: aggregate relief 0.15 on the film, more on a dry spot
+        self.assertGreater(U.ROAD["bump_dry"], U.ROAD["bump"])
         mat = next(m for m in FINAL["bpy"].data.materials if m.name == "04_asphalt")
         bump = next(n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeBump")
         link = next(a for a, b in mat.node_tree.links if b is bump.inputs["Strength"])
-        for x, want in ((pud["x"], 0.0), (pud["x"] + 5, U.ROAD["bump"])):
-            env = {"position": (x, pud["y"], p["road_z"]), "noise": {"04 edge noise": 0.5, "04 grain noise": 0.5}}
-            self.assertAlmostEqual(evaluate(mat.node_tree, link, env), want, 12, "no relief under standing water")
+        spot = U.ROAD["dry_spots"][0]
+        for x, y, want in ((pud["x"], pud["y"], U.ROAD["bump"]), (spot[0], spot[1], U.ROAD["bump_dry"])):
+            env = {"position": (x, y, p["road_z"]), "noise": {"04 edge noise": 0.5, "04 grain noise": 0.5}}
+            self.assertAlmostEqual(evaluate(mat.node_tree, link, env), want, 12)
 
     def test_trail_changes_with_the_surface(self):
-        """Calculated: continuous on wet asphalt, sharper on water, broken on packed snow."""
-        grid = dict(step=0.05, half=0.9, y_span=(-20.5, -13.5))
+        """Round-3 requirement on the round-3 road (the baseline): continuous on wet asphalt,
+        sharper on water, broken on packed snow. Round 4 replaces it with
+        Round4.test_dry_spots_cut_the_trail on the current road."""
+        grid = dict(step=0.05, half=0.9, y_span=(-20.5, -13.5), fields=round3_fields(FINAL))
         wet = trail_runs(trail_map(FINAL, 115, **grid))
         water = trail_runs(trail_map(FINAL, 173, **grid))
         packed = trail_runs(trail_map(FINAL, 205, **grid))
@@ -1829,6 +2085,123 @@ class Round3(unittest.TestCase):
                 self.assertEqual(nearest > 35.0, expect_free, nearest)
 
 
+class Round4(unittest.TestCase):
+    """One readable trail from the existing car. Trail numbers are calculations with the
+    proof clamp (trail_estimate), not renders; see NOTES, Round 4."""
+
+    def test_light_path_and_occlusion(self):
+        """lamp -> wet film -> glass -> lens at the acceptance frames; the first structure the
+        rays meet is the terrace edge, which lets the whole carriageway through."""
+        p = U.settings(None, SPEC2)
+        for f in ACCEPT4:
+            lp = light_path(f)
+            with self.subTest(frame=f):
+                self.assertTrue(-17.0 < lp["road"][1] < -16.5, "lamp image point on the third lane")
+                self.assertLess(lp["dry"], 0.01, "the image point is on the wet film")
+                self.assertGreater(lp["over_terrace"], 0.4)
+                self.assertTrue(1.2 < lp["glass"][1] < 1.35)
+                self.assertEqual(lp["post"] is not None, f == 144, "only 144 crosses an opaque post")
+                self.assertLess(abs(lp["lamp_px"][0] - lp["road_px"][0]), 1e-6, "trail hangs straight down")
+                self.assertAlmostEqual(lp["road_px"][1] - lp["lamp_px"][1], 46.2, delta=0.6)
+        for f in (115, 173, 199, 279):
+            cx, cy, cz, _ = contract.pose(f)
+
+            def over(y, z):
+                return z + (TERRACE[0] - y) / (-cy - y) * (cz - z) - TERRACE[1]
+            self.assertGreater(over(p["road_y"][1], p["road_z"]), 0.09, "near curb still seen")
+            self.assertLess(over(-9.0, p["road_z"] + p["curb"]), 0.0, "near sidewalk hidden from y -10")
+
+    def test_one_soft_trail_at_173_and_199(self):
+        """One continuous trail from under the lamp almost to the near curb, wider and dimmer
+        toward its end, no compact flash; round 3 had the puddle's flash at 173 and the packed
+        ruts' cuts at 199."""
+        src = clamp_level(U.settings(None, SPEC2)) * GLASS_RT * EXPOSURE
+        for f in (173, 199):
+            s = trail_shape(estimate4(f)[0], lamp_row(f))
+            before = trail_shape(estimate4(f, "round 3")[0], lamp_row(f))
+            with self.subTest(frame=f):
+                self.assertGreaterEqual(s["length"], 40)
+                self.assertEqual(s["breaks"], [])
+                self.assertLess(s["gap"], 30.0)
+                self.assertGreater(s["length"] / max(s["width"]), 2.5, "elongated")
+                self.assertGreater(s["fwhm"][2], 1.5 * s["fwhm"][0], "wider end")
+                self.assertLess(s["level"][2], 0.9 * s["level"][0], "dimmer end")
+                self.assertLess(s["peak"], 1.5 * s["level"][0], "no flash")
+                self.assertTrue(0.2 < s["level"][0] / src < 0.5)
+                self.assertGreater(s["area"], 1.25 * before["area"])
+        before = trail_shape(estimate4(173, "round 3")[0], lamp_row(173))
+        self.assertGreater(before["peak"], 3 * before["level"][0], "round 3: the puddle flashed")
+        self.assertTrue(trail_shape(estimate4(199, "round 3")[0], lamp_row(199))["breaks"], "round 3: cut")
+
+    def test_dry_spots_cut_the_trail(self):
+        """World-fixed dry spots cut the trail at 190 (its dim end) and 250 (its middle); it is
+        whole at 115, 173, 199, 207 and 279."""
+        p = U.settings(None, SPEC2)
+        for f, cut in ((115, False), (173, False), (190, True), (199, False), (207, False), (250, True),
+                       (279, False)):
+            s = trail_shape(estimate4(f)[0], lamp_row(f))
+            with self.subTest(frame=f):
+                self.assertGreaterEqual(s["length"], 40)
+                self.assertEqual(bool(s["breaks"]) and max(s["breaks"]) >= 4, cut, s["breaks"])
+        for sx, sy, ax, ay in U.ROAD["dry_spots"]:
+            inside = U.road_fields(sy, 0.5, 0.5, p, sx)
+            self.assertEqual(inside["dry"], 1.0)
+            self.assertAlmostEqual(inside["roughness"], U.ROAD["roughness"]["dry"], 12)
+            self.assertEqual(U.road_fields(sy, 0.5, 0.5, p, sx + 2.2 * ax)["dry"], 0.0)
+            self.assertEqual(U.road_fields(sy + 2.2 * ay, 0.5, 0.5, p, sx)["dry"], 0.0)
+
+    def test_film_has_no_mirror_patch(self):
+        """Round 3 had water 0.02 and ruts 0.06 on the trail band: GGX samples of such a mirror
+        are far above the proof clamp. Now the film eases from 0.18 (far) to 0.30 (near), the
+        ruts never go below 0.16 before the grain, and the drift with the coarse noise changes
+        the trail's shape."""
+        p = U.settings(None, SPEC2)
+        band = [(x / 2, y / 10) for x in range(-22, 27) for y in range(-215, -119, 3)]
+
+        def lowest(fields, noise):
+            return min(fields(y, e, g, p, x)["roughness"] for x, y in band for e in noise for g in noise)
+        self.assertGreaterEqual(lowest(U.road_fields, (0.3, 0.7)), 0.14)
+        self.assertGreaterEqual(lowest(U.road_fields, (0.0, 1.0)), 0.08)
+        self.assertLessEqual(lowest(round3_road_fields, (0.3, 0.7)), 0.03)
+        far, near = (U.road_fields(y, 0.5, 0.5, p)["roughness"] for y in (-20.75, -12.6))   # off the ruts
+        self.assertAlmostEqual(far, U.ROAD["roughness"]["far"], 12)
+        self.assertAlmostEqual(near, U.ROAD["roughness"]["near"], 3)
+        rut = U.road_fields(p["lane_y"] + U.WHEEL_LOCAL[0][1], 0.5, 0.5, p)
+        self.assertEqual(rut["wet"], 1.0)
+        self.assertLess(rut["albedo"], U.ROAD["albedo"]["film"])
+        self.assertAlmostEqual(rut["roughness"], U.ROAD["roughness"]["rut_min"], 12)
+        shapes = [trail_shape(trail_estimate(FINAL, 173, lambda x, y, e=e: U.road_fields(y, e, 0.5, p, x))[0],
+                              lamp_row(173)) for e in (0.2, 0.8)]
+        self.assertGreater(shapes[1]["fwhm"][0], 1.15 * shapes[0]["fwhm"][0], "uneven film, other trail")
+
+    def test_no_step_smooth_and_reverse(self):
+        """The trail rides on the keyed car: even steps through 207-208; through 288-289 the car
+        keeps its step and the image point only feels the camera stopping for the close-up;
+        frames give the same trail in any order."""
+        cols = [light_path(f)["road_px"][0] for f in range(203, 213)]
+        steps = [b - a for a, b in zip(cols, cols[1:])]
+        self.assertLess(max(steps) - min(steps), 0.05, "px per frame")
+        self.assertLess(max(abs(b - a) for a, b in zip(steps, steps[1:])), 0.01)
+        pts = [light_path(f, closeup_camera(f)[0])["road"] for f in range(284, 294)]
+        d = [math.dist(a, b) for a, b in zip(pts, pts[1:])]
+        self.assertLess(max(d) - min(d), 0.003, "metres per frame")
+        fwd = [trail_shape(trail_estimate(FINAL, f)[0], lamp_row(f)) for f in (207, 208)]
+        back = [trail_shape(trail_estimate(FINAL, f)[0], lamp_row(f)) for f in (208, 207)][::-1]
+        self.assertEqual(fwd, back)
+        self.assertLessEqual(abs(fwd[1]["length"] - fwd[0]["length"]), 2)
+        self.assertAlmostEqual(fwd[1]["x"] - fwd[0]["x"], cols[5] - cols[4], delta=1.5)
+
+    def test_one_car_nothing_on_the_glass(self):
+        """Still one car, keyed on its root and wheels only: no second car, no animated texture,
+        no light of its own on the glass, no sound object."""
+        obs = objects(FINAL)
+        self.assertEqual(sorted(n for n in obs if n.startswith("04_car")), ["04_car", "04_car_body"])
+        animated = sorted(n for n, o in obs.items() if all_fcurves(o))
+        self.assertEqual(animated, ["04_car"] + [f"04_wheel_{w}" for w in U.WHEEL_NAMES])
+        for o in obs.values():
+            self.assertLessEqual(apply(world_matrix(o, 1), (0, 0, 0))[1], -8.0, o.name)
+
+
 def terrace_clearance(rows):
     """Height at the terrace edge y=-8 of the ray from the glass to the near headlamp."""
     out = []
@@ -1847,12 +2220,90 @@ def side_fragment(ctx, frame):
     return look(ctx, frame, [side])["headlamp_L"]["px2"]
 
 
+def report_round4():
+    p = U.settings(None, SPEC2)
+    k, r = U.ROAD["roughness"], U.ROAD
+    lum = emission_of(next(m for m in FINAL["bpy"].data.materials if m.name == "04_headlamp"))
+    src, src_phys = clamp_level(p) * GLASS_RT * EXPOSURE, lum * GLASS_RT * EXPOSURE
+    print("ROUND 4 | CALCULATION, not a render. Proof settings of core/proof.py: 960x540, 10 samples, denoiser, "
+          "glossy bounces 3, sample_clamp_indirect 3.0, AgX, -1.05 EV")
+    print(f"road now: film roughness {k['far']} on the far lanes (y <= {r['film_y'][0]}) easing to {k['near']} at the "
+          f"near curb (y >= {r['film_y'][1]}), drift +-{r['uneven'] / 2} with the coarse noise; ruts {k['rut_drop']} "
+          f"glossier, never below {k['rut_min']}; {len(r['dry_spots'])} dry spots, roughness {k['dry']}")
+    print("road before (round 3): wet 0.16, ruts 0.06, puddle 0.02 with rim at (2.3,-16.9), packed-snow ruts x 3.7..6.7")
+    print(f"clamp = {clamp_level(p):.3f} in luminance for 5000 K; near-headlamp share of light-tree picks assumed "
+          f"{LIGHT_SHARE}; glass reflection picked with probability {GLASS_RT:.3f}")
+    print(f"lamp (diffuser) image in the glass: {src:.4f} with the clamp, {src_phys:.3f} without; trail visible >= "
+          f"{VISIBLE} after a 3x3 mean (clamped), >= 0.03 (physical, as in round 3)")
+    print("\nframe | lamp px -> road px | road point   glass x,z  over terrace | BEFORE clamped len/breaks/peak "
+          "| AFTER clamped rows, breaks, width t/m/b, fwhm t/m/b, level t/m/b, peak, area | physical len/peak")
+    for f in ACCEPT4:
+        lp = light_path(f)
+        b = trail_shape(estimate4(f, "round 3")[0], lamp_row(f))
+        clamped, physical = estimate4(f)
+        a, ph = trail_shape(clamped, lamp_row(f)), trail_shape(physical, lamp_row(f), 0.03)
+        path = (f"{f:4d} | ({lp['lamp_px'][0]:5.1f},{lp['lamp_px'][1]:5.1f})->({lp['road_px'][0]:5.1f},"
+                f"{lp['road_px'][1]:5.1f}) | ({lp['road'][0]:5.2f},{lp['road'][1]:6.2f}) ({lp['glass'][0]:5.2f},"
+                f"{lp['glass'][1]:4.2f}) {lp['over_terrace']:4.2f}")
+        if lp["post"] is not None:
+            print(path + f" | behind the opaque post at x={lp['post']:+.1f}: hidden, not compensated "
+                  f"(after: {a['length']} px of edge left)")
+            continue
+        fmt = lambda v: "/".join(f"{x:.1f}" for x in v)
+        lev = lambda v: "/".join(f"{x:.4f}" for x in v)
+        print(path + f" | {b['length']:2d}/{len(b['breaks'])}/{b['peak']:.4f} | {a['top']}-{a['bottom']} "
+              f"{str(a['breaks']):5s} {fmt(a['width'])} {fmt(a['fwhm'])} {lev(a['level'])} {a['peak']:.4f} "
+              f"{a['area']:3d} | {ph['length']:2d}/{ph.get('peak', 0):.3f}")
+    print("\nacceptance, px at 960x540 (calculated):")
+    for f in (173, 199):
+        for label, road in (("before", "round 3"), ("after", "round 4")):
+            clamped, physical = estimate4(f, road)
+            a, ph = trail_shape(clamped, lamp_row(f)), trail_shape(physical, lamp_row(f), 0.03)
+            print(f"   {f} {label:6s}: clamped length {a['length']} px (rows {a['top']}-{a['bottom']}), breaks "
+                  f"{a['breaks']}, width {max(a['width']):.1f} px max (top {a['width'][0]:.1f}, end {a['width'][2]:.1f}), "
+                  f"half-max width top {a['fwhm'][0]:.1f} -> end {a['fwhm'][2]:.1f}, gap to lamp {a['gap']:.1f} px, "
+                  f"trail/lamp {a['level'][0] / src:.2f} (top third), peak/lamp {a['peak'] / src:.2f}; physical length "
+                  f"{ph['length']} px, gap {ph.get('gap', float('nan')):.1f}, peak/lamp {ph.get('peak', 0) / src_phys:.2f}")
+    print("\nnear-headlamp share of light-tree picks (assumption) at 173:")
+    for share in (0.1, 0.3, 0.6):
+        out = []
+        for road in ("round 3", "round 4"):
+            a = trail_shape(estimate4(173, road, light_share=share)[0], lamp_row(173))
+            out.append(f"{road}: length {a['length']}, top level {a['level'][0] / src if a['length'] else 0:.2f} of "
+                       f"the lamp, peak {a['peak'] / src if a['length'] else 0:.2f}, area {a.get('area', 0)}")
+        print(f"   {share}: " + " | ".join(out))
+    hidden, cuts = [], []
+    for f in range(100, 289):
+        u = light_path(f)["road_px"][0] / W
+        if 0 <= u <= 1 and post_band(f, u) is not None:
+            hidden.append(f)
+    for f in range(100, 289, 3):
+        if light_path(f)["post"] is None:
+            a = trail_shape(estimate4(f)[0], lamp_row(f))
+            if a["breaks"] and max(a["breaks"]) >= 4:
+                cuts.append(f"{f}({max(a['breaks'])})")
+    print(f"\nlamp column behind an opaque profile on frames {hidden}")
+    print(f"dry spots cut the trail (every 3rd frame, gap px): {' '.join(cuts)}")
+    for e in (0.2, 0.5, 0.8):
+        fields = (lambda x, y, e=e: U.road_fields(y, e, 0.5, p, x))
+        a = trail_shape(trail_estimate(FINAL, 173, fields)[0], lamp_row(173))
+        print(f"coarse noise {e} under the whole trail at 173: half-max width {'/'.join(f'{x:.1f}' for x in a['fwhm'])}, "
+              f"area {a['area']}")
+    cx, cy, cz, _ = contract.pose(173)
+    for y, z, what in ((p["road_y"][1], p["road_z"], "near curb"), (-9.0, p["road_z"] + p["curb"], "sidewalk y -9")):
+        over = z + (TERRACE[0] - y) / (-cy - y) * (cz - z)
+        print(f"ray to the {what} passes the terrace edge y=-8 at z {over:+.3f} (173)")
+    print()
+
+
 def report_round3():
     p = U.settings(None, SPEC2)
-    pud, st = U.ROAD["puddle"], U.ROAD["packed"]
+    pud, st = ROUND3_ROAD["puddle"], ROUND3_ROAD["packed"]
+    road3 = round3_fields(FINAL)
     print(f"ROUND 3 | close-up camera from {'core/extension.py' if extension else 'tasks/round-three formulas'}; "
           f"car x = -15.5 + (f-1)*20/(3.6*60), y -24.25, z -0.45, keys 1 and 288, linear beyond")
-    print(f"road: wet asphalt roughness {U.ROAD['roughness']['dry']} (round 2: {ROUND2_ROAD['dry']}); puddle centre "
+    print("(trail columns below use the round-3 road kept in round3_road_fields; build.py has the round-4 road)")
+    print(f"road: wet asphalt roughness {ROUND3_ROAD['roughness']['dry']} (round 2: {ROUND2_ROAD['dry']}); puddle centre "
           f"({pud['x']}, {pud['y']}) half {pud['ax']} x {pud['ay']} m, rim {pud['rim']} m; packed-snow ruts x "
           f"{st['x0']}..{st['x1']}; lanterns near x0 {p['lamp_x0']} / far x0 {p['lamp_far_x0']} every "
           f"{p['lamp_far_spacing']} m (round 2: x0 2, far stagger 10)")
@@ -1870,7 +2321,7 @@ def report_round3():
             g = [uv(k, U.headlamps(k, p, SPEC2)[0]) for k in (f - 1, f, f + 1)]
             sp0, sp1 = (g[1][0] - g[0][0]) * W, (g[2][0] - g[1][0]) * W
             glint = f"({g[1][0] * W:6.1f},{g[1][1] * H:5.1f})"
-            tm = trail_map(FINAL, f, **grid)
+            tm = trail_map(FINAL, f, road3, **grid)
             after = trail_runs(tm)
             def road_point(k_):
                 eye, img = contract.pose(k_), U.headlamps(k_, p, SPEC2)[0]
@@ -1897,7 +2348,7 @@ def report_round3():
                   f"= px ({img['uv'][0] * W:.1f},{img['uv'][1] * H:.1f}), length {px(fr, rr):.1f} px, path {where}")
     print("\ntwo short reflections (calculated, per glowing part; angle 90 = vertical streak)")
     for f in (81, 115, 173, 205):
-        tm = trail_map(FINAL, f, **grid)
+        tm = trail_map(FINAL, f, road3, **grid)
         parts = {name: trail_part(tm, name) for name in ("headlamp_L", "headlamp_strip_L", "headlamp_R")}
         cells = [f"{n.replace('headlamp_', '')}: ({v['centre'][0]:.0f},{v['centre'][1]:.0f}) {v['angle']:.0f} deg "
                  f"{v['length']:.0f} px peak {v['peak']:.2f}" for n, v in parts.items() if v]
@@ -2033,6 +2484,7 @@ def report():
 
 if __name__ == "__main__":
     if "--report" in sys.argv:
+        report_round4()
         report_round3()
         report_round2()
         report()

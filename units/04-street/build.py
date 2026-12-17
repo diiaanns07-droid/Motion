@@ -12,10 +12,12 @@ import bpy, touch the camera, world, render settings or other collections, and u
 bpy.ops. Round 2: the drive is read from spec["continuity"]["street"] when present (the
 same values stay here as the fallback for the first-round base), the headlamps wrap
 round the corner with a thin edge strip, and the road is wet with darker wheel ruts.
-Round 3: the two keys run on linearly through the 289-432 close-up; under the headlamp
-image the wet asphalt meets a small puddle with a rough slush rim and then a stretch of
-matte packed-snow ruts, so the reflection changes as the car moves; lanterns are moved
-so none shows in the gold sphere near (0.47, 0.47) at frame 432.
+Round 3: the two keys run on linearly through the 289-432 close-up; lanterns are moved
+so none shows in the gold sphere near (0.47, 0.47) at frame 432. Round 4: the near-mirror
+puddle and the packed-snow ruts of round 3 are gone; the carriageway carries a thin water
+film whose roughness eases from the far lanes to the near curb, so the near headlamp is
+drawn out into one soft trail that widens and dims toward the camera, and a few dry spots
+on its path interrupt it between the acceptance frames. Lamp power is unchanged.
 """
 import math
 
@@ -58,24 +60,32 @@ PARAMS = {
 }
 STREET_KEYS = ("car_x_frame1", "speed_kmh", "direction", "lane_y", "road_z", "curb", "street_end_y")
 
-# Wet winter carriageway. Albedo and roughness of dry asphalt, the darker wet wheel ruts,
-# the ragged slush margin at the curbs and the fine aggregate; distances in metres.
+# Wet winter carriageway, round 4. A thin water film whose roughness eases from "far" on the
+# far lanes to "near" at the near curb (film_y), with a slow +-uneven/2 drift from the coarse
+# noise: the headlamp seen in it is drawn out into one soft trail, sharper under the lamp and
+# wider and dimmer toward the camera. Wheel ruts are darker and slightly glossier, never a
+# mirror (rut_min). Dry spots have ragged edges and the matte, lighter asphalt; the slush
+# margin at the curbs and the fine aggregate stay as in round 2. World metres.
 ROAD = {
     "rut_core": 0.10, "rut_edge": 0.28, "rut_wobble": 0.16,
     "snow_margin": 0.42, "snow_jitter": 0.50, "snow_soft": 0.05,
-    "albedo": {"dry": 0.042, "rut": 0.020, "snow": 0.55, "grain": 0.02,
-               "water": 0.015, "rim": 0.12, "packed": 0.45},
-    "roughness": {"dry": 0.16, "rut": 0.06, "snow": 0.85, "grain": 0.08,
-                  "water": 0.02, "rim": 0.60, "packed": 0.90},
+    "albedo": {"film": 0.042, "rut": 0.020, "snow": 0.55, "dry": 0.065, "grain": 0.02},
+    "roughness": {"far": 0.18, "near": 0.30, "rut_drop": 0.04, "rut_min": 0.16, "snow": 0.85,
+                  "dry": 0.62, "grain": 0.08},
+    "film_y": (-19.5, -12.5),      # "far" up to this y, easing to "near" from the second y
+    "uneven": 0.10,                # film roughness drifts by +-0.05 with the coarse edge noise
     "ior": 1.33,                   # water film
-    "edge_scale": 0.35,            # ragged edges, noise per metre
+    "edge_scale": 0.35,            # ragged edges and the slow drift, noise per metre
     "grain_scale": 18.0,           # aggregate, noise per metre
-    "bump": 0.15,                  # aggregate relief; none under standing water
-    # Round 3, on the path of the headlamp image in the road (y about -16.8): a shallow
-    # puddle with a rough slush rim where the trail passes near frame 173, then a stretch
-    # where the ruts are packed matte snow (frames about 189-225). World metres.
-    "puddle": {"x": 2.3, "y": -16.9, "ax": 1.3, "ay": 0.7, "rim": 0.12, "soft": 0.03, "jitter": 0.12},
-    "packed": {"x0": 3.7, "x1": 6.7, "soft": 0.3, "jitter": 0.4},
+    "bump": 0.15, "bump_dry": 0.25,  # aggregate relief on the film and on the dry spots
+    # Dry spots (x, y, half length along X, half width along Y) on the path of the near
+    # headlamp's image in the road. The trail is cut near frames 100, 127, 158, 188 (its dim
+    # end), 221, 250 (its middle) and 266, and is whole at 115, 173, 199, 207 and 279.
+    "dry_spots": ((-3.45, -15.2, 0.35, 0.60), (-1.45, -16.4, 0.35, 0.70), (0.95, -14.2, 0.35, 0.60),
+                  (3.25, -13.35, 0.30, 0.50), (6.05, -17.3, 0.45, 0.80), (7.75, -15.0, 0.40, 0.60),
+                  (9.50, -18.2, 0.40, 0.70)),
+    "dry_soft": 0.15,              # edge softness, in spot radii
+    "dry_jitter": (0.12, 0.24),    # fine (aggregate) and coarse raggedness of the edge, in radii
 }
 
 # Car in its own frame: origin on the road under the car centre, +X forward, +Y left.
@@ -247,54 +257,56 @@ def _ease(x):
     return x * x * (3.0 - 2.0 * x)
 
 
-def _road_patches(x, y, edge_noise, grain_noise, r):
-    """Puddle water, its rough slush rim and the packed-snow rut stretch at world (x, y).
-    Same operations, in the same order, as the shader nodes."""
-    pud, st = r["puddle"], r["packed"]
-    dx = (x - pud["x"]) * (1.0 / pud["ax"])
-    dy = (y - pud["y"]) * (1.0 / pud["ay"])
-    q = math.sqrt(dx * dx + dy * dy) + (grain_noise * pud["jitter"] + -pud["jitter"] / 2)
-    s = 1.0 / (2 * pud["soft"])
-    water = 1.0 - _ease(q * s + (0.5 - s))
-    rim_q = 1.0 + pud["rim"] / min(pud["ax"], pud["ay"])
-    rim = (1.0 - _ease(q * s + (0.5 - rim_q * s))) - water
-    jit = edge_noise * st["jitter"] + -st["jitter"] / 2
-    s2 = 1.0 / (2 * st["soft"])
-    inside = ((1.0 - _ease((jit - x) * s2 + (st["x0"] * s2 + 0.5)))
-              * (1.0 - _ease((x - jit) * s2 + (0.5 - st["x1"] * s2))))
-    return water, rim, inside
+def _dry_spots(x, y, edge_noise, grain_noise, r):
+    """1 inside a dry spot, 0 on the water film, a ragged soft edge between. Same operations,
+    in the same order, as the shader nodes."""
+    fine, coarse = r["dry_jitter"]
+    jit = grain_noise * fine + (edge_noise * coarse + -(fine + coarse) / 2)
+    s = 1.0 / (2 * r["dry_soft"])
+    dry = 0.0
+    for sx, sy, ax, ay in r["dry_spots"]:
+        dx = (x - sx) * (1.0 / ax)
+        dy = (y - sy) * (1.0 / ay)
+        q = math.sqrt(dx * dx + dy * dy) + jit
+        dry = max(dry, 1.0 - _ease(q * s + (0.5 - s)))
+    return dry
 
 
 def road_fields(y, edge_noise, grain_noise, p, x=None):
-    """Wet rut, curb slush, puddle, packed snow, albedo and roughness of the carriageway at
-    world (x, y) in metres. Without x the round-3 puddle and packed stretch are left out.
+    """Wheel rut, curb slush, film gradient, dry spot, albedo and roughness of the carriageway
+    at world (x, y) in metres. Without x the dry spots are left out.
 
     edge_noise and grain_noise are the 0..1 noise values the shader samples at the same
     world position (scales ROAD["edge_scale"], ROAD["grain_scale"] per metre). The ruts sit
-    where tyres run, the car's track half-width either side of every lane centre."""
+    where tyres run, the car's track half-width either side of every lane centre. film is 1
+    on the far lanes and 0 at the near curb."""
     road_lo, road_hi = p["road_y"]
     lane = (road_hi - road_lo) / 4
     track = WHEEL_LOCAL[0][1]
     r = ROAD
+    k, a = r["roughness"], r["albedo"]
     u = math.fmod(y - road_lo, lane)
     d = abs(abs(u - lane / 2) - track) + edge_noise * r["rut_wobble"] - r["rut_wobble"] / 2
     wet = 1.0 - _ease((d - r["rut_core"]) / (r["rut_edge"] - r["rut_core"]))
     curb = min(y - road_lo, road_hi - y)
     margin = edge_noise * r["snow_jitter"] + r["snow_margin"] - r["snow_jitter"] / 2
     snow = 1.0 - _ease((curb - margin) / (2 * r["snow_soft"]) + 0.5)
-    water, rim, inside = (0.0, 0.0, 0.0) if x is None else _road_patches(x, y, edge_noise, grain_noise, r)
-    packed = wet * inside
+    far_y, near_y = r["film_y"]
+    inv = 1.0 / (near_y - far_y)
+    film = 1.0 - _ease(y * inv + -far_y * inv)
+    base = film * (k["far"] - k["near"]) + k["near"]
+    base = edge_noise * r["uneven"] + (base + -r["uneven"] / 2)
+    rut = max(base - k["rut_drop"], k["rut_min"])
+    dry = 0.0 if x is None else _dry_spots(x, y, edge_noise, grain_noise, r)
 
-    def layered(c):
-        v = wet * (c["rut"] - c["dry"]) + c["dry"]
-        v = snow * (c["snow"] - c["dry"]) + v
-        for mask, key in ((packed, "packed"), (water, "water"), (rim, "rim")):
-            v = mask * (c[key] - v) + v
+    def layered(c, film_value, rut_value):
+        v = wet * (rut_value - film_value) + film_value
+        v = snow * (c["snow"] - v) + v
+        v = dry * (c["dry"] - v) + v
         return (grain_noise * c["grain"] + v) + -c["grain"] / 2
 
-    albedo, rough = layered(r["albedo"]), layered(r["roughness"])
-    return dict(wet=wet, snow=snow, packed=packed, water=water, rim=rim, albedo=albedo,
-                roughness=min(1.0, max(0.0, rough)))
+    albedo, rough = layered(a, a["film"], a["rut"]), layered(k, base, rut)
+    return dict(wet=wet, snow=snow, film=film, dry=dry, albedo=albedo, roughness=min(1.0, max(0.0, rough)))
 
 
 # ------------------------------------------------------------------------- geometry
@@ -585,13 +597,14 @@ def _noise(tree, vector, scale, detail, label):
 
 def _asphalt(bpy, p):
     """Wet carriageway: road_fields() as nodes. World position, so the pattern is fixed in
-    metres whatever the pivot; darker glossy ruts, ragged slush at the curbs, a puddle with
-    a rough rim, a stretch of packed-snow ruts, aggregate bump that a grazing beam picks
-    out and that standing water smooths away."""
+    metres whatever the pivot: the water film's roughness gradient and slow drift, darker
+    slightly glossier ruts, ragged slush at the curbs, dry spots, and aggregate bump that a
+    grazing beam picks out, a little stronger on the dry spots."""
     r = ROAD
+    k, a = r["roughness"], r["albedo"]
     road_lo, road_hi = p["road_y"]
     lane = (road_hi - road_lo) / 4
-    mat, tree, bsdf = _principled(bpy, PREFIX + "asphalt", (r["albedo"]["dry"],) * 3, r["roughness"]["dry"])
+    mat, tree, bsdf = _principled(bpy, PREFIX + "asphalt", (a["film"],) * 3, k["near"])
     _set_input(bsdf, ("IOR",), r["ior"])
     geo = tree.nodes.new("ShaderNodeNewGeometry")
     xyz = tree.nodes.new("ShaderNodeSeparateXYZ")
@@ -609,33 +622,36 @@ def _asphalt(bpy, p):
     margin = _math(tree, "MULTIPLY_ADD", edge, r["snow_jitter"], r["snow_margin"] - r["snow_jitter"] / 2)
     snow = _fall(tree, _math(tree, "MULTIPLY_ADD", _math(tree, "SUBTRACT", curb, margin),
                              1.0 / (2 * r["snow_soft"]), 0.5))
-    pud, st = r["puddle"], r["packed"]
-    dx = _math(tree, "MULTIPLY", _math(tree, "SUBTRACT", x, pud["x"]), 1.0 / pud["ax"])
-    dy = _math(tree, "MULTIPLY", _math(tree, "SUBTRACT", y, pud["y"]), 1.0 / pud["ay"])
-    q = _math(tree, "SQRT", _math(tree, "ADD", _math(tree, "MULTIPLY", dx, dx), _math(tree, "MULTIPLY", dy, dy)))
-    q = _math(tree, "ADD", q, _math(tree, "MULTIPLY_ADD", grain, pud["jitter"], -pud["jitter"] / 2))
-    s = 1.0 / (2 * pud["soft"])
-    water = _fall(tree, _math(tree, "MULTIPLY_ADD", q, s, 0.5 - s))
-    rim_q = 1.0 + pud["rim"] / min(pud["ax"], pud["ay"])
-    rim = _math(tree, "SUBTRACT", _fall(tree, _math(tree, "MULTIPLY_ADD", q, s, 0.5 - rim_q * s)), water)
-    jit = _math(tree, "MULTIPLY_ADD", edge, st["jitter"], -st["jitter"] / 2)
-    s2 = 1.0 / (2 * st["soft"])
-    inside = _math(tree, "MULTIPLY",
-                   _fall(tree, _math(tree, "MULTIPLY_ADD", _math(tree, "SUBTRACT", jit, x), s2, st["x0"] * s2 + 0.5)),
-                   _fall(tree, _math(tree, "MULTIPLY_ADD", _math(tree, "SUBTRACT", x, jit), s2, 0.5 - st["x1"] * s2)))
-    packed = _math(tree, "MULTIPLY", wet, inside)
+    far_y, near_y = r["film_y"]
+    inv = 1.0 / (near_y - far_y)
+    film = _fall(tree, _math(tree, "MULTIPLY_ADD", y, inv, -far_y * inv))
+    base = _math(tree, "MULTIPLY_ADD", film, k["far"] - k["near"], k["near"])
+    base = _math(tree, "MULTIPLY_ADD", edge, r["uneven"], _math(tree, "ADD", base, -r["uneven"] / 2))
+    rut = _math(tree, "MAXIMUM", _math(tree, "SUBTRACT", base, k["rut_drop"]), k["rut_min"])
+    fine, coarse = r["dry_jitter"]
+    jit = _math(tree, "MULTIPLY_ADD", grain, fine, _math(tree, "MULTIPLY_ADD", edge, coarse, -(fine + coarse) / 2))
+    s = 1.0 / (2 * r["dry_soft"])
+    dry = None
+    for sx, sy, ax, ay in r["dry_spots"]:
+        dx = _math(tree, "MULTIPLY", _math(tree, "SUBTRACT", x, sx), 1.0 / ax)
+        dy = _math(tree, "MULTIPLY", _math(tree, "SUBTRACT", y, sy), 1.0 / ay)
+        q = _math(tree, "SQRT", _math(tree, "ADD", _math(tree, "MULTIPLY", dx, dx), _math(tree, "MULTIPLY", dy, dy)))
+        spot = _fall(tree, _math(tree, "MULTIPLY_ADD", _math(tree, "ADD", q, jit), s, 0.5 - s))
+        dry = spot if dry is None else _math(tree, "MAXIMUM", dry, spot)
 
-    def layered(c, clamp):
-        v = _math(tree, "MULTIPLY_ADD", wet, c["rut"] - c["dry"], c["dry"])
-        v = _math(tree, "MULTIPLY_ADD", snow, c["snow"] - c["dry"], v)
-        for mask, key in ((packed, "packed"), (water, "water"), (rim, "rim")):
-            v = _math(tree, "MULTIPLY_ADD", mask, _math(tree, "SUBTRACT", c[key], v), v)
+    def layered(c, film_value, rut_value, clamp):
+        if isinstance(film_value, float):
+            v = _math(tree, "MULTIPLY_ADD", wet, rut_value - film_value, film_value)
+        else:
+            v = _math(tree, "MULTIPLY_ADD", wet, _math(tree, "SUBTRACT", rut_value, film_value), film_value)
+        v = _math(tree, "MULTIPLY_ADD", snow, _math(tree, "SUBTRACT", c["snow"], v), v)
+        v = _math(tree, "MULTIPLY_ADD", dry, _math(tree, "SUBTRACT", c["dry"], v), v)
         return _math(tree, "ADD", _math(tree, "MULTIPLY_ADD", grain, c["grain"], v), -c["grain"] / 2, clamp=clamp)
 
-    tree.links.new(layered(r["albedo"], False), bsdf.inputs["Base Color"])
-    tree.links.new(layered(r["roughness"], True), bsdf.inputs["Roughness"])
+    tree.links.new(layered(a, a["film"], a["rut"], False), bsdf.inputs["Base Color"])
+    tree.links.new(layered(k, base, rut, True), bsdf.inputs["Roughness"])
     bump = tree.nodes.new("ShaderNodeBump")
-    tree.links.new(_math(tree, "MULTIPLY_ADD", water, -r["bump"], r["bump"]), bump.inputs["Strength"])
+    tree.links.new(_math(tree, "MULTIPLY_ADD", dry, r["bump_dry"] - r["bump"], r["bump"]), bump.inputs["Strength"])
     bump.inputs["Distance"].default_value = 0.004
     tree.links.new(grain, bump.inputs["Height"])
     tree.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
