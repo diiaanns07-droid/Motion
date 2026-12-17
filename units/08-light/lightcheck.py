@@ -575,8 +575,29 @@ def probe_plan(stage, spec=None):
     return items
 
 
-CURRENT = "r3"
-PLANS = {"r1": legacy_plan, "r2": round2_plan, "r3": light.plan, "probe": probe_plan}
+ROUND5_NEW = ("08_ball_rim", "08_ball_warm", "08_needle_tips")
+
+
+def round3_plan(stage, spec=None):
+    """Round-3 plan (commit b576087): the current plan without the round-5 lamps, with the
+    crown key still seen by mirror rays (its image fell on the relief of the gold ball)."""
+    out = []
+    for item in light.plan(stage, spec):
+        if item["name"] in ROUND5_NEW:
+            continue
+        if item["name"] == "08_tree_key":
+            item = dict(item, visible_glossy=True)
+        out.append(item)
+    return out
+
+
+CURRENT = "r5"
+PLANS = {"r1": legacy_plan, "r2": round2_plan, "r3": round3_plan, "r5": light.plan, "probe": probe_plan}
+
+
+def matte_items(plan, stage):
+    """Lamps that light matte surfaces (round 5: mirror-only lamps have diffuse off)."""
+    return [i for i in PLANS[plan](stage, SPEC) if i.get("visible_diffuse", True)]
 
 
 def bounce(stage, srcs, palette="harness", norm="kernel"):
@@ -608,7 +629,7 @@ def unit_table(stage, plan=CURRENT, samples=None):
     key = (stage, plan)
     if samples is None and key in _TABLES:
         return _TABLES[key]
-    srcs = [source(item) for item in PLANS[plan](stage, SPEC)]
+    srcs = [source(item) for item in matte_items(plan, stage)]
     occ = boxes(stage)
     rows = [(g, p, [s.unit_irradiance(p, n, occ) for s in srcs])
             for g, p, n in (samples if samples is not None else visible_samples(stage))]
@@ -835,14 +856,14 @@ def emitter_visibility(item, stage):
     return count
 
 
-def ball_highlights(frames=(250, 279, 288)):
+def ball_highlights(frames=(250, 279, 288), plan=CURRENT):
     """Mirror highlights of every home lamp on the hero ball, after exposure."""
     hero = CONT["hero"]
     centre, radius = tuple(hero["center"]), hero["radius"]
     occ = boxes("home")
     gain = 2.0 ** EXPOSURE
     out = []
-    for item in light.plan("home", SPEC):
+    for item in PLANS[plan]("home", SPEC):
         src = source(item)
         entry = dict(name=item["name"], glossy=item["visible_glossy"], seen=False, frames=[], radiance=0.0)
         to_light = sub(src.c, centre)
@@ -1015,7 +1036,7 @@ def fill_variants(stage="shell", palette="harness", rib=0.09):
 
 def contributions(stage, point, normal, card, plan=CURRENT, palette="harness"):
     """Luminance after exposure at one point, split by lamp (direct) plus bounce."""
-    srcs = [source(item) for item in PLANS[plan](stage, SPEC)]
+    srcs = [source(item) for item in matte_items(plan, stage)]
     occ = boxes(stage)
     gain = 2.0 ** EXPOSURE
     out = {s.item["name"]: card_lum(card, s.item["color"], s.irradiance(point, normal, occ)) * gain for s in srcs}
@@ -1339,7 +1360,7 @@ def _crown_path(p, target, step=0.02):
 def needle_luminance(p, plan=CURRENT, palette="harness", toward=None):
     """Luminance after exposure of a needle at p inside the crown: every lamp attenuated by the
     needle cloud on its way in, random needle orientation (mean cosine 0.5)."""
-    srcs = [source(item) for item in PLANS[plan]("home", SPEC)]
+    srcs = [source(item) for item in matte_items(plan, "home")]
     albedo = ALBEDO[palette]["home"]["tree"]
     occ = boxes("home")[:1]
     rgb = [0.0, 0.0, 0.0]
@@ -1465,7 +1486,7 @@ def frame_audit(frames=AUDIT_FRAMES, plan=CURRENT, stride=1):
             spans = contract.spans(f)
         else:
             spans = {"home": (0.0, 1.0)}
-        rows, hidden, seen, cuts = [], {}, {}, {}
+        rows, hidden, seen, cuts, mirror = [], {}, {}, {}, {}
         for stage, (a, b) in spans.items():
             occ = boxes(stage)
             eye = camera_any(f)[0]
@@ -1481,10 +1502,16 @@ def frame_audit(frames=AUDIT_FRAMES, plan=CURRENT, stride=1):
                 cover = item["name"] == "08_lamp_glow"             # inside the 06 diffuser
                 pts = [q for q in src.samples() if (lambda px: px and 0 <= px[0] <= WIDTH and 0 <= px[1] <= HEIGHT)(project_px(f, q))]
                 if pts:
+                    facing = any(src.emits_to(eye, q) and not blocked(eye, q, occ) and
+                                 not (cover and hits_sphere(eye, q, light.LAMP_GLOW, DIFFUSER_RADIUS))
+                                 for q in pts)
+                    if not item.get("visible_diffuse", True):
+                        # Round 5: a mirror-only strip faces the ball, so it faces the lens too;
+                        # camera and transmission visibility are off (checked by the tests).
+                        mirror[item["name"]] = facing
+                        continue
                     hidden[item["name"]] = all(blocked(eye, q, occ[:1]) for q in pts)
-                    seen[item["name"]] = any(src.emits_to(eye, q) and not blocked(eye, q, occ) and
-                                             not (cover and hits_sphere(eye, q, light.LAMP_GLOW, DIFFUSER_RADIUS))
-                                             for q in pts)
+                    seen[item["name"]] = facing
                 cut = paths.get((stage, item["name"]))
                 if cut and cut["blocked"] > 0:
                     cuts[item["name"]] = cut["blocked"]
@@ -1495,6 +1522,7 @@ def frame_audit(frames=AUDIT_FRAMES, plan=CURRENT, stride=1):
                         brightest=max(rows) if rows else None,
                         soffit_hidden=sorted(k for k, v in hidden.items() if v),
                         facing_lens=sorted(k for k, v in seen.items() if v),
+                        mirror_only_in_frame=sorted(k for k, v in mirror.items() if v),
                         paths_cut=cuts))
     return out
 

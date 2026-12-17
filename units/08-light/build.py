@@ -19,9 +19,15 @@ volume in finish and home with soft light instead of a higher exposure.
 * ``08_lamp_glow`` dim source inside the floor-lamp diffuser of 06 (home);
 * ``08_relief_side`` soft side light along the relief of 06 (home);
 * ``08_fabric_soft`` soft warm light on the sofa fabric (home);
-* ``08_tree_key`` light on the front of the crown; the only lamp the gold ball
-  reflects as a bright point (home);
-* ``08_tree_rim`` back light from the curtain side separating the branches (home).
+* ``08_tree_key`` light on the front of the crown (home); since round 5 it lights the
+  tree only and leaves no image in the gold ball;
+* ``08_tree_rim`` back light from the curtain side separating the branches (home);
+* ``08_ball_rim`` round 5: narrow strip seen only by mirror rays, a grazing reflection
+  along the outer rim of the gold ball, away from the relief (home).
+
+Round 5 splits each lamp's work with Cycles ray visibility: mirror rays only
+(diffuse off), tree and room only (glossy off). glint.py places the strip by the law
+of reflection from the real camera of every frame.
 
 ``build(ctx)`` creates only these lights and the pendant fixtures, links them to
 ``ctx["collection"]`` and never touches the camera, world, exposure, colour
@@ -92,6 +98,14 @@ RELIEF_SIDE = dict(kelvin=2700.0, energy=120.0, location=(4.30, 5.00, 1.75), yaw
                    width=0.80, height=1.60, spread=60.0)
 TREE_RIM = dict(kelvin=3000.0, energy=330.0, location=(4.61, 3.61, 2.53),
                 target=(3.95, 2.70, 1.20), radius=0.12, cone=50.0, blend=0.85)   # right half of the crown
+# Round 5 · the close-up of the gold ball. The integrator's relief sits on the front of
+# the ball: no lamp may be mirrored into the central 55 % of the disc or the upper third
+# of the body. glint.optimise() places a narrow strip so that its mirror image runs along
+# the left rim (rho 0.86-0.98) in every frame 279-432 (candidate "A left rim"). Radiance
+# P / (pi * A) times the spread profile, both measured in Blender 5.2.5.
+BALL_RIM = dict(kelvin=3000.0, energy=0.065, location=(2.722, 2.795, 1.156),
+                direction=(0.831, -0.509, 0.225), x_hint=(0.263, 0.002, -0.965),
+                size=(0.773, 0.025), spread=81.4)
 MATERIALS = {
     "site_black": dict(base=(0.02, 0.02, 0.022), roughness=0.55),
     "site_bulb": dict(base=(0.9, 0.85, 0.75), roughness=0.2, kelvin=SITE["kelvin"],
@@ -221,11 +235,14 @@ def continuity(spec=None):
 def make_light(name, stages, kind, kelvin, energy, location, group, role, motivation,
                direction=None, target=None, x_hint=(1.0, 0.0, 0.0), size=None, spread=180.0,
                radius=None, cone=None, blend=None, glossy=True, shadow=True, transmission=False,
-               rgb=None):
+               rgb=None, diffuse=True):
     """One light description. Angles in degrees; stored in radians like Blender.
 
     ``rgb`` overrides the Planckian colour (the evening sky is off the locus);
-    ``kelvin`` then records its correlated colour temperature.
+    ``kelvin`` then records its correlated colour temperature. ``diffuse`` and
+    ``glossy`` are the Cycles ray visibilities that split what a lamp does: a lamp
+    with diffuse=False lights nothing and is only seen in mirrors; glossy=False
+    lights matte surfaces without a reflected image.
     """
     if target is not None:
         direction = _norm(tuple(t - s for s, t in zip(location, target)))
@@ -234,7 +251,7 @@ def make_light(name, stages, kind, kelvin, energy, location, group, role, motiva
                 color=tuple(rgb) if rgb else kelvin_rgb(kelvin), energy=float(energy), location=tuple(location),
                 direction=direction, x_hint=tuple(x_hint), quaternion=quaternion(direction, x_hint),
                 group=group, role=role, motivation=motivation, visible_glossy=glossy, use_shadow=shadow,
-                visible_transmission=transmission)
+                visible_transmission=transmission, visible_diffuse=diffuse)
     if kind == "AREA":
         item.update(size=tuple(size), spread=math.radians(spread))
     else:
@@ -335,15 +352,22 @@ def light_configs(spec=None):
 
     lights.append(make_light(
         "08_tree_key", ("home",), "SPOT", TREE_KEY["kelvin"], TREE_KEY["energy"], TREE_KEY["location"],
-        "08_warm", "light on the front of the crown", "ceiling spot toward the tree; its reflection is "
-        "the one bright point on the gold ball", target=TREE_KEY["target"], radius=TREE_KEY["radius"],
-        cone=TREE_KEY["cone"], blend=TREE_KEY["blend"]))
+        "08_warm", "light on the front of the crown", "ceiling spot toward the tree; not seen by mirror "
+        "rays, its image fell on the relief of the gold ball", target=TREE_KEY["target"],
+        radius=TREE_KEY["radius"], cone=TREE_KEY["cone"], blend=TREE_KEY["blend"], glossy=False))
 
     lights.append(make_light(
         "08_tree_rim", ("home",), "SPOT", TREE_RIM["kelvin"], TREE_RIM["energy"],
         TREE_RIM["location"], "08_warm", "back light on the branches",
         "light from the curtain side separating branches from the wall", target=TREE_RIM["target"],
         radius=TREE_RIM["radius"], cone=TREE_RIM["cone"], blend=TREE_RIM["blend"], glossy=False))
+
+    lights.append(make_light(
+        "08_ball_rim", ("home",), "AREA", BALL_RIM["kelvin"], BALL_RIM["energy"], BALL_RIM["location"],
+        "08_mirror", "narrow grazing reflection along the outer rim of the gold ball",
+        "strip softbox seen only by mirror rays; lights nothing in the room",
+        direction=BALL_RIM["direction"], x_hint=BALL_RIM["x_hint"], size=BALL_RIM["size"],
+        spread=BALL_RIM["spread"], diffuse=False))
     return lights
 
 
@@ -465,7 +489,33 @@ def build(ctx):
     spec = ctx.get("spec")
     collection = ctx["collection"]
     report = dict(stage=stage, objects=[], skipped=[], exposure=ctx.get("exposure"))
-    for item in plan(stage, spec):
+    create_lights(bpy, collection, plan(stage, spec), report)
+    for part in fixtures(stage, spec):
+        mesh = bpy.data.meshes.new(part["name"])
+        mesh.from_pydata(part["vertices"], [], part["faces"])
+        if hasattr(mesh, "update"):
+            mesh.update()
+        mesh.materials.append(_material(bpy, part["material"], report["skipped"]))
+        if part["smooth"]:
+            for polygon in mesh.polygons:
+                polygon.use_smooth = True
+        obj = bpy.data.objects.new(part["name"], mesh)
+        collection.objects.link(obj)
+        if not part["cast_shadow"]:
+            # The bulb glows around its own downlight; it must not shade it.
+            _optional(obj, "visible_shadow", False, report["skipped"])
+        obj["08_role"] = part["role"]
+        report["objects"].append(obj.name)
+    report["skipped"] = sorted(set(report["skipped"]))
+    return report
+
+
+def create_lights(bpy, collection, items, report):
+    """Light objects for plan items, linked to ``collection``. build() uses it for its own
+    plan; the local render check (closeup_render.py) uses it to compare plans through the
+    same code path. Returns the objects in plan order."""
+    made = []
+    for item in items:
         light = bpy.data.lights.new(item["name"], item["type"])
         light.energy = item["energy"]
         light.color = item["color"]
@@ -494,25 +544,13 @@ def build(ctx):
             _optional(obj, "visible_transmission", False, report["skipped"])
         if not item["visible_glossy"]:
             _optional(obj, "visible_glossy", False, report["skipped"])
+        if not item.get("visible_diffuse", True):
+            # Mirror rays only: no light on any matte surface, in a volume or through glass.
+            _optional(obj, "visible_diffuse", False, report["skipped"])
+            _optional(obj, "visible_volume_scatter", False, report["skipped"])
         _optional(obj, "lightgroup", item["group"], report["skipped"])
         obj["08_role"] = item["role"]
         obj["08_kelvin"] = item["kelvin"]
         report["objects"].append(obj.name)
-    for part in fixtures(stage, spec):
-        mesh = bpy.data.meshes.new(part["name"])
-        mesh.from_pydata(part["vertices"], [], part["faces"])
-        if hasattr(mesh, "update"):
-            mesh.update()
-        mesh.materials.append(_material(bpy, part["material"], report["skipped"]))
-        if part["smooth"]:
-            for polygon in mesh.polygons:
-                polygon.use_smooth = True
-        obj = bpy.data.objects.new(part["name"], mesh)
-        collection.objects.link(obj)
-        if not part["cast_shadow"]:
-            # The bulb glows around its own downlight; it must not shade it.
-            _optional(obj, "visible_shadow", False, report["skipped"])
-        obj["08_role"] = part["role"]
-        report["objects"].append(obj.name)
-    report["skipped"] = sorted(set(report["skipped"]))
-    return report
+        made.append(obj)
+    return made

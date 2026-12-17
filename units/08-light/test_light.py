@@ -103,7 +103,7 @@ def fake_bpy(modern=True):
                      rotation_quaternion=(1.0, 0.0, 0.0, 0.0))
     if modern:
         obj_attrs.update(visible_camera=True, visible_transmission=True, visible_diffuse=True,
-                         visible_glossy=True, visible_shadow=True, lightgroup="")
+                         visible_glossy=True, visible_shadow=True, visible_volume_scatter=True, lightgroup="")
 
     class FakeObject(Strict):
         ALLOWED = obj_attrs
@@ -259,9 +259,10 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(light.fixtures("shell", SPEC), light.fixtures("drawing", SPEC))
         self.assertEqual(sorted(by["finish"]), ["08_console_glow", "08_cove_niche", "08_fill_evening",
                                                 "08_fill_terrace", "08_spot_veneer", "08_warm_return"])
+        # Round 5 adds the mirror-only strip for the close-up of the gold ball.
         self.assertEqual(sorted(set(by["home"]) - set(by["finish"])),
-                         ["08_fabric_soft", "08_lamp_glow", "08_relief_side", "08_spot_table", "08_tree_key",
-                          "08_tree_rim"])
+                         ["08_ball_rim", "08_fabric_soft", "08_lamp_glow", "08_relief_side", "08_spot_table",
+                          "08_tree_key", "08_tree_rim"])
         for name in ("08_cove_niche", "08_spot_veneer", "08_console_glow", "08_fill_evening", "08_warm_return"):
             self.assertEqual(by["finish"][name], by["home"][name])
         evening = by["home"]["08_fill_evening"]
@@ -339,6 +340,14 @@ class PlanTests(unittest.TestCase):
 
     def test_every_source_points_into_the_room(self):
         for item in light.light_configs(SPEC):
+            if not item["visible_diffuse"]:
+                # Round 5: a mirror-only strip faces the ball from behind, so its axis runs
+                # toward the facade. It lights nothing (diffuse, volume, camera and
+                # transmission off), so the facade sees no new light; only mirrors see it.
+                self.assertFalse(item["visible_transmission"])
+                self.assertTrue(item["visible_glossy"])
+                self.assertNotEqual(check.first_boundary(item["location"], item["direction"]), "glazing")
+                continue
             if item["type"] == "POINT":
                 self.assertLess(check.glazing_share(item), 0.10)   # omnidirectional bulb in the diffuser
                 continue
@@ -506,14 +515,20 @@ class ExposureTests(unittest.TestCase):
 
 class HighlightTests(unittest.TestCase):
     def test_single_bright_point_on_the_ball(self):
-        # Round 3: the crown key makes the one point (also the response at 352); the lamp bulb
-        # drops to 12 W so the 06 diffuser does not clip, and the ball reflects that diffuser.
-        points = [h["name"] for h in check.ball_highlights() if h["point"]]
+        # Round 3: the crown key made the one point (also the response at 352); the lamp bulb
+        # dropped to 12 W so the 06 diffuser does not clip, and the ball reflects that diffuser.
+        points = [h["name"] for h in check.ball_highlights(plan="r3") if h["point"]]
         self.assertEqual(points, ["08_tree_key"])
-        for h in check.ball_highlights():
+        for h in check.ball_highlights(plan="r3"):
             if h["name"] == "08_tree_key":
                 self.assertTrue(h["frames"], "the highlight must face the camera in home frames")
-            if h["name"] == "08_lamp_glow":
+        # Round 5 changes the requirement: that point fell on the relief, so no lamp leaves a
+        # point on the ball; its one accent is the narrow rim strip (Round5Tests).
+        now = check.ball_highlights()
+        self.assertEqual([h["name"] for h in now if h["point"]], [])
+        self.assertEqual([h["name"] for h in now if h["seen"]], ["08_ball_rim"])
+        for h in now:
+            if h["name"] in ("08_lamp_glow", "08_tree_key"):
                 self.assertFalse(h["glossy"])
 
     def test_glossy_planes_stay_soft(self):
@@ -642,20 +657,21 @@ class Round3Tests(unittest.TestCase):
     def test_continuation_reflection_shows_the_city_and_one_point(self):
         audit = {r["frame"]: r for r in check.closeup_audit(frames=(342, 352, 432))}
         for f, row in audit.items():
-            self.assertEqual(row["lamps"], {}, f"no lamp panel in the ball at {f}")
+            # Round 5: the only lamp image allowed is the narrow rim strip, never a panel.
+            self.assertLessEqual(set(row["lamps"]), {"08_ball_rim"}, f"no lamp panel in the ball at {f}")
+            for lamp in row["lamps"].values():
+                self.assertLess(lamp["px"], 0.03 * math.pi * row["disc_px"] ** 2, f)
             self.assertGreater(row["window"], 0.05, "the window (city) stays in the reflection")
             self.assertLess(row["brightest"], check.AGX_WHITE_LOW)
         hero = tuple(CONT["hero"]["center"])
         for f in (342, 352, 432):
-            (name, u, v), = check.key_highlight(f)
+            (name, u, v), = check.key_highlight(f, plan="r3")
             self.assertEqual(name, "08_tree_key")
             cx, cy = check.project_px(f, hero)
             self.assertLess(math.hypot(u * check.WIDTH - cx, v * check.HEIGHT - cy), audit[f]["disc_px"])
-        size = check.highlight_size(432)
+            self.assertEqual(check.key_highlight(f), [], "round 5: no point lamp on the ball")
+        size = check.highlight_size(432, plan="r3")
         self.assertLess(size["08_tree_key"], 6.0, "one local highlight, not a panel")
-        (_, u, v), = check.key_highlight(432)
-        self.assertGreater(math.hypot((u - check.LOCAL_ACCENT[0]) * check.WIDTH,
-                                      (v - check.LOCAL_ACCENT[1]) * check.HEIGHT), 60.0)
 
     def test_continuation_camera(self):
         x, y, z, shift = check.contract.pose(288)
@@ -737,6 +753,95 @@ class Round3Tests(unittest.TestCase):
         self.assertEqual(SPEC.get("seed"), 1729)
 
 
+# ---------------------------------------------------------------- round 5
+
+glint = _load("glint_08_test", UNIT / "glint.py")
+
+
+class Round5Tests(unittest.TestCase):
+    """Close-up of the gold ball: lamp images by the law of reflection (glint.py)."""
+
+    def test_round3_key_image_falls_on_the_relief(self):
+        # The reproducible defect: in the round-3 plan the crown key is seen by mirror rays
+        # and its image lies in the upper third of the body in every frame, inside the
+        # central 55 % at 342-352.
+        bad = {(n, f): (share, core, upper) for n, f, share, core, upper in
+               glint.relief_violations(check.PLANS["r3"]("home", SPEC))}
+        self.assertEqual({n for n, _ in bad}, {"08_tree_key"})
+        self.assertEqual(sorted(f for _, f in bad), list(glint.FRAMES))
+        for f in (342, 343, 352):
+            self.assertGreater(bad[("08_tree_key", f)][1], 0.0, f"core of the disc at {f}")
+        self.assertGreaterEqual(bad[("08_tree_key", 432)][0], 1.0)
+
+    def test_no_lamp_image_in_the_relief_zone(self):
+        items = light.plan("home", SPEC)
+        self.assertEqual(glint.relief_violations(items), [])
+        key = {i["name"]: i for i in items}["08_tree_key"]
+        self.assertFalse(key["visible_glossy"], "the key lights the crown only")
+        self.assertTrue(key["visible_diffuse"])
+        # Turning the key's mirror rays back on brings the defect back: the check is live.
+        again = [dict(i, visible_glossy=True) if i["name"] == "08_tree_key" else i for i in items]
+        self.assertTrue(glint.relief_violations(again, frames=(432,)))
+
+    def test_light_aimed_at_the_centre_is_detected(self):
+        for xn, yn in ((0.0, 0.0), (0.0, 0.25), (-0.3, 0.1), (0.2, 0.45)):
+            lamp = glint.aimed_lamp(xn, yn)
+            found = glint.relief_violations([lamp], frames=(384, 432))
+            self.assertEqual(len(found), 2, (xn, yn))
+            for name, frame, share, core, upper in found:
+                self.assertGreater(share, 0.9, (xn, yn, frame))
+        # The same lamp on the rim band (below the upper third) passes.
+        lamp = glint.aimed_lamp(-0.92, -0.2, size=0.02)
+        self.assertEqual(glint.relief_violations([lamp], frames=(432,)), [])
+
+    def test_rim_glint_runs_along_the_outer_rim(self):
+        rim = {i["name"]: i for i in light.plan("home", SPEC)}["08_ball_rim"]
+        for f in glint.FRAMES:
+            fp = glint.footprint(f, rim)
+            self.assertGreater(fp["lit"], 0.0, f)
+            self.assertEqual(fp["protected"], 0.0, f)
+            self.assertGreater(fp["in_band"], 0.95, f)
+            self.assertEqual(fp["blocked"], 0.0, f)
+            self.assertGreater(fp["centroid"][2], glint.BAND[0], f)
+        full = glint.footprint(432, rim)
+        self.assertTrue(45.0 <= full["arc_deg"] <= 80.0, full["arc_deg"])
+        self.assertLessEqual(full["width_rho"], glint.TARGET_WIDTH)
+        self.assertTrue(150.0 < full["centroid"][3] < 250.0, "left rim, away from the crown")
+        disc = glint.Disc(432)
+        self.assertLess(abs(full["centroid_px"][0] - disc.centre_px[0]) - 0.8 * disc.radius_px, 0.2 * disc.radius_px)
+
+    def test_mirror_only_lamp_lights_nothing(self):
+        rim = {i["name"]: i for i in light.plan("home", SPEC)}["08_ball_rim"]
+        self.assertEqual((rim["visible_diffuse"], rim["visible_glossy"], rim["visible_transmission"]),
+                         (False, True, False))
+        self.assertNotIn("08_ball_rim", [i["name"] for i in check.matte_items(check.CURRENT, "home")])
+        before = check.estimate("home", "r3")
+        after = check.estimate("home", check.CURRENT)
+        self.assertEqual([r[3] for r in before], [r[3] for r in after], "matte light unchanged by the strip")
+        report, bpy, collection = run_build("home")
+        obj = next(o for o in collection.linked if o.name == "08_ball_rim")
+        self.assertFalse(obj.visible_camera or obj.visible_diffuse or obj.visible_volume_scatter or
+                         obj.visible_transmission)
+        self.assertTrue(obj.visible_glossy and obj.data.use_shadow)
+        self.assertEqual(obj.lightgroup, "08_mirror")
+
+    def test_three_candidates_one_error_function(self):
+        ranked = glint.optimise()
+        self.assertEqual([r["name"] for r in ranked][0], "A left rim")
+        self.assertEqual(len(ranked), 3)
+        self.assertLess(ranked[0]["error"], 0.1)
+        self.assertGreater(ranked[1]["error"], 10 * ranked[0]["error"] + 0.5)
+        crown = next(r for r in ranked if r["name"] == "C right rim")
+        self.assertGreater(crown["parts"]["missing"] + crown["parts"]["blocked"], 10.0, "behind the crown")
+        # The built strip is candidate A (rounded to the millimetre).
+        rim = {i["name"]: i for i in light.plan("home", SPEC)}["08_ball_rim"]
+        best = ranked[0]["item"]
+        self.assertLess(math.dist(rim["location"], best["location"]), 0.002)
+        self.assertLess(math.dist(rim["direction"], best["direction"]), 0.002)
+        self.assertAlmostEqual(math.degrees(rim["spread"]), math.degrees(best["spread"]), delta=0.2)
+        self.assertLess(glint.error(rim), 0.1)
+
+
 # ---------------------------------------------------------------- Blender interface
 
 class BuildTests(unittest.TestCase):
@@ -756,7 +861,8 @@ class BuildTests(unittest.TestCase):
                 self.assertFalse(obj.visible_camera)
                 self.assertEqual(obj.visible_transmission, item["visible_transmission"])
                 self.assertEqual(obj.visible_glossy, item["visible_glossy"])
-                self.assertTrue(obj.visible_diffuse)
+                self.assertEqual(obj.visible_diffuse, item["visible_diffuse"])
+                self.assertEqual(obj.visible_volume_scatter, item["visible_diffuse"])
                 self.assertEqual((obj.rotation_mode, obj.rotation_quaternion, obj.location),
                                  ("QUATERNION", item["quaternion"], item["location"]))
                 self.assertEqual(obj.lightgroup, item["group"])
