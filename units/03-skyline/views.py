@@ -14,6 +14,7 @@ Everything here is an estimate: no Blender, no glass material, no tree branches.
     python units/03-skyline/views.py --module build/03-skyline/build_r2.py
     python units/03-skyline/views.py --hero-rule full      # A/B: round-two darkening, same city
     python units/03-skyline/views.py --drawing             # openings on the drawing lines, 110-122
+    python units/03-skyline/views.py --cues                # round 4: the two depth groups, before/after
 """
 import argparse
 import math
@@ -132,7 +133,7 @@ KIT = 1 << 30                                      # owner flag of a roof kit fa
 class Panorama:
     """The city seen from the ornament centre through a pinhole facing -Y."""
 
-    def __init__(self, sky, city, radiance):
+    def __init__(self, sky, city, radiance, tags=None):
         a0, a1, b0, b1 = PAN
         self.w, self.h = int(round((a1 - a0) / CELL)), int(round((b1 - b0) / CELL))
         self.code = [bytearray(self.w) for _ in range(self.h)]
@@ -143,6 +144,8 @@ class Panorama:
         self.win = [[0.0] * self.w for _ in range(self.h)]
         self.registry, self.energy = [], {}
         self.owner = [array("I", bytes(4 * self.w)) for _ in range(self.h)]   # volume + 1, kit marked
+        self.tags = tags or {}                       # id(window) -> group number, nearer cells overwrite
+        self.tagmap = [bytearray(self.w) for _ in range(self.h)]
         self.volumes, self._owner = [], 0
         order = [(b.origin[1] + v.y1, b, vi, v) for b in city.buildings for vi, v in enumerate(b.volumes)]
         for b in city.buildings:
@@ -188,23 +191,27 @@ class Panorama:
                         continue
                     self.registry.append((b, w))
                     wid = len(self.registry) + 1
+                    tag = self.tags.get(id(w), 0)
                     self.fill([world(s, z) for s, z in ((w.s0, w.z0), (w.s1, w.z0), (w.s1, w.z1), (w.s0, w.z1))],
-                              0, wid, 0.0, 0.0)
+                              0, wid, 0.0, 0.0, tag)
                     total = 0.0
                     for a0_, a1_, c0, c1, lum in self.pieces(sky, w, world, normal, radiance):
                         d = measure.delta(TRANS * BALL_R * lum, 1.0, 0.0) if lum else 0.0
                         self.fill([world(s, z) for s, z in ((a0_, c0), (a1_, c0), (a1_, c1), (a0_, c1))],
-                                  2 if d >= measure.VISIBLE else 1, wid, 0.0, lum)
+                                  2 if d >= measure.VISIBLE else 1, wid, 0.0, lum, tag)
                         total += lum * (a1_ - a0_) * (c1 - c0)
                     self.energy[wid] = total
         self.sat_bg, self.sat_win = self._integral(self.bg), self._integral(self.win)
+        self.sat_tag = {t: self._integral([[x if g == t else 0.0 for x, g in zip(row, marks)]
+                                           for row, marks in zip(self.win, self.tagmap)])
+                        for t in sorted(set(self.tags.values()))}
 
     def plane(self, p):
         depth = HERO[1] - p[1]
         a, b = (p[0] - HERO[0]) / depth, (p[2] - HERO[2]) / depth
         return (a - PAN[0]) / CELL, (PAN[3] - b) / CELL
 
-    def fill(self, corners, code, wid, bg, win):
+    def fill(self, corners, code, wid, bg, win, tag=0):
         pts = [self.plane(p) for p in corners]
         ys = [p[1] for p in pts]
         j0, j1 = max(0, math.ceil(min(ys) - 0.5)), min(self.h, math.floor(max(ys) - 0.5) + 1)
@@ -224,6 +231,7 @@ class Panorama:
                 self.owner[j][i0:i1] = array("I", (self._owner,)) * (i1 - i0)
                 self.bg[j][i0:i1] = [bg] * (i1 - i0)
                 self.win[j][i0:i1] = [win] * (i1 - i0)
+                self.tagmap[j][i0:i1] = bytes((tag,)) * (i1 - i0)
                 count += i1 - i0
         return count
 
@@ -246,14 +254,16 @@ class Panorama:
                 cur[i + 1] = above[i + 1] + acc
         return sat
 
-    def mean(self, x0, y0, x1, y1):
-        """Mean background and mean window light under a pixel footprint (energy preserving)."""
+    def mean(self, x0, y0, x1, y1, tags=False):
+        """Mean background and mean window light under a pixel footprint (energy preserving);
+        with tags, the mean light of every tagged group follows."""
         x0, x1 = max(0, min(self.w, int(math.floor(x0)))), max(0, min(self.w, int(math.ceil(x1))))
         y0, y1 = max(0, min(self.h, int(math.floor(y0)))), max(0, min(self.h, int(math.ceil(y1))))
         if x1 <= x0 or y1 <= y0:
             return None
         area = (x1 - x0) * (y1 - y0)
-        return tuple((s[y1][x1] - s[y0][x1] - s[y1][x0] + s[y0][x0]) / area for s in (self.sat_bg, self.sat_win))
+        sats = [self.sat_bg, self.sat_win] + ([self.sat_tag[t] for t in sorted(self.sat_tag)] if tags else [])
+        return tuple((s[y1][x1] - s[y0][x1] - s[y1][x0] + s[y0][x0]) / area for s in sats)
 
     def visible(self):
         """Window ids seen from the ornament through the glazing (posts and frame excluded)."""
@@ -468,6 +478,122 @@ def analyse(sky, city, radiance, ball_frames=BALL_FRAMES, stability=range(408, 4
     return summary, flat, ball, steady
 
 
+def cue_frame(pan, frame):
+    """Round 4: footprint, energy and relative intensity of every tagged group in the
+    ornament on one frame. Relative intensity: mean window light over the group pixels
+    divided by the median window light of the other lit city pixels (scene-linear, the
+    same frame and panorama); delta: display difference over the pixel's own background."""
+    basis = camera_at(frame)
+    cu, cv = project_uv(frame, HERO)
+    r_px = math.tan(math.asin(HERO_R / math.dist(basis[0], HERO))) * basis[3] / SPEC["camera"]["sensor"] * W
+    i0, i1 = max(0, int(cu * W - r_px) - 2), min(W, int(cu * W + r_px) + 3)
+    j0, j1 = max(0, int(cv * H - r_px) - 2), min(H, int(cv * H + r_px) + 3)
+    corners = {}
+    for j in range(j0, j1 + 1):
+        for i in range(i0, i1 + 1):
+            ray = reflection_ray(frame, i / W, j / H, basis)
+            if ray and ray[1][1] < -1e-6:
+                d = ray[1]
+                corners[(i, j)] = pan.plane((HERO[0] + d[0], HERO[1] + d[1], HERO[2] + d[2]))
+    k_exp = 2.0 ** measure.EXPOSURE * TRANS * BALL_R
+    tags = sorted(pan.sat_tag)
+    groups, others = {t: [] for t in tags}, []
+    for j in range(j0, j1):
+        for i in range(i0, i1):
+            ray = reflection_ray(frame, (i + 0.5) / W, (j + 0.5) / H, basis)
+            if not ray or isinstance(through_glass(*ray), str):
+                continue
+            quad = [corners.get(c) for c in ((i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1))]
+            quad = [q for q in quad if q]
+            if not quad:
+                continue
+            m = pan.mean(min(q[0] for q in quad), min(q[1] for q in quad),
+                         max(q[0] for q in quad) + 1e-9, max(q[1] for q in quad) + 1e-9, tags=True)
+            if m is None:
+                continue
+            bg, win, own = m[0], m[1], m[2:]
+            delta = measure.agx(k_exp * (bg + win)) - measure.agx(k_exp * bg)
+            for t, x in zip(tags, own):
+                if x > 1e-9:
+                    groups[t].append((i, j, x, delta))
+            rest = win - sum(own)
+            if rest > 1e-6:
+                others.append(rest)
+    median = statistics.median(others) if others else 0.0
+    out = {}
+    for t, px in groups.items():
+        if not px:
+            out[t] = dict(px=0)
+            continue
+        light = [x for _, _, x, _ in px]
+        out[t] = dict(px=len(px), box=_box([(i, j) for i, j, _, _ in px]), energy=round(sum(light), 4),
+                      mean=round(statistics.mean(light), 4), rel=round(statistics.mean(light) / median, 2) if median else None,
+                      peak_delta=round(max(d for *_, d in px), 3))
+    return out, round(median, 4), round(r_px, 1)
+
+
+def cue_report(sky, lots, radiance):
+    """Round 4 acceptance numbers: the two depth groups before and after the cue pass, in the
+    ornament on the cue frames and in the flat reflection on 115 and 279...288."""
+    viewer = sky.make_viewer(SPEC, measure.ROOT)
+    view = sky.view_range(SPEC, measure.ROOT)
+    after = sky.plan_city(lots, SPEC["seed"], view, viewer=viewer)
+    keep = sky._depth_cues
+    sky._depth_cues = lambda *a, **k: []
+    try:
+        before = sky.plan_city(lots, SPEC["seed"], view, viewer=viewer)
+    finally:
+        sky._depth_cues = keep
+    key = lambda b, w: (str(b.id), w.vol, w.side, w.floor, w.col, round(w.s0, 4), w.kind)
+    groups = {}
+    for b in after.buildings:
+        for w in b.windows:
+            if getattr(w, "rule", "") == "cue":
+                groups.setdefault(2 if w.kind == "stair" else 1, []).append((b, w))
+    rows = {"report": [line for line in after.report if line.startswith("cue")]}
+    if not groups:
+        return rows
+    old = {key(b, w): (b, w) for b in before.buildings for w in b.windows}
+    for name, city, pick in (("before", before, lambda b, w: old[key(b, w)]), ("after", after, lambda b, w: (b, w))):
+        tags = {id(pick(b, w)[1]): t for t, members in groups.items() for b, w in members}
+        pan = Panorama(sky, city, radiance, tags)
+        for f in getattr(sky, "CUE_FRAMES", (384, 408, 420, 432)):
+            stats, median, r_px = cue_frame(pan, f)
+            rows.setdefault("ball", []).append((name, f, r_px, median, stats))
+        for t, members in groups.items():
+            ws = [pick(b, w) for b, w in members]
+            rows.setdefault("light", []).append((name, t, [(round(w.kelvin), round(w.power, 2), w.state, w.style,
+                                                            round(getattr(w, "share", 0.0), 2), round(w.depth, 2))
+                                                           for _, w in ws]))
+        rows.setdefault("faces", []).append((name, city.faces, {str(b.id): sky.estimate_faces(b) for b in
+                                                                {id(b): b for t in groups for b, _ in groups[t]}.values()}))
+    halo, label = sky._halo_samples(viewer), sky.label_box(viewer)
+    measure.WIDTH, measure.HEIGHT = W, H
+    for t, members in groups.items():
+        for b, w in members:
+            corners = sky._window_corners(b, w)
+            sizes = {}
+            for f in (115, 279, 288):
+                uv = [viewer.project(f, c) for c in corners[:4]]
+                sizes[f] = (round((max(u for u, _ in uv) - min(u for u, _ in uv)) * W, 1),
+                            round((max(v for _, v in uv) - min(v for _, v in uv)) * H, 1))
+            near_halo = min(math.hypot(min(max(u, min(p[0] for p in uvs)), max(p[0] for p in uvs)) - u,
+                                       (min(max(v, min(p[1] for p in uvs)), max(p[1] for p in uvs)) - v) / (16 / 9)) / rad
+                            for f, u, v, rad in halo if 279 <= f <= 288
+                            for uvs in [[viewer.project(f, c) for c in corners[:4]]])
+            rows.setdefault("flat", []).append(dict(group=t, lot=b.id, kind=w.kind, floor=w.floor,
+                                                    centre=tuple(round(x, 2) for x in corners[4]),
+                                                    distance=round(math.dist(corners[4], HERO), 1),
+                                                    mirrored_depth=round(-corners[4][1] - contract.pose(115)[1], 1),
+                                                    px_960=sizes, on_label_115=sky._on_label(viewer, label, corners[:4]),
+                                                    halo_279_288_radii=round(near_halo, 2)))
+    for name, city in (("before", before), ("after", after)):
+        for f in (279, 288):
+            row = measure.measure_frame(sky, city, f, radiance, posts=True)
+            rows.setdefault("halo", []).append((name, f, row["halo_bright_px"], row["halo_lit_px"]))
+    return rows
+
+
 def full_darkening(sky):
     """Round-two hero rule on a round-three module: every group projected inside the halo
     disk on any frame 1...288 goes dark (the A/B reference of round three)."""
@@ -547,10 +673,21 @@ def main():
     parser.add_argument("--hero-rule", choices=("module", "full"), default="module",
                         help="full: round-two darkening behind the hero on this module (A/B)")
     parser.add_argument("--drawing", action="store_true", help="only list openings on the drawing lines")
+    parser.add_argument("--cues", action="store_true", help="round 4: the two depth groups before and after")
     args = parser.parse_args()
     sky = measure.load(args.module, "skyline_views_" + args.module.stem)
     if args.hero_rule == "full":
         full_darkening(sky)
+    if args.cues:
+        lots = measure.wide_layout() if args.lots == "wide" else SPEC["example_lots"]
+        radiance = sky.WINDOW_RADIANCE if args.radiance is None else args.radiance
+        print("estimate | module %s | lots %s | radiance %g | %dx%d | EV %g | seed %d | cue frames %s"
+              % (args.module.name, args.lots, radiance, W, H, measure.EXPOSURE, SPEC["seed"],
+                 getattr(sky, "CUE_FRAMES", None)))
+        for name, rows in cue_report(sky, lots, radiance).items():
+            for row in rows:
+                print(name, row)
+        return
     lots = measure.wide_layout() if args.lots == "wide" else SPEC["example_lots"]
     t0 = time.time()
     if hasattr(sky, "make_viewer"):

@@ -1249,6 +1249,192 @@ class Round3(unittest.TestCase):
               % (result["buildings"], len(objs), result.get("faces", -1), seconds), file=sys.stderr)
 
 
+class Round4(unittest.TestCase):
+    """Fourth round (tasks/fourth-03-skyline.md): two depth groups that the ornament really
+    shows, a warm near apartment and a cold, softer stairwell on the second plane."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.lots = wide_layout()
+        cls.city = plan(cls.lots)
+        saved = sky._depth_cues
+        sky._depth_cues = lambda *a, **k: []
+        try:
+            cls.base = plan(cls.lots)
+        finally:
+            sky._depth_cues = saved
+        cls.groups = {}
+        for b in cls.city.buildings:
+            for w in b.windows:
+                if w.rule == "cue":
+                    cls.groups.setdefault("far" if w.kind == "stair" else "near", []).append((b, w))
+
+    def test_two_groups_at_two_distances(self):
+        lines = [line for line in self.city.report if line.startswith("cue:")]
+        self.assertEqual([line.split()[1] for line in lines], ["near", "far"], lines)
+        near, far = self.groups["near"], self.groups["far"]
+        self.assertEqual(len(near), 2)
+        self.assertEqual(len({(id(b), w.vol, w.side, w.floor, w.unit) for b, w in near}), 1)   # one apartment
+        self.assertEqual(len({(id(b), w.vol, w.side, w.col) for b, w in far}), 1)              # one stairwell
+        self.assertGreaterEqual(len(far), 2)
+        dist = lambda group: math.dist(VIEWER.hero, tuple(sum(sky._window_corners(b, w)[4][i] for b, w in group)
+                                                           / len(group) for i in range(3)))
+        self.assertGreaterEqual(dist(far), sky.CUE_GAP * dist(near))
+        curtain = [w for _, w in near if w.share]
+        warm = [w for _, w in near if not w.share]
+        self.assertEqual((len(curtain), len(warm)), (1, 1))
+        self.assertEqual(curtain[0].cloth, sky.CUE_CLOTH)
+        self.assertTrue(all(w.state == "open" and w.style == "lamp" and w.kelvin <= sky.CUE_NEAR_K[1] + 60
+                            and w.power <= 1.8 for _, w in near))
+        self.assertGreater(warm[0].power, curtain[0].power)
+        b0 = near[0][0]
+        for _, w in near:
+            self.assertGreaterEqual(w.depth, min(w.room_max, sky.CUE_DEPTH) - 1e-9)
+        m = sky.building_mesh(b0)
+        self.assertEqual(len(m.faces), sky.estimate_faces(b0))
+        cloth = [light for light, role in zip(m.light, m.roles) if role == "curtain"]
+        self.assertTrue(cloth)                              # the existing curtain quad, darker cloth
+        for _, w in far:
+            old = next(o for bb in self.base.buildings if bb.id == far[0][0].id for o in bb.windows
+                       if (o.vol, o.side, o.col, o.floor) == (w.vol, w.side, w.col, w.floor))
+            self.assertEqual(w.state, "open")
+            self.assertTrue(sky.CUE_FAR_K[0] <= w.kelvin <= sky.CUE_FAR_K[1] and w.tint == sky.FLUO_TINT)
+            self.assertAlmostEqual(w.power, sky.CUE_FAR_POWER)
+            if old.state != "dark":                       # colder and lower than before
+                self.assertGreater(w.kelvin, old.kelvin)
+                self.assertLessEqual(w.power, old.power + 1e-9)
+
+    def test_groups_visible_by_forward_rays(self):
+        """Independent of the inverse mirror point: pixel rays of the ornament around the
+        predicted image position hit the opening itself, through the glazing, unblocked."""
+        boxes = [(b, vi, tuple(o + c for o, c in zip(b.origin, (v.x0, v.y0, v.z0))),
+                  tuple(o + c for o, c in zip(b.origin, (v.x1, v.y1, v.z1))))
+                 for b in self.city.buildings for vi, v in enumerate(b.volumes)]
+        for name, group in self.groups.items():
+            for f in sky.CUE_FRAMES:
+                seen = 0
+                for b, w in group:
+                    corners = sky._window_corners(b, w)
+                    mirror = sky._ball_point(VIEWER, f, corners[4])
+                    self.assertIsNotNone(mirror)
+                    u0, v0 = mirror[2]
+                    hit = False
+                    for du in range(-4, 5):
+                        for dv in range(-4, 5):
+                            ray = VIEWER.ray(f, u0 + du * 0.5 / 960, v0 + dv * 0.5 / 540)
+                            if not ray or not VIEWER.through_glass(*ray):
+                                continue
+                            if self._hits_opening(ray, b, w, corners, boxes):
+                                hit = True
+                                break
+                        if hit:
+                            break
+                    seen += hit
+                self.assertGreaterEqual(seen, 2, (name, f))
+
+    @staticmethod
+    def _hits_opening(ray, b, w, corners, boxes):
+        o, d = ray
+        p0, p1, p3 = corners[0], corners[1], corners[3]
+        e1 = tuple(a - c for a, c in zip(p1, p0))
+        e2 = tuple(a - c for a, c in zip(p3, p0))
+        n = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
+        den = sum(a * c for a, c in zip(n, d))
+        if abs(den) < 1e-12:
+            return False
+        t = sum(a * (c - e) for a, c, e in zip(n, p0, o)) / den
+        if t <= 0:
+            return False
+        p = tuple(e + t * c for e, c in zip(o, d))
+        rel = tuple(a - c for a, c in zip(p, p0))
+        s1 = sum(a * c for a, c in zip(rel, e1)) / sum(a * a for a in e1)
+        s2 = sum(a * c for a, c in zip(rel, e2)) / sum(a * a for a in e2)
+        if not (0.0 <= s1 <= 1.0 and 0.0 <= s2 <= 1.0):
+            return False
+        for bb, vi, lo, hi in boxes:
+            if (bb, vi) == (b, w.vol):
+                continue
+            t0, t1 = 0.0, t * (1.0 - 1e-6)
+            for i in range(3):
+                if abs(d[i]) < 1e-12:
+                    if not lo[i] <= o[i] <= hi[i]:
+                        break
+                    continue
+                ta, tb = sorted(((lo[i] - o[i]) / d[i], (hi[i] - o[i]) / d[i]))
+                t0, t1 = max(t0, ta), min(t1, tb)
+                if t0 > t1:
+                    break
+            else:
+                return False
+        return True
+
+    def test_selection_ignores_ids(self):
+        """Renumbered lots (as 01 may do) leave the choice of the two places unchanged when the
+        geometry is the same: the selection reads visibility and world positions only."""
+        import copy
+        city = copy.deepcopy(self.base)
+        for i, b in enumerate(city.buildings):
+            b.id, b.key = "renamed-%d" % (len(city.buildings) - i), (b.key * 7919 + 13) % (1 << 31)
+        city.buildings.reverse()
+        cues = sky._depth_cues(city.buildings, VIEWER, SPEC["seed"])
+        here = sorted((c["plane"], tuple(round(x, 6) for x in c["centre"]), round(c["kelvin"], 6)) for c in cues)
+        mine = []
+        for line in self.city.report:
+            if line.startswith("cue:"):
+                mine.append(line.split()[1])
+        self.assertEqual(sorted(c["plane"] for c in cues), sorted(mine))
+        again = sky._depth_cues(copy.deepcopy(self.base).buildings, VIEWER, SPEC["seed"])
+        there = sorted((c["plane"], tuple(round(x, 6) for x in c["centre"]), round(c["kelvin"], 6)) for c in again)
+        self.assertEqual(here, there)
+
+    def test_clear_of_label_halo_and_spot(self):
+        """No new opening on the 2600 label on 115, in the halo of the ornament on 279...288
+        (independent contract projection), on a drawing line or near the free spot at 432."""
+        hero, radius = measure.HERO["center"], measure.HERO["radius"]
+        label = sky.label_box(VIEWER)
+        for name, group in self.groups.items():
+            for b, w in group:
+                corners = sky._window_corners(b, w)
+                self.assertFalse(sky._on_label(VIEWER, label, corners[:4]), (name, w.floor))
+                for f in range(279, 289):
+                    cx, cy = measure.project(f, hero)
+                    depth = hero[1] - contract.pose(f)[1]
+                    r = sky.HERO_HALO * radius * SPEC["camera"]["lens"] / (depth * SPEC["camera"]["sensor"]) * measure.WIDTH
+                    pts = [measure.project(f, c, True) for c in corners[:4]]
+                    dx = max(min(p[0] for p in pts) - cx, 0.0, cx - max(p[0] for p in pts))
+                    dy = max(min(p[1] for p in pts) - cy, 0.0, cy - max(p[1] for p in pts))
+                    self.assertGreater(dx * dx + dy * dy, r * r, (name, f))
+                u, v = sky._ball_point(VIEWER, sky.CUE_FRAMES[-1], corners[4])[2]
+                self.assertGreater(math.hypot(u - sky.SPOT_UV[0], (v - sky.SPOT_UV[1]) * 9 / 16),
+                                   sky.CUE_SPOT_CLEAR * sky.SPOT_R)
+                self.assertEqual(w.rule, "cue")                        # not quieted by the guard
+        top = (label[1] + label[3]) / 2
+        self.assertGreater(top, 0.5)                                    # the label lies under the eye line
+
+    def test_rest_of_the_city_unchanged(self):
+        """Light balance of the other houses: every other opening as without the pass; the
+        cost is one curtain quad and deeper rooms, no object."""
+        changed = 0
+        for a, c in zip(self.base.buildings, self.city.buildings):
+            self.assertEqual(a.id, c.id)
+            for wa, wc in zip(a.windows, c.windows):
+                if wc.rule == "cue":
+                    changed += 1
+                    continue
+                self.assertEqual(window_light(wa), window_light(wc))
+        self.assertEqual(changed, sum(len(g) for g in self.groups.values()))
+        self.assertLessEqual(self.city.faces - self.base.faces, 1)
+        objects = lambda city: sum(1 + len(b.roof) for b in city.buildings)
+        self.assertEqual(objects(self.city), objects(self.base))
+
+    def test_example_lots_boundary(self):
+        """Two example lots stand 84...98 m away: a near group exists, a second plane does not.
+        The full check needs a layout with depth (01, or the stand-in at 01 scale above)."""
+        city = plan(SPEC["example_lots"])
+        lines = [line for line in city.report if line.startswith("cue:")]
+        self.assertEqual([line.split()[1] for line in lines], ["near"])
+
+
 # ------------------------------------------------------------------ reflection preview
 def reflection_extent(city, frames=(1, 145, 288)):
     """Visible height range of each front facade in the mirrored contract camera."""

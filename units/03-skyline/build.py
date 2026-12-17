@@ -74,6 +74,16 @@ CALM = 0.25              # light kept by a group really seen behind the ornament
 DRAWING_READ = (110, 122)  # the calm reading moment of the drawing of unit 10
 QUIET = 0.3              # light kept by a group that would cross a line of the drawing stage
 EYE_CLEAR = 3.0          # staged apartments start above this height (the eye-level band)
+CUE_FRAMES = (384, 408, 420, 432)  # close-up frames that must show both depth groups (round 4)
+CUE_GAP = 1.6            # the second plane lies at least this much farther from the ornament
+CUE_NEAR_K = (2500.0, 2700.0)      # warm lamp deep in the near apartment
+CUE_NEAR_POWER = 1.5     # soft warm depth, inside the range of the other lamp rooms
+CUE_CLOTH = 0.25         # heavy curtain over half of the neighbouring window (0.8 elsewhere)
+CUE_FAR_K = (5300.0, 5700.0)       # cold stairwell of the second plane
+CUE_FAR_POWER = 0.4      # every landing alike and low: less contrast than its old light
+CUE_SPOT_CLEAR = 2.0     # depth groups stay this many SPOT_R from the centre of the free spot at 432
+CUE_DEPTH = 6.0          # the warm room reaches this deep (or its deepest possible room)
+LABEL = {"frame": 115, "drop": 0.1, "rise": 0.3}   # assumed 2600 label strip on the island front edge
 FAR_PLANE = 160.0        # mirrored depth of the far plane: cold stairs and rare warm kitchens
 MERGE_PX = 1.0           # windows narrower than this in the ornament at 432 merge by energy
 SPOT_UV = (0.47, 0.47)   # free spot on the ornament at the last close-up frame
@@ -316,7 +326,8 @@ class Window:
     desat: float = 0.0     # far line: blend towards the dusk haze
     room_max: float = 0.0  # deepest room that stays inside its zone
     energy: tuple = None   # merged cell: energy-preserving light of the windows it replaces
-    rule: str = ""         # camera pass that changed the light: hero, far, spot, stage or drawing
+    rule: str = ""         # camera pass that changed the light: hero, far, spot, stage, cue or drawing
+    cloth: float = 0.8     # light of a partly drawn curtain against its lamp; a heavy cloth less
     count: int = 1         # windows this opening stands for (a merged cell: the run length)
 
 
@@ -1087,10 +1098,9 @@ def _far_texture(b, group, seed):
         w.rule = "far"
 
 
-def _seen_ball(viewer, frame, point, boxes, own):
-    """True when the ornament shows a city point on this close-up frame: the mirror point on
-    the sphere (three fixed-point steps), facing the camera, a clear path through the
-    glazing and no other volume between."""
+def _ball_point(viewer, frame, point):
+    """Mirror point on the ornament for a city point (three fixed-point steps of the inverse
+    reflection) and its image position, or None when that point faces away from the camera."""
     eye = viewer.camera_at(frame)[0]
     h = viewer.hero
     out = _unit(tuple(p - c for p, c in zip(point, h)))
@@ -1100,9 +1110,21 @@ def _seen_ball(viewer, frame, point, boxes, own):
         n = _unit(tuple(o - i for o, i in zip(out, inc)))
         hit = tuple(c + viewer.hero_r * x for c, x in zip(h, n))
         out = _unit(tuple(p - q for p, q in zip(point, hit)))
-    if _dot(n, tuple(e - q for e, q in zip(eye, hit))) <= 0 or not viewer.through_glass(hit, out):
+    if _dot(n, tuple(e - q for e, q in zip(eye, hit))) <= 0:
+        return None
+    return hit, out, _ball_uv(viewer, frame, hit)
+
+
+def _seen_ball(viewer, frame, point, boxes, own):
+    """True when the ornament shows a city point on this close-up frame: the mirror point on
+    the sphere facing the camera, inside the frame, a clear path through the glazing and no
+    other volume between."""
+    mirror = _ball_point(viewer, frame, point)
+    if mirror is None:
         return False
-    u, v = _ball_uv(viewer, frame, hit)
+    hit, out, (u, v) = mirror
+    if not viewer.through_glass(hit, out):
+        return False
     if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
         return False
     d = tuple(p - q for p, q in zip(point, hit))
@@ -1189,6 +1211,148 @@ def _stage_near(buildings, viewer, seed=0):
     return staged
 
 
+def _halo_samples(viewer):
+    """Frames of 1...288 where the halo disk of spec.continuity.hero touches the frame:
+    (frame, u, v, radius in frame widths)."""
+    out = []
+    for f in range(1, viewer.frames + 1):
+        u, v = viewer.project(f, viewer.hero, mirror=False)
+        rad = HERO_HALO * viewer.hero_r * viewer.k / (viewer.hero[1] - viewer.poses[f - 1][1])
+        if -rad < u < 1.0 + rad:
+            out.append((f, u, v, rad))
+    return out
+
+
+def _in_halo(viewer, samples, corners):
+    """True when an opening projects into the halo disk on one of the sampled frames."""
+    aspect = 16.0 / 9.0
+    for f, u, v, rad in samples:
+        uv = [viewer.project(f, c) for c in corners]
+        us, vs = [p[0] for p in uv], [p[1] for p in uv]
+        du = max(min(us) - u, 0.0, u - max(us))
+        dv = max(min(vs) - v, 0.0, v - max(vs)) / aspect
+        if du * du + dv * dv <= rad * rad:
+            return True
+    return False
+
+
+def label_box(viewer):
+    """Screen box of the 2600 label of unit 10 on LABEL["frame"]: the front edge of the island
+    from end to end, LABEL["drop"] below and LABEL["rise"] above its top, plus 4 px at 960.
+    An assumption from tasks/fourth-10-drawing.md (one label anchored on the dimension line
+    along the island); the room is seen straight through the glass, not mirrored."""
+    isl, f = viewer.drawing["island"], LABEL["frame"]
+    pts = [(x, isl["y"][0], isl["top_z"] + dz) for x in isl["x"] for dz in (-LABEL["drop"], LABEL["rise"])]
+    uv = [viewer.project(f, p, mirror=False) for p in pts]
+    return (min(u for u, _ in uv) - 4 / 960, min(v for _, v in uv) - 4 / 540,
+            max(u for u, _ in uv) + 4 / 960, max(v for _, v in uv) + 4 / 540)
+
+
+def _on_label(viewer, box, corners):
+    uv = [viewer.project(LABEL["frame"], c) for c in corners]
+    return not (max(u for u, _ in uv) < box[0] or min(u for u, _ in uv) > box[2] or
+                max(v for _, v in uv) < box[1] or min(v for _, v in uv) > box[3])
+
+
+def _depth_cues(buildings, viewer, seed=0):
+    """Round 4: two groups that the ornament really shows, at two distances, so that the
+    depth between houses reads in the small reflection.
+
+    Near plane: the nearest apartment of two or more windows above the eye line whose two
+    neighbouring windows the ornament shows on every frame of CUE_FRAMES. One window is
+    dimmed over half its width by the existing partly drawn curtain, a heavier cloth
+    (CUE_CLOTH), the next one shows a warm lamp at the back of its deepest room. Second plane:
+    the nearest stairwell at least CUE_GAP times farther that the ornament shows with two
+    landings or more on every frame; every landing gets the same low, cold light, so the
+    sub-pixel landings read as one soft strip of less contrast. Candidates come from
+    visibility (inverse mirror point, exact occlusion, glazing and posts), nearest first,
+    ties by world position, never from lot ids, so a renumbered layout of 01 picks the same
+    places. They keep CUE_SPOT_CLEAR spot radii from the free spot at 432, stay out of the
+    halo of the hero on 1...288, off the 2600 label on 115 and off the drawing lines while it
+    is read. Light and one curtain cloth only: the same in every state, forward and in
+    reverse. Returns one record per group."""
+    if viewer is None or viewer.contract is None:
+        return []
+    frames = [f for f in CUE_FRAMES if viewer.marks["hold"] < f <= viewer.marks["closeup_last"]]
+    if not frames:
+        return []
+    last, boxes = frames[-1], _boxes(buildings)
+    halo, drawing, label = _halo_samples(viewer), _drawing_frames(viewer), label_box(viewer)
+
+    def shown(b, w, f):
+        return _seen_ball(viewer, f, _window_corners(b, w)[4], boxes, (id(b), w.vol))
+
+    def clear(b, ws):
+        for w in ws:
+            corners = _window_corners(b, w)
+            mirror = _ball_point(viewer, last, corners[4])
+            if mirror and math.hypot(mirror[2][0] - SPOT_UV[0],
+                                     (mirror[2][1] - SPOT_UV[1]) * 9.0 / 16.0) < CUE_SPOT_CLEAR * SPOT_R:
+                return False
+            if _in_halo(viewer, halo, corners[:4]) or _on_label(viewer, label, corners[:4]) or \
+                    _on_drawing(viewer, drawing, b, w, boxes):
+                return False
+        return True
+
+    def place(b, ws):
+        c = [sum(p) / len(ws) for p in zip(*(_window_corners(b, w)[4] for w in ws))]
+        return round(math.dist(c, viewer.hero), 1), round(c[0], 2), round(c[2], 2), tuple(c)
+
+    near = []
+    for b in buildings:
+        if b.lod < 2:
+            continue
+        units = {}
+        for w in b.windows:
+            if w.kind == "home" and w.energy is None:
+                units.setdefault((w.floor, w.vol, w.side, w.unit), []).append(w)
+        for ws in units.values():
+            if len(ws) >= 2 and not any(w.rule for w in ws) and ws[0].z0 + b.origin[2] >= EYE_CLEAR:
+                ws.sort(key=lambda w: w.s0)
+                for a, c in zip(ws, ws[1:]):
+                    near.append(place(b, [a, c]) + (b, a, c))
+    near.sort(key=lambda item: item[:3])
+    out = []
+    for dist, _, _, centre, b, a, c in near:
+        if all(shown(b, w, f) for w in (a, c) for f in frames) and clear(b, [a, c]):
+            r = _rng(seed, "cue", "near", *(round(x, 1) for x in centre))
+            kelvin = _uni(r, *CUE_NEAR_K)
+            _lit(c, kelvin, CUE_NEAR_POWER, "lamp")
+            _lit(a, kelvin + 60.0, 0.85 * CUE_NEAR_POWER, "lamp", share=0.5)   # cloth away from c
+            a.cloth = CUE_CLOTH
+            for w in (a, c):
+                w.depth, w.rule = min(w.room_max, max(w.depth, CUE_DEPTH)), "cue"
+            out.append(dict(plane="near", lot=b.id, kind="apartment", floor=a.floor, side=a.side, windows=[a, c],
+                            centre=centre, distance=dist, kelvin=kelvin, building=b))
+            break
+    if not out:
+        return out
+    far = []
+    for b in buildings:
+        columns = {}
+        for w in b.windows:
+            if w.kind == "stair":
+                columns.setdefault((w.vol, w.side, w.col), []).append(w)
+        for ws in columns.values():
+            if len(ws) >= 2 and not any(w.rule for w in ws):
+                ws.sort(key=lambda w: w.floor)
+                far.append(place(b, ws) + (b, ws))
+    far.sort(key=lambda item: item[:3])
+    for dist, _, _, centre, b, ws in far:
+        if dist < CUE_GAP * out[0]["distance"]:
+            continue
+        if all(sum(shown(b, w, f) for w in ws) >= 2 for f in frames) and clear(b, ws):
+            r = _rng(seed, "cue", "far", *(round(x, 1) for x in centre))
+            kelvin = _uni(r, *CUE_FAR_K)
+            for w in ws:
+                _lit(w, kelvin, CUE_FAR_POWER, "ceiling", FLUO_TINT)
+                w.rule = "cue"
+            out.append(dict(plane="far", lot=b.id, kind="stairwell", floor=ws[0].floor, side=ws[0].side, windows=ws,
+                            centre=centre, distance=dist, kelvin=kelvin, building=b))
+            break
+    return out
+
+
 def _segment_box(p, q, box):
     """Liang-Barsky: does the segment pq cross the box (u0, v0, u1, v1)?"""
     t0, t1 = 0.0, 1.0
@@ -1219,6 +1383,39 @@ def drawing_lines(viewer):
     return lines
 
 
+def _drawing_frames(viewer):
+    """Frames of DRAWING_READ with the drawing pane span and the screen segments of its lines."""
+    lines, frames = drawing_lines(viewer), []
+    for f in range(DRAWING_READ[0], min(DRAWING_READ[1], viewer.frames) + 1):
+        span = viewer.contract.spans(f).get("drawing")
+        if span:
+            segs = [(viewer.project(f, p, mirror=False), viewer.project(f, q, mirror=False)) for p, q in lines]
+            frames.append((f, span, segs, viewer.poses[f - 1]))
+    return frames
+
+
+def _on_drawing(viewer, frames, b, w, boxes):
+    """True when the flat reflection shows the opening on a drawing line on a reading frame
+    (2 px of margin at 960 px, inside the drawing pane, posts and other volumes counted)."""
+    tol_u, tol_v = 2.0 / 960, 2.0 / 540
+    k, aspect = viewer.k, 16.0 / 9.0
+    points = _window_corners(b, w)
+    for f, (a, c), segs, (x, y, z, shift) in frames:
+        us, vs = [], []
+        for px, py, pz in points[:4]:
+            scale = k / (-py - y)
+            us.append(0.5 - shift + (px - x) * scale)
+            vs.append(0.5 - (pz - z) * scale * aspect)
+        box = (max(min(us) - tol_u, a), min(vs) - tol_v, min(max(us) + tol_u, c), max(vs) + tol_v)
+        if box[0] >= box[2] or box[1] > 1.0 or box[3] < 0.0:
+            continue
+        if not any(_segment_box(p, q, box) for p, q in segs):
+            continue
+        if any(_seen_flat(viewer, f, p, boxes, (id(b), w.vol)) for p in points):
+            return True
+    return False
+
+
 def _drawing_guard(buildings, viewer):
     """Quiet the groups whose reflection would cut a drawing line while the drawing is read.
 
@@ -1228,36 +1425,10 @@ def _drawing_guard(buildings, viewer):
     window keeps QUIET of its light, a group already calmed behind the hero included."""
     if viewer is None or viewer.contract is None:
         return 0
-    tol_u, tol_v = 2.0 / 960, 2.0 / 540
-    lines = drawing_lines(viewer)
-    frames = []
-    for f in range(DRAWING_READ[0], min(DRAWING_READ[1], viewer.frames) + 1):
-        span = viewer.contract.spans(f).get("drawing")
-        if span:
-            segs = [(viewer.project(f, p, mirror=False), viewer.project(f, q, mirror=False)) for p, q in lines]
-            frames.append((f, span, segs, viewer.poses[f - 1]))
-    boxes, quieted = _boxes(buildings), 0
-    k, aspect = viewer.k, 16.0 / 9.0
+    frames, boxes, quieted = _drawing_frames(viewer), _boxes(buildings), 0
     for b in buildings:
-        marked = []
-        for w in b.windows:
-            if w.state == "dark" or w.rule in ("spot", "drawing"):
-                continue
-            points = _window_corners(b, w)
-            for f, (a, c), segs, (x, y, z, shift) in frames:
-                us, vs = [], []
-                for px, py, pz in points[:4]:
-                    scale = k / (-py - y)
-                    us.append(0.5 - shift + (px - x) * scale)
-                    vs.append(0.5 - (pz - z) * scale * aspect)
-                box = (max(min(us) - tol_u, a), min(vs) - tol_v, min(max(us) + tol_u, c), max(vs) + tol_v)
-                if box[0] >= box[2] or box[1] > 1.0 or box[3] < 0.0:
-                    continue
-                if not any(_segment_box(p, q, box) for p, q in segs):
-                    continue
-                if any(_seen_flat(viewer, f, p, boxes, (id(b), w.vol)) for p in points):
-                    marked.append(w)
-                    break
+        marked = [w for w in b.windows if w.state != "dark" and w.rule not in ("spot", "drawing")
+                  and _on_drawing(viewer, frames, b, w, boxes)]
         for x in _groups(b, marked, span=0):
             if x.state != "dark" and x.rule not in ("spot", "drawing"):
                 x.power *= QUIET              # a calmed group behind the hero gets quieter still
@@ -1418,7 +1589,8 @@ def plan_city(lots, seed, view_x=(-7.0, 7.0), viewer=None, ground_z=GROUND_Z, st
     """Plan all lots; output order and every building depend on ids, not on list order.
 
     Without a viewer (first-round call) the camera reference REF_CAM stands in and the
-    passes that need the camera (hero, drawing, free spot, merging) are skipped."""
+    passes that need the camera (hero, free spot, staging, depth cues, drawing, merging)
+    are skipped."""
     report, buildings, seen = [], [], {}
     for lot in sorted(lots, key=lambda lot: (_key(lot["id"]), str(lot["id"]))):
         key = _key(lot["id"])
@@ -1442,6 +1614,11 @@ def plan_city(lots, seed, view_x=(-7.0, 7.0), viewer=None, ground_z=GROUND_Z, st
         report.append("spot: %d windows kept dark at the free spot of the ornament" % spot)
     for staged in _stage_near(buildings, viewer, seed):
         report.append("stage: lot %s %s on floor %d, %s facade (%d windows)" % staged)
+    for cue in _depth_cues(buildings, viewer, seed):
+        x, y, z = cue["centre"]
+        report.append("cue: %s plane, %s of lot %s, %d windows at (%.1f, %.1f, %.1f), %.1f m from the "
+                      "ornament, %.0f K" % (cue["plane"], cue["kind"], cue["lot"], len(cue["windows"]), x, y, z,
+                                            cue["distance"], cue["kelvin"]))
     quiet = _drawing_guard(buildings, viewer)
     if quiet:
         report.append("drawing: %d windows quieted under the drawing lines" % quiet)
@@ -1616,7 +1793,7 @@ def _cavity(m, fr, w, s_pts, z_pts, lod, haze=None):
         cut = s0 + abs(w.share) * (s1 - s0) if w.share > 0 else s1 - abs(w.share) * (s1 - s0)
         c0, c1 = (a0 + 0.001, cut) if w.share > 0 else (cut, a1 - 0.001)
         g = r + min(0.05, 0.5 * d)
-        cloth = _mul((rgb[0], rgb[1] * 0.9, rgb[2] * 0.75), 0.8)
+        cloth = _mul((rgb[0], rgb[1] * 0.9, rgb[2] * 0.75), w.cloth)
         m.face([_pt(fr, c0, b0 + 0.001, g), _pt(fr, c1, b0 + 0.001, g), _pt(fr, c1, b1 - 0.001, g),
                 _pt(fr, c0, b1 - 0.001, g)], INTERIOR, "curtain", n, cloth)
     if GLAZING:
